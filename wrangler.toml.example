@@ -1,0 +1,76 @@
+# 檔案用途：公開版 Cloudflare Worker 設定範本；實機部署請複製為 wrangler.toml（已在 .gitignore 排除）。
+# 所在層：repository root；敏感 ID、個人網域與家庭／看護設定不寫進公開範本。
+# 主要關聯：src/config/env.ts、src/index.ts 與 README.md 的本機／部署說明。
+
+name = "field-of-blooms-v2"
+main = "src/index.ts"
+compatibility_date = "2026-07-06"
+
+[vars]
+# 聊天品質優先用 flash，轉逐字稿也用 flash
+GEMINI_TEXT_MODEL = "gemini-2.5-flash"
+GEMINI_AUDIO_MODEL = "gemini-2.5-flash"
+GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
+GEMINI_TTS_VOICE = "Leda"
+# 經文解釋（心經／古蘭經按鈕）改用 GPT；Gemini 選項保留，OPENAI_API_KEY 空著即可切回。
+OPENAI_TEXT_MODEL = "gpt-5.4-mini"
+# 驗證 LINE 群組送達期間，可暫停 Telegram 輸出；恢復時改成 "true"。
+TELEGRAM_NOTIFICATIONS_ENABLED = "false"
+# R2 公開讀取網址（請替換為您自己的 R2 public domain 或自訂網域）
+VOICE_PUBLIC_BASE_URL = "https://<your-r2-public-domain>"
+# 個人化照護與行程文案參數（公開 repo 僅放通用預設值；實際稱呼請填於未進版控的 wrangler.toml 或 .dev.vars）
+CAREGIVER_NAME = "看護"
+GATHERING_PLACE_NAME = "社區據點"
+ELDER_PROFILE_HINT = "退休長輩"
+
+[observability]
+enabled = false
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+persist = true
+invocation_logs = true
+
+[observability.traces]
+enabled = false
+persist = true
+head_sampling_rate = 1
+
+# 每 10 分鐘觸發一次，runScheduled() 只比對台北時間並把任務丟進 Queue。
+# 出題與提醒時間都以 households 為準；舊 config.ask_hour 只留給未套 migration 的單戶 fallback。
+[triggers]
+crons = ["*/10 * * * *"]
+
+[[queues.producers]]
+binding = "TASK_QUEUE"
+queue = "field-of-blooms-tasks"
+
+[[queues.consumers]]
+queue = "field-of-blooms-tasks"
+max_batch_size = 10
+max_batch_timeout = 30
+max_retries = 3
+
+# 首次部署前執行 `wrangler d1 create field-of-blooms`，把回傳的 database_id 貼在本機 wrangler.toml：
+[[d1_databases]]
+binding = "DB"
+database_name = "field-of-blooms"
+database_id = "<YOUR_D1_DATABASE_ID>"
+migrations_dir = "migrations"
+
+# 語音檔儲存（lifecycle 90 天自動刪除建議設為 rule: expire-voice-90d）：
+[[r2_buckets]]
+binding = "VOICE_BUCKET"
+bucket_name = "field-of-blooms-voice"
+
+# Secrets 一律用 `wrangler secret put <NAME>` 設定，絕不寫進 repo：
+#   LINE_CHANNEL_SECRET / LINE_CHANNEL_ACCESS_TOKEN
+#   LINE_GROUP_ID（家庭 LINE 群組 target ID）
+#   TELEGRAM_BOT_TOKEN / TELEGRAM_WEBHOOK_SECRET
+#   MOM_LINE_USER_ID / MOM_TELEGRAM_CHAT_ID
+#   MOM_LINE_USER_IDS（可選，多個長輩 LINE user ID 以逗號分隔）
+#   SON_LINE_USER_ID / SON_TELEGRAM_CHAT_ID
+#   ADMIN_LINE_USER_IDS / ADMIN_TELEGRAM_CHAT_IDS
+#   SPEAKER_DEVICE_SECRET（音箱 spike device API；未設定時端點回 404）

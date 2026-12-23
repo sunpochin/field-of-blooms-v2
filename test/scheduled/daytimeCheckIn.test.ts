@@ -1,0 +1,103 @@
+// 檔案用途：測試白天混雜提醒排程邏輯（Duolingo、宗教經典輪替、問候看護與長輩吃什麼）。
+// 所在層：test/scheduled；以 FakeD1 驗證輪替順序、群組綁定檢查與保留快速回覆按鈕。
+// 主要關聯：src/scheduled/daytimeCheckIn.ts、src/domain/chat.ts 與 src/domain/dailyFlow.ts。
+
+import { describe, expect, it, vi, beforeEach } from "vitest"
+import { FakeD1 } from "../testUtils/fakeD1"
+import * as repo from "../../src/db/repo"
+import type { Env } from "../../src/config/env"
+
+vi.mock("../../src/domain/chat", () => ({
+  generateDuolingoCheckIn: vi.fn().mockResolvedValue("Duolingo 關心 🌼"),
+  generateQuranReply: vi.fn().mockResolvedValue("古蘭經陪伴 🌼"),
+  generateBibleReply: vi.fn().mockResolvedValue("聖經陪伴 🌼"),
+  generateSutraReply: vi.fn().mockResolvedValue("東方智慧陪伴 🌼"),
+  generateMealCheckIn: vi.fn().mockResolvedValue("今天跟看護吃什麼呢？ 🌼"),
+  pickRandomQuranVerse: vi.fn().mockReturnValue({ id: "q1" }),
+  pickRandomBibleVerse: vi.fn().mockReturnValue({ id: "b1" }),
+  pickRandomSutra: vi.fn().mockReturnValue("心經")
+}))
+vi.mock("../../src/domain/dailyFlow", () => ({
+  pushToMom: vi.fn().mockResolvedValue([true, true])
+}))
+
+const { sendDaytimeCheckIn } = await import("../../src/scheduled/daytimeCheckIn")
+const dailyFlow = await import("../../src/domain/dailyFlow")
+
+const asD1 = (fake: FakeD1) => fake as unknown as D1Database
+const baseEnv = { GEMINI_API_KEY: "key" } as Env
+
+describe("sendDaytimeCheckIn", () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  it("rotates duolingo -> wisdom (quran/bible/sutra) -> meal without repeating", async () => {
+    const fake = new FakeD1()
+    await repo.setLineGroupId(asD1(fake), "GROUP_1")
+
+    // 第 1 次：duolingo
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13)
+    expect(dailyFlow.pushToMom).toHaveBeenLastCalledWith(
+      baseEnv,
+      asD1(fake),
+      "Duolingo 關心 🌼",
+      true,
+      undefined,
+      1
+    )
+
+    // 第 2 次：wisdom (quran)
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 16)
+    expect(dailyFlow.pushToMom).toHaveBeenLastCalledWith(
+      baseEnv,
+      asD1(fake),
+      "古蘭經陪伴 🌼",
+      true,
+      undefined,
+      1
+    )
+
+    // 第 3 次：meal
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 19)
+    expect(dailyFlow.pushToMom).toHaveBeenLastCalledWith(
+      baseEnv,
+      asD1(fake),
+      "今天跟看護吃什麼呢？ 🌼",
+      true,
+      undefined,
+      1
+    )
+
+    // 第 4 次：回到 duolingo
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 8)
+    expect(dailyFlow.pushToMom).toHaveBeenLastCalledWith(
+      baseEnv,
+      asD1(fake),
+      "Duolingo 關心 🌼",
+      true,
+      undefined,
+      1
+    )
+
+    // 第 5 次：wisdom (輪替到 bible)
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13)
+    expect(dailyFlow.pushToMom).toHaveBeenLastCalledWith(
+      baseEnv,
+      asD1(fake),
+      "聖經陪伴 🌼",
+      true,
+      undefined,
+      1
+    )
+  })
+
+  it("does nothing when no LINE group is remembered or household is paused", async () => {
+    await sendDaytimeCheckIn(baseEnv, asD1(new FakeD1()), 1, 13)
+    expect(dailyFlow.pushToMom).not.toHaveBeenCalled()
+
+    const fake = new FakeD1()
+    await repo.setLineGroupId(asD1(fake), "GROUP_1")
+    await repo.setConfig(asD1(fake), "paused", "true")
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13)
+    expect(dailyFlow.pushToMom).not.toHaveBeenCalled()
+  })
+})

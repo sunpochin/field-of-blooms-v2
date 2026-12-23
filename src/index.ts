@@ -1,0 +1,138 @@
+// 檔案用途：Hono 應用程式總入口；掛載 HTTP 路由、處理 Cron 排程分發與 Queue consumer 訊息派送。
+// 所在層：src/ 應用程式入口層。
+// 主要關聯：各 routes (webhookLine, webhookTelegram 等)、src/scheduled 與 Cloudflare Worker runtime bindings。
+
+import { Hono } from "hono"
+import type { Env, TaskQueueMessage } from "./config/env"
+import { webhookLineRoute } from "./routes/webhookLine"
+import { webhookTelegramRoute } from "./routes/webhookTelegram"
+import { healthRoute } from "./routes/health"
+import { speakerTurnRoute } from "./routes/speakerTurn"
+import { sendWeeklyDigest } from "./scheduled/weeklyDigest"
+import { sendBibleWisdom } from "./scheduled/bibleWisdom"
+import { sendQuranWisdom } from "./scheduled/quranWisdom"
+import { sendDuolingoCheckIn } from "./scheduled/duolingoCheckIn"
+import { sendReheGatheringReminder } from "./scheduled/reheGathering"
+import { sendDaytimeCheckIn } from "./scheduled/daytimeCheckIn"
+import { currentHourTaipei, currentMinuteTaipei, currentWeekdayTaipei } from "./domain/time"
+import { listActiveHouseholdIds, purgeOldChatTurns, DEFAULT_HOUSEHOLD_ID } from "./db/repo"
+import { safeLog } from "./privacy/logGuard"
+import { sendOpsAlert } from "./ops/alert"
+
+const app = new Hono<{ Bindings: Env }>()
+app.route("/", webhookLineRoute)
+app.route("/", webhookTelegramRoute)
+app.route("/", healthRoute)
+app.route("/", speakerTurnRoute)
+
+const WEEKLY_DIGEST_HOUR = 20
+const WEEKLY_DIGEST_WEEKDAY = 0 // Sunday
+const CHAT_TURN_PURGE_OFFSET_MIN = 10
+// 早上 8:30 固定提醒（週三、週四提醒社區據點聚會；其餘日子走白天混雜關心），其餘白天時段為 13:00、16:00、19:00
+const MORNING_REMINDER_HOUR = 8
+const MORNING_REMINDER_MINUTE = 30
+const REHE_GATHERING_WEEKDAYS = new Set([3, 4]) // Wednesday, Thursday
+const OTHER_DAYTIME_HOURS = new Set([13, 16, 19])
+
+const enqueueTasks = async (env: Env, messages: TaskQueueMessage[]): Promise<void> => {
+  if (messages.length === 0) return
+  if (!env.TASK_QUEUE) {
+    // Queue 是 fan-out 的執行邊界；缺 binding 時不能退回同步跑，否則多戶會擠在同一個 cron。
+    throw new Error("TASK_QUEUE binding is required for scheduled fan-out")
+  }
+  // 為了避免家庭數量過多時，同時發送 send 請求會觸發 Cloudflare Workers 單次併發最多 50 個子請求 (concurrent subrequests) 的限制，
+  // 這裡使用 Cloudflare Queues 支援的 sendBatch 大量發送 API，並以官方單次最高限制 100 條為一組分片發送，既安全又節省操作成本。
+  for (let i = 0; i < messages.length; i += 100) {
+    const chunk = messages.slice(i, i + 100)
+    await env.TASK_QUEUE.sendBatch(chunk.map((msg) => ({ body: msg })))
+  }
+}
+
+const enqueueHouseholdTasks = async (
+  env: Env,
+  action: TaskQueueMessage["action"],
+  householdIds: number[]
+): Promise<void> => {
+  if (action === "purgeOldChatTurns") return
+  await enqueueTasks(
+    env,
+    householdIds.map((householdId) => ({ action, householdId }))
+  )
+  if (householdIds.length > 0) {
+    safeLog({ type: `${action}_enqueued`, detail: String(householdIds.length) })
+  }
+}
+
+// Cron 只負責判斷時間與 enqueue；真正出題/摘要/提醒由 Queue consumer fan-out，避免單一 cron 卡住多戶。
+export const runScheduled = async (env: Env): Promise<void> => {
+  const hour = currentHourTaipei()
+  const minute = currentMinuteTaipei()
+
+  if (minute === CHAT_TURN_PURGE_OFFSET_MIN) {
+    // 清理排進 Queue，讓 cron 本身不執行可能變慢的 D1 寫入。
+    await enqueueTasks(env, [{ action: "purgeOldChatTurns" }])
+    return
+  }
+  const weekday = currentWeekdayTaipei()
+  if (minute === 0 && hour === WEEKLY_DIGEST_HOUR && weekday === WEEKLY_DIGEST_WEEKDAY) {
+    await enqueueHouseholdTasks(env, "sendWeeklyDigest", await listActiveHouseholdIds(env.DB))
+  }
+  if (hour === MORNING_REMINDER_HOUR && minute === MORNING_REMINDER_MINUTE) {
+    if (REHE_GATHERING_WEEKDAYS.has(weekday)) {
+      // 週三、週四早上 8:30 提醒今天要去社區據點參加聚會
+      await enqueueTasks(env, [
+        { action: "sendReheGatheringReminder", householdId: DEFAULT_HOUSEHOLD_ID }
+      ])
+      safeLog({ type: "rehe_gathering_enqueued" })
+    } else {
+      await enqueueTasks(env, [
+        { action: "sendDaytimeCheckIn", householdId: DEFAULT_HOUSEHOLD_ID, hour }
+      ])
+      safeLog({ type: "daytime_checkin_enqueued" })
+    }
+  }
+  if (minute === 0 && OTHER_DAYTIME_HOURS.has(hour)) {
+    // 13:00、16:00、19:00 輪替混雜 Duolingo、宗教經典解釋、問候看護與長輩吃什麼
+    await enqueueTasks(env, [
+      { action: "sendDaytimeCheckIn", householdId: DEFAULT_HOUSEHOLD_ID, hour }
+    ])
+    safeLog({ type: "daytime_checkin_enqueued" })
+  }
+}
+
+export default {
+  fetch: app.fetch,
+  queue: async (batch: MessageBatch<TaskQueueMessage>, env: Env): Promise<void> => {
+    for (const message of batch.messages) {
+      if (message.body.action === "sendWeeklyDigest") {
+        await sendWeeklyDigest(env, env.DB, message.body.householdId)
+      } else if (message.body.action === "sendReheGatheringReminder") {
+        await sendReheGatheringReminder(env, env.DB, message.body.householdId)
+      } else if (message.body.action === "sendDaytimeCheckIn") {
+        await sendDaytimeCheckIn(env, env.DB, message.body.householdId, message.body.hour)
+      } else if (message.body.action === "sendDuolingoCheckIn") {
+        // 保留歷史隊列訊息相容性，若有未處理完的 Duolingo 任務仍可安全消費
+        await sendDuolingoCheckIn(env, env.DB, message.body.householdId)
+      } else if (message.body.action === "sendQuranWisdom") {
+        // 保留歷史隊列訊息相容性，若有未處理完的古蘭經任務仍可安全消費
+        await sendQuranWisdom(env, env.DB, message.body.householdId)
+      } else if (message.body.action === "sendBibleWisdom") {
+        // 保留歷史隊列訊息相容性，若有未處理完的聖經任務仍可安全消費
+        await sendBibleWisdom(env, env.DB, message.body.householdId)
+      } else {
+        // 清理不是家庭任務；放進同一條 Queue，可確保 cron 本身仍維持很薄。
+        await purgeOldChatTurns(env.DB)
+      }
+      message.ack()
+    }
+  },
+  scheduled: async (_event: ScheduledEvent, env: Env, ctx: ExecutionContext) => {
+    ctx.waitUntil(
+      runScheduled(env).catch(async () => {
+        // 最外層排程失敗代表 digest/Duolingo 關心都可能沒跑，必須主動告警。
+        safeLog({ type: "scheduled_dispatch_failed" })
+        await sendOpsAlert("小花田排程總入口執行失敗，請檢查 Worker logs", env)
+      })
+    )
+  }
+}

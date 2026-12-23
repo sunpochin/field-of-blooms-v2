@@ -1,0 +1,428 @@
+// 檔案用途：測試小花田對話生成、經文陪伴、Duolingo 關心、聚會提醒與餐點問候邏輯。
+// 所在層：test/domain；以 FakeD1 與 mock 模型驗證額度、過濾與提示詞組裝。
+// 主要關聯：src/domain/chat.ts、src/gemini/client.ts 與 src/openai/client.ts。
+
+import { describe, expect, it, vi, beforeEach } from "vitest"
+import { FakeD1 } from "../testUtils/fakeD1"
+import * as repo from "../../src/db/repo"
+import type { Env } from "../../src/config/env"
+
+vi.mock("../../src/gemini/client", () => ({
+  callGemini: vi.fn()
+}))
+
+vi.mock("../../src/openai/client", () => ({
+  callOpenAi: vi.fn()
+}))
+
+const {
+  generateMomReply,
+  recordExchange,
+  CAP_MESSAGE,
+  generateSutraReply,
+  pickRandomSutra,
+  generateQuranReply,
+  pickRandomQuranVerse,
+  generateBibleReply,
+  pickRandomBibleVerse,
+  generateDuolingoCheckIn,
+  generateReheGatheringReminder,
+  generateMealCheckIn
+} = await import("../../src/domain/chat")
+const gemini = await import("../../src/gemini/client")
+const openai = await import("../../src/openai/client")
+
+const asD1 = (fake: FakeD1) => fake as unknown as D1Database
+
+const baseEnv = {
+  GEMINI_API_KEY: "test-key",
+  GEMINI_TEXT_MODEL: "gemini-test"
+} as Env
+
+describe("generateMomReply", () => {
+  let fake: FakeD1
+
+  beforeEach(() => {
+    fake = new FakeD1()
+    vi.clearAllMocks()
+  })
+
+  it("returns null when no API key is configured (caller falls back to canned)", async () => {
+    const reply = await generateMomReply({} as Env, asD1(fake), { mode: "chat", momText: "你好" })
+    expect(reply).toBeNull()
+    expect(gemini.callGemini).not.toHaveBeenCalled()
+  })
+
+  it("returns the trimmed LLM reply when it passes the safety filter", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue("  說得真好 🌼\n那後來呢？  ")
+
+    const reply = await generateMomReply(baseEnv, asD1(fake), {
+      mode: "chat",
+      momText: "我年輕時教過書"
+    })
+
+    expect(reply).toBe("說得真好 🌼\n那後來呢？")
+  })
+
+  it("returns null when the LLM reply contains a blocked word", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue("妳是不是有點失智了")
+
+    const reply = await generateMomReply(baseEnv, asD1(fake), {
+      mode: "chat",
+      momText: "我又忘記了"
+    })
+
+    expect(reply).toBeNull()
+  })
+
+  it("returns null when the LLM call fails", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue(null)
+
+    const reply = await generateMomReply(baseEnv, asD1(fake), { mode: "chat", momText: "你好" })
+
+    expect(reply).toBeNull()
+  })
+
+  it("returns the warm cap message once the daily turn cap is reached", async () => {
+    await repo.setConfig(asD1(fake), "chat_daily_cap", "2")
+    await repo.addChatTurn(asD1(fake), "mom", "一")
+    await repo.addChatTurn(asD1(fake), "mom", "二")
+
+    const reply = await generateMomReply(baseEnv, asD1(fake), { mode: "chat", momText: "三" })
+
+    expect(reply).toBe(CAP_MESSAGE)
+    expect(gemini.callGemini).not.toHaveBeenCalled()
+  })
+
+  it("injects family facts from D1 into the prompt (long-term memory)", async () => {
+    await repo.setConfig(asD1(fake), "family_facts", "她在高雄教英文")
+    vi.mocked(gemini.callGemini).mockResolvedValue("好的 🌼")
+
+    await generateMomReply(baseEnv, asD1(fake), { mode: "chat", momText: "你好" })
+
+    const promptArg = vi.mocked(gemini.callGemini).mock.calls[0]![0]
+    expect(promptArg).toContain("她在高雄教英文")
+  })
+
+  it("feeds recent history into the prompt", async () => {
+    await recordExchange(asD1(fake), "我今天吃了稀飯", "稀飯配什麼最好吃？")
+    vi.mocked(gemini.callGemini).mockResolvedValue("醬瓜很讚喔 🌼")
+
+    await generateMomReply(baseEnv, asD1(fake), { mode: "chat", momText: "配醬瓜" })
+
+    const promptArg = vi.mocked(gemini.callGemini).mock.calls[0]![0]
+    expect(promptArg).toContain("我今天吃了稀飯")
+    expect(promptArg).toContain("稀飯配什麼最好吃？")
+    expect(promptArg).toContain("配醬瓜")
+  })
+})
+
+describe("recordExchange", () => {
+  it("stores both sides of the exchange for future context", async () => {
+    const fake = new FakeD1()
+
+    await recordExchange(asD1(fake), "我想聊聊", "好呀，想聊什麼？")
+
+    expect(fake.chatTurns).toHaveLength(2)
+    expect(fake.chatTurns[0]).toMatchObject({ role: "mom", content: "我想聊聊" })
+    expect(fake.chatTurns[1]).toMatchObject({ role: "bot", content: "好呀，想聊什麼？" })
+  })
+})
+
+describe("pickRandomSutra", () => {
+  it("picks a random scripture name from the SUTRAS list", () => {
+    const sutra = pickRandomSutra()
+    expect(sutra).toBeDefined()
+    expect(typeof sutra).toBe("string")
+    expect(sutra.startsWith("《")).toBe(true)
+  })
+})
+
+describe("generateSutraReply", () => {
+  let fake: FakeD1
+
+  beforeEach(() => {
+    fake = new FakeD1()
+    vi.clearAllMocks()
+  })
+
+  it("returns fallback message when no API key is configured", async () => {
+    const reply = await generateSutraReply({} as Env, asD1(fake), "《心經》")
+    // 產品人設已統一為小花田；這裡守住 fallback 不呼叫外部模型，而不是回頭要求舊名稱。
+    expect(reply).toContain("小花田的腦袋突然有點迷糊")
+    expect(gemini.callGemini).not.toHaveBeenCalled()
+  })
+
+  it("returns the warm cap message once the daily turn cap is reached", async () => {
+    await repo.setConfig(asD1(fake), "chat_daily_cap", "2")
+    await repo.addChatTurn(asD1(fake), "mom", "對話1")
+    await repo.addChatTurn(asD1(fake), "mom", "對話2")
+
+    const reply = await generateSutraReply(baseEnv, asD1(fake), "《心經》")
+    expect(reply).toBe(CAP_MESSAGE)
+    expect(gemini.callGemini).not.toHaveBeenCalled()
+  })
+
+  it("returns fallback message when the Gemini reply is blocked by sensitive filter", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue("妳是不是有點失智了")
+
+    const reply = await generateSutraReply(baseEnv, asD1(fake), "《心經》")
+    expect(reply).toContain("生命就像四季的變化")
+  })
+
+  it("returns fallback message when the Gemini call fails", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue(null)
+
+    const reply = await generateSutraReply(baseEnv, asD1(fake), "《心經》")
+    expect(reply).toContain("生命就像四季的變化")
+  })
+
+  it("returns the trimmed Gemini response on success", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue("  《心經》說：色即是空...  ")
+
+    const reply = await generateSutraReply(baseEnv, asD1(fake), "《心經》")
+    expect(reply).toBe("《心經》說：色即是空...")
+  })
+
+  it("injects family facts from D1 into the prompt", async () => {
+    await repo.setConfig(asD1(fake), "family_facts", "她在高雄教英文")
+    vi.mocked(gemini.callGemini).mockResolvedValue("好的 🌼")
+
+    await generateSutraReply(baseEnv, asD1(fake), "《心經》")
+
+    const promptArg = vi.mocked(gemini.callGemini).mock.calls[0]![0]
+    expect(promptArg).toContain("她在高雄教英文")
+    expect(promptArg).toContain("《心經》")
+  })
+
+  it("uses GPT instead of Gemini when OPENAI_API_KEY is configured", async () => {
+    vi.mocked(openai.callOpenAi).mockResolvedValue("  《心經》說：色即是空...  ")
+
+    const reply = await generateSutraReply(
+      { ...baseEnv, OPENAI_API_KEY: "openai-test-key", OPENAI_TEXT_MODEL: "gpt-5.4-mini" } as Env,
+      asD1(fake),
+      "《心經》"
+    )
+
+    expect(reply).toBe("《心經》說：色即是空...")
+    expect(openai.callOpenAi).toHaveBeenCalled()
+    expect(gemini.callGemini).not.toHaveBeenCalled()
+  })
+})
+
+describe("pickRandomQuranVerse", () => {
+  it("picks a verse from the daily verse bank", () => {
+    const verse = pickRandomQuranVerse()
+    expect(verse).toBeDefined()
+    expect(verse.reference.startsWith("《古蘭經》")).toBe(true)
+    expect(verse.verseZh.length).toBeGreaterThan(0)
+    expect(verse.verseId.length).toBeGreaterThan(0)
+  })
+})
+
+describe("generateQuranReply", () => {
+  let fake: FakeD1
+  const verse = pickRandomQuranVerse()
+
+  beforeEach(() => {
+    fake = new FakeD1()
+    vi.clearAllMocks()
+  })
+
+  it("returns fallback message when no API key is configured", async () => {
+    const reply = await generateQuranReply({} as Env, asD1(fake), verse)
+    // 產品人設已統一為小花田；這裡守住 fallback 不呼叫外部模型，而不是回頭要求舊名稱。
+    expect(reply).toContain("小花田的腦袋突然有點迷糊")
+    expect(gemini.callGemini).not.toHaveBeenCalled()
+  })
+
+  it("returns the warm cap message once the daily turn cap is reached", async () => {
+    await repo.setConfig(asD1(fake), "chat_daily_cap", "2")
+    await repo.addChatTurn(asD1(fake), "mom", "對話1")
+    await repo.addChatTurn(asD1(fake), "mom", "對話2")
+
+    const reply = await generateQuranReply(baseEnv, asD1(fake), verse)
+    expect(reply).toBe(CAP_MESSAGE)
+    expect(gemini.callGemini).not.toHaveBeenCalled()
+  })
+
+  it("returns fallback message when the Gemini reply is blocked by sensitive filter", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue("妳是不是有點失智了")
+
+    const reply = await generateQuranReply(baseEnv, asD1(fake), verse)
+    expect(reply).toContain("不是一個人在承受")
+  })
+
+  it("returns fallback message when the Gemini call fails", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue(null)
+
+    const reply = await generateQuranReply(baseEnv, asD1(fake), verse)
+    expect(reply).toContain("不是一個人在承受")
+  })
+
+  it("returns the trimmed Gemini response on success", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue("  今天想跟您分享《古蘭經》裡的一句話……  ")
+
+    const reply = await generateQuranReply(baseEnv, asD1(fake), verse)
+    expect(reply).toBe("今天想跟您分享《古蘭經》裡的一句話……")
+  })
+
+  it("injects family facts and the selected verse into the prompt", async () => {
+    await repo.setConfig(asD1(fake), "family_facts", "她在高雄教英文")
+    vi.mocked(gemini.callGemini).mockResolvedValue("好的 🌼")
+
+    await generateQuranReply(baseEnv, asD1(fake), verse)
+
+    const promptArg = vi.mocked(gemini.callGemini).mock.calls[0]![0]
+    expect(promptArg).toContain("她在高雄教英文")
+    expect(promptArg).toContain(verse.reference)
+    expect(promptArg).toContain(verse.verseZh)
+    expect(promptArg).toContain(verse.verseId)
+  })
+
+  it("uses GPT instead of Gemini when OPENAI_API_KEY is configured", async () => {
+    vi.mocked(openai.callOpenAi).mockResolvedValue("  今天想跟您分享《古蘭經》裡的一句話……  ")
+
+    const reply = await generateQuranReply(
+      { ...baseEnv, OPENAI_API_KEY: "openai-test-key", OPENAI_TEXT_MODEL: "gpt-5.4-mini" } as Env,
+      asD1(fake),
+      verse
+    )
+
+    expect(reply).toBe("今天想跟您分享《古蘭經》裡的一句話……")
+    expect(openai.callOpenAi).toHaveBeenCalled()
+    expect(gemini.callGemini).not.toHaveBeenCalled()
+  })
+})
+
+describe("generateBibleReply", () => {
+  let fake: FakeD1
+  const verse = pickRandomBibleVerse()
+
+  beforeEach(() => {
+    fake = new FakeD1()
+    vi.clearAllMocks()
+  })
+
+  it("returns a fallback message when no API key is configured", async () => {
+    const reply = await generateBibleReply({} as Env, asD1(fake), verse)
+    expect(reply).toContain("小花田的腦袋突然有點迷糊")
+  })
+
+  it("uses the selected fixed verse in the prompt", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue("媽媽，願您安心 🌼")
+
+    const reply = await generateBibleReply(baseEnv, asD1(fake), verse)
+
+    expect(reply).toBe("願您安心 🌼")
+
+    const promptArg = vi.mocked(gemini.callGemini).mock.calls[0]![0]
+    expect(promptArg).toContain(verse.reference)
+    expect(promptArg).toContain(verse.verseZh)
+  })
+})
+
+describe("generateDuolingoCheckIn", () => {
+  let fake: FakeD1
+
+  beforeEach(() => {
+    fake = new FakeD1()
+    vi.clearAllMocks()
+  })
+
+  it("returns a warm fallback message mentioning Duolingo, Indonesian, and caregiver help when no API key is configured", async () => {
+    const reply = await generateDuolingoCheckIn({} as Env, asD1(fake))
+    expect(reply).toContain("Duolingo")
+    expect(reply).toContain("印尼文")
+    expect(reply).toContain("看護")
+  })
+
+  it("injects custom CAREGIVER_NAME when configured in env", async () => {
+    const reply = await generateDuolingoCheckIn({ CAREGIVER_NAME: "小美" } as Env, asD1(fake))
+    expect(reply).toContain("小美")
+  })
+
+  it("strips opening address and injects family facts, Indonesian tip, and a conversation hook into the prompt", async () => {
+    await repo.setConfig(asD1(fake), "family_facts", "喜歡每天早上喝豆漿")
+    vi.mocked(gemini.callGemini).mockResolvedValue("媽媽，今天有打開 Duolingo 玩幾關嗎？ 🌼")
+
+    const reply = await generateDuolingoCheckIn(baseEnv, asD1(fake))
+
+    expect(reply).toBe("今天有打開 Duolingo 玩幾關嗎？ 🌼")
+    const promptArg = vi.mocked(gemini.callGemini).mock.calls[0]![0]
+    expect(promptArg).toContain("喜歡每天早上喝豆漿")
+    expect(promptArg).toContain("這次的回答鉤子方向：")
+    expect(promptArg).toContain("印尼文")
+    expect(promptArg).toContain("看護")
+  })
+
+  it("falls back when the model reply is blocked by the safety filter", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue("妳今天失智測驗做了嗎？")
+
+    const reply = await generateDuolingoCheckIn(baseEnv, asD1(fake))
+
+    expect(reply).toContain("Duolingo")
+    expect(reply).not.toContain("失智")
+  })
+})
+
+describe("generateReheGatheringReminder", () => {
+  let fake: FakeD1
+
+  beforeEach(() => {
+    fake = new FakeD1()
+    vi.clearAllMocks()
+  })
+
+  it("returns a fallback mentioning 社區據點 by default when no API key is configured", async () => {
+    const reply = await generateReheGatheringReminder({} as Env, asD1(fake), "週三")
+    expect(reply).toContain("社區據點")
+    expect(reply).toContain("聚會")
+  })
+
+  it("uses custom GATHERING_PLACE_NAME when configured in env", async () => {
+    const reply = await generateReheGatheringReminder(
+      { GATHERING_PLACE_NAME: "陽光據點" } as Env,
+      asD1(fake),
+      "週三"
+    )
+    expect(reply).toContain("陽光據點")
+    expect(reply).toContain("聚會")
+  })
+
+  it("strips opening address and includes weekday in prompt", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue("媽媽，今天早上要去社區據點參加聚會喔 🌼")
+    const reply = await generateReheGatheringReminder(baseEnv, asD1(fake), "週四")
+    expect(reply).toBe("今天早上要去社區據點參加聚會喔 🌼")
+    expect(vi.mocked(gemini.callGemini).mock.calls[0]![0]).toContain("週四")
+  })
+
+  it("still delivers the gathering reminder fallback when the daily chat cap is reached", async () => {
+    await repo.setConfig(asD1(fake), "chat_daily_cap", "0")
+    const reply = await generateReheGatheringReminder(baseEnv, asD1(fake), "週三")
+    expect(reply).toContain("社區據點")
+    expect(reply).toContain("聚會")
+    expect(gemini.callGemini).not.toHaveBeenCalled()
+  })
+})
+
+describe("generateMealCheckIn", () => {
+  let fake: FakeD1
+
+  beforeEach(() => {
+    fake = new FakeD1()
+    vi.clearAllMocks()
+  })
+
+  it("returns a meal fallback mentioning 看護 by default when no API key is configured", async () => {
+    const reply = await generateMealCheckIn({} as Env, asD1(fake), 13)
+    expect(reply).toContain("看護")
+  })
+
+  it("strips opening address and asks about caregiver and elder's meal", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue("老師，今天跟小美吃什麼好料呢？ 🌼")
+    const reply = await generateMealCheckIn({ ...baseEnv, CAREGIVER_NAME: "小美" }, asD1(fake), 19)
+    expect(reply).toBe("今天跟小美吃什麼好料呢？ 🌼")
+    expect(vi.mocked(gemini.callGemini).mock.calls[0]![0]).toContain("小美")
+  })
+})

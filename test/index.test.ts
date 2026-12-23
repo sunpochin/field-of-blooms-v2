@@ -1,0 +1,258 @@
+// 檔案用途：驗證 Worker 入口排程調度（runScheduled）與 Queue consumer 任務分發邏輯。
+// 所在層：test/ 整合測試層。
+// 主要關聯：src/index.ts、src/scheduled 各任務模組與 FakeD1。
+
+import { describe, expect, it, vi, beforeEach } from "vitest"
+import { FakeD1 } from "./testUtils/fakeD1"
+import type { Env, TaskQueueMessage } from "../src/config/env"
+
+vi.mock("../src/scheduled/weeklyDigest", () => ({
+  sendWeeklyDigest: vi.fn().mockResolvedValue(undefined)
+}))
+vi.mock("../src/scheduled/bibleWisdom", () => ({
+  sendBibleWisdom: vi.fn().mockResolvedValue(undefined)
+}))
+vi.mock("../src/scheduled/quranWisdom", () => ({
+  sendQuranWisdom: vi.fn().mockResolvedValue(undefined)
+}))
+vi.mock("../src/scheduled/duolingoCheckIn", () => ({
+  sendDuolingoCheckIn: vi.fn().mockResolvedValue(undefined)
+}))
+vi.mock("../src/scheduled/reheGathering", () => ({
+  sendReheGatheringReminder: vi.fn().mockResolvedValue(undefined)
+}))
+vi.mock("../src/scheduled/daytimeCheckIn", () => ({
+  sendDaytimeCheckIn: vi.fn().mockResolvedValue(undefined)
+}))
+vi.mock("../src/ops/alert", () => ({ sendOpsAlert: vi.fn().mockResolvedValue(undefined) }))
+
+const workerModule = await import("../src/index")
+const { runScheduled } = workerModule
+const digestModule = await import("../src/scheduled/weeklyDigest")
+const bibleWisdomModule = await import("../src/scheduled/bibleWisdom")
+const quranWisdomModule = await import("../src/scheduled/quranWisdom")
+const duolingoCheckInModule = await import("../src/scheduled/duolingoCheckIn")
+const reheGatheringModule = await import("../src/scheduled/reheGathering")
+const daytimeCheckInModule = await import("../src/scheduled/daytimeCheckIn")
+const opsAlert = await import("../src/ops/alert")
+
+const asD1 = (fake: FakeD1) => fake as unknown as D1Database
+const fakeQueue = () => ({
+  sent: [] as unknown[],
+  async send(message: unknown) {
+    this.sent.push(message)
+  },
+  async sendBatch(messages: Array<{ body: unknown }>) {
+    for (const msg of messages) {
+      this.sent.push(msg.body)
+    }
+  }
+})
+
+describe("runScheduled — 每 10 分鐘一次的 dispatcher 只負責 Queue fan-out", () => {
+  let fake: FakeD1
+  let env: Env
+  let queue: ReturnType<typeof fakeQueue>
+
+  beforeEach(() => {
+    fake = new FakeD1()
+    queue = fakeQueue()
+    env = { DB: asD1(fake), TASK_QUEUE: queue } as unknown as Env
+    vi.clearAllMocks()
+  })
+
+  it("enqueues chat turn purge at minute 10, regardless of households", async () => {
+    fake.addHousehold({ id: 1 })
+    vi.setSystemTime(new Date("2026-07-06T02:10:00Z")) // 台北 10:10
+    await runScheduled(env)
+    expect(queue.sent).toEqual([{ action: "purgeOldChatTurns" }])
+  })
+
+  it("enqueues Rehe gathering reminder at 08:30 on Wed/Thu and daytime check-in on other mornings", async () => {
+    vi.setSystemTime(new Date("2026-07-08T00:30:00Z")) // 台北 週三 08:30
+    await runScheduled(env)
+    expect(queue.sent).toEqual([{ action: "sendReheGatheringReminder", householdId: 1 }])
+
+    queue.sent.length = 0
+    vi.setSystemTime(new Date("2026-07-09T00:30:00Z")) // 台北 週四 08:30
+    await runScheduled(env)
+    expect(queue.sent).toEqual([{ action: "sendReheGatheringReminder", householdId: 1 }])
+
+    queue.sent.length = 0
+    vi.setSystemTime(new Date("2026-07-06T00:30:00Z")) // 台北 週一 08:30
+    await runScheduled(env)
+    expect(queue.sent).toEqual([{ action: "sendDaytimeCheckIn", householdId: 1, hour: 8 }])
+  })
+
+  it("enqueues daytime check-in at 13:00, 16:00, 19:00 and stays quiet at 10:00 and 22:00", async () => {
+    vi.setSystemTime(new Date("2026-07-06T02:00:00Z")) // 台北 10:00（已移至 8:30）
+    await runScheduled(env)
+    expect(queue.sent).toEqual([])
+
+    queue.sent.length = 0
+    vi.setSystemTime(new Date("2026-07-06T05:00:00Z")) // 台北 13:00
+    await runScheduled(env)
+    expect(queue.sent).toEqual([{ action: "sendDaytimeCheckIn", householdId: 1, hour: 13 }])
+
+    queue.sent.length = 0
+    vi.setSystemTime(new Date("2026-07-06T14:00:00Z")) // 台北 22:00，夜間不推送
+    await runScheduled(env)
+    expect(queue.sent).toEqual([])
+  })
+
+  it("enqueues the weekly digest only on Sunday 20:00", async () => {
+    fake.addHousehold({ id: 1 })
+    fake.addHousehold({ id: 2, paused: 1 })
+    fake.addHousehold({ id: 3 })
+    vi.setSystemTime(new Date("2026-07-05T12:00:00Z")) // 2026-07-05 is a Sunday, 台北 20:00
+    await runScheduled(env)
+    expect(queue.sent).toEqual([
+      { action: "sendWeeklyDigest", householdId: 1 },
+      { action: "sendWeeklyDigest", householdId: 3 }
+    ])
+    expect(digestModule.sendWeeklyDigest).not.toHaveBeenCalled()
+  })
+
+  it("does nothing on an off-the-grid tick", async () => {
+    vi.setSystemTime(new Date("2026-07-06T05:30:00Z")) // 台北 13:30
+    await runScheduled(env)
+    expect(queue.sent).toEqual([])
+    expect(digestModule.sendWeeklyDigest).not.toHaveBeenCalled()
+    expect(reheGatheringModule.sendReheGatheringReminder).not.toHaveBeenCalled()
+    expect(daytimeCheckInModule.sendDaytimeCheckIn).not.toHaveBeenCalled()
+    expect(duolingoCheckInModule.sendDuolingoCheckIn).not.toHaveBeenCalled()
+    expect(quranWisdomModule.sendQuranWisdom).not.toHaveBeenCalled()
+    expect(bibleWisdomModule.sendBibleWisdom).not.toHaveBeenCalled()
+  })
+})
+
+describe("queue consumer", () => {
+  it("dispatches Rehe gathering reminder and daytime check-in messages", async () => {
+    const messages = [
+      { body: { action: "sendReheGatheringReminder", householdId: 7 }, ack: vi.fn() },
+      { body: { action: "sendDaytimeCheckIn", householdId: 7, hour: 13 }, ack: vi.fn() }
+    ]
+    await workerModule.default.queue(
+      { messages } as unknown as MessageBatch<TaskQueueMessage>,
+      { DB: {} as D1Database } as Env
+    )
+    expect(reheGatheringModule.sendReheGatheringReminder).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      7
+    )
+    expect(daytimeCheckInModule.sendDaytimeCheckIn).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      7,
+      13
+    )
+    expect(messages.every((m) => m.ack.mock.calls.length === 1)).toBe(true)
+  })
+
+  it("dispatches backward-compatible Duolingo check-in messages", async () => {
+    const message = {
+      body: { action: "sendDuolingoCheckIn", householdId: 7 },
+      ack: vi.fn()
+    }
+    await workerModule.default.queue(
+      { messages: [message] } as unknown as MessageBatch<{
+        action: "sendDuolingoCheckIn"
+        householdId: number
+      }>,
+      { DB: {} as D1Database } as Env
+    )
+    expect(duolingoCheckInModule.sendDuolingoCheckIn).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      7
+    )
+    expect(message.ack).toHaveBeenCalledOnce()
+  })
+
+  it("dispatches backward-compatible quran wisdom messages", async () => {
+    const message = {
+      body: { action: "sendQuranWisdom", householdId: 7 },
+      ack: vi.fn()
+    }
+    await workerModule.default.queue(
+      { messages: [message] } as unknown as MessageBatch<{
+        action: "sendQuranWisdom"
+        householdId: number
+      }>,
+      { DB: {} as D1Database } as Env
+    )
+    expect(quranWisdomModule.sendQuranWisdom).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      7
+    )
+    expect(message.ack).toHaveBeenCalledOnce()
+  })
+
+  it("dispatches backward-compatible bible wisdom messages", async () => {
+    const message = {
+      body: { action: "sendBibleWisdom", householdId: 7 },
+      ack: vi.fn()
+    }
+    await workerModule.default.queue(
+      { messages: [message] } as unknown as MessageBatch<{
+        action: "sendBibleWisdom"
+        householdId: number
+      }>,
+      { DB: {} as D1Database } as Env
+    )
+    expect(bibleWisdomModule.sendBibleWisdom).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      7
+    )
+    expect(message.ack).toHaveBeenCalledOnce()
+  })
+
+  it("dispatches all scheduled fan-out actions", async () => {
+    const messages = [
+      { body: { action: "sendWeeklyDigest", householdId: 3 }, ack: vi.fn() },
+      { body: { action: "purgeOldChatTurns" }, ack: vi.fn() }
+    ]
+
+    const fake = new FakeD1()
+    await workerModule.default.queue(
+      { messages } as unknown as MessageBatch<TaskQueueMessage>,
+      { DB: asD1(fake) } as Env
+    )
+
+    expect(digestModule.sendWeeklyDigest).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      3
+    )
+    expect(messages.every((message) => message.ack.mock.calls.length === 1)).toBe(true)
+  })
+})
+
+describe("scheduled handler fail-loudly fallback", () => {
+  it("alerts ops when the top-level scheduled dispatcher throws", async () => {
+    vi.setSystemTime(new Date("2026-07-06T05:00:00Z")) // 台北 13:00，落在白天排程時段。
+    const tasks: Promise<unknown>[] = []
+    const ctx = {
+      waitUntil: (promise: Promise<unknown>) => {
+        tasks.push(promise)
+      },
+      passThroughOnException: () => undefined
+    } as unknown as ExecutionContext
+    const brokenDb = {
+      prepare: () => {
+        throw new Error("D1 unavailable")
+      }
+    } as unknown as D1Database
+
+    await workerModule.default.scheduled({} as ScheduledEvent, { DB: brokenDb } as Env, ctx)
+    await Promise.all(tasks)
+
+    expect(opsAlert.sendOpsAlert).toHaveBeenCalledWith(
+      expect.stringContaining("排程總入口執行失敗"),
+      expect.objectContaining({ DB: brokenDb })
+    )
+  })
+})

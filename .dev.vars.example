@@ -1,0 +1,38 @@
+# LINE Messaging API（小花田媽媽端＋兒子端共用一個新 OA，不與其他 bot 共用）
+LINE_CHANNEL_SECRET=
+LINE_CHANNEL_ACCESS_TOKEN=
+
+# Telegram Bot API
+TELEGRAM_BOT_TOKEN=
+# 自訂字串，設定 webhook 時帶入 secret_token 參數，驗證來源請求
+TELEGRAM_WEBHOOK_SECRET=
+
+# 收件人 id／chat id（長輩與家屬皆雙通道；看護不需操作流程，見 PLAN.md §7.2）
+MOM_LINE_USER_ID=
+MOM_TELEGRAM_CHAT_ID=
+SON_LINE_USER_ID=
+SON_TELEGRAM_CHAT_ID=
+
+# Admin 指令白名單（兒子的 LINE userId／Telegram chat id，逗號分隔）
+ADMIN_LINE_USER_IDS=
+ADMIN_TELEGRAM_CHAT_IDS=
+
+# Gemini 可選；缺 API key 時聊天／TTS 會退回安全保底，不阻斷主流程。
+GEMINI_API_KEY=
+GEMINI_TEXT_MODEL=
+GEMINI_AUDIO_MODEL=
+GEMINI_TTS_MODEL=
+GEMINI_TTS_VOICE=
+
+# OpenAI 可選，僅用於經文解釋（心經／古蘭經按鈕）。
+# 有設 OPENAI_API_KEY 時優先用 GPT，沒設就沿用上面的 Gemini。
+OPENAI_API_KEY=
+OPENAI_TEXT_MODEL=
+
+# R2 公開讀取網址，供 LINE/Telegram 播放語音檔。
+VOICE_PUBLIC_BASE_URL=
+
+# 個人化稱呼與據點名稱（未設定時預設為「看護」「社區據點」「退休長輩」）
+CAREGIVER_NAME=
+GATHERING_PLACE_NAME=
+ELDER_PROFILE_HINT=

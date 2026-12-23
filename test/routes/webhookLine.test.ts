@@ -1,0 +1,313 @@
+import { describe, it, expect, vi, afterEach } from "vitest"
+import type { Env } from "../../src/config/env"
+
+vi.mock("../../src/domain/adminCommands", () => ({
+  handleAdminCommand: vi.fn().mockResolvedValue(null)
+}))
+vi.mock("../../src/domain/dailyFlow", () => ({
+  handleMomMessage: vi.fn().mockResolvedValue(undefined)
+}))
+vi.mock("../../src/domain/familyMailbox", () => ({
+  handleFamilyMailboxMessage: vi.fn().mockResolvedValue(undefined)
+}))
+vi.mock("../../src/domain/userResolver", () => ({
+  resolveIdentity: vi.fn().mockResolvedValue({
+    householdId: 1,
+    role: "elder",
+    label: "媽媽",
+    canAdmin: false,
+    source: "env"
+  })
+}))
+vi.mock("../../src/ops/alert", () => ({ sendOpsAlert: vi.fn().mockResolvedValue(undefined) }))
+
+const { webhookLineRoute } = await import("../../src/routes/webhookLine")
+const adminCommands = await import("../../src/domain/adminCommands")
+const dailyFlow = await import("../../src/domain/dailyFlow")
+const familyMailbox = await import("../../src/domain/familyMailbox")
+const userResolver = await import("../../src/domain/userResolver")
+
+const CHANNEL_SECRET = "test-channel-secret"
+
+const TEST_ENV = {
+  LINE_CHANNEL_SECRET: CHANNEL_SECRET,
+  LINE_CHANNEL_ACCESS_TOKEN: "test-access-token",
+  DB: {} as D1Database
+} as Env
+
+const signBody = async (rawBody: string): Promise<string> => {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(CHANNEL_SECRET),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  )
+  const bytes = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(rawBody))
+  return btoa(String.fromCharCode(...new Uint8Array(bytes)))
+}
+
+const createExecutionContext = () => {
+  const tasks: Promise<unknown>[] = []
+  const ctx = {
+    waitUntil: (promise: Promise<unknown>) => {
+      tasks.push(promise)
+    },
+    passThroughOnException: () => undefined
+  } as ExecutionContext
+  return { ctx, waitForBackgroundTasks: () => Promise.all(tasks) }
+}
+
+describe("POST /webhook/line", () => {
+  afterEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it("rejects requests with an invalid signature", async () => {
+    const rawBody = JSON.stringify({ events: [] })
+
+    const response = await webhookLineRoute.request(
+      "/webhook/line",
+      { method: "POST", headers: { "x-line-signature": "bogus" }, body: rawBody },
+      TEST_ENV
+    )
+
+    expect(response.status).toBe(401)
+  })
+
+  it("routes a text event to handleMomMessage when it is not an admin command", async () => {
+    const { ctx, waitForBackgroundTasks } = createExecutionContext()
+    const rawBody = JSON.stringify({
+      events: [
+        {
+          type: "message",
+          replyToken: "r1",
+          source: { userId: "U1" },
+          message: { type: "text", text: "蛋餅" }
+        }
+      ]
+    })
+    const signature = await signBody(rawBody)
+
+    const response = await webhookLineRoute.request(
+      "/webhook/line",
+      { method: "POST", headers: { "x-line-signature": signature }, body: rawBody },
+      TEST_ENV,
+      ctx
+    )
+    await waitForBackgroundTasks()
+
+    expect(response.status).toBe(200)
+    expect(dailyFlow.handleMomMessage).toHaveBeenCalledWith(
+      TEST_ENV,
+      TEST_ENV.DB,
+      "U1",
+      {
+        channel: "line",
+        kind: "text",
+        text: "蛋餅",
+        lineReplyToken: "r1"
+      },
+      1,
+      true
+    )
+  })
+
+  it("replies directly and skips handleMomMessage when it is an admin command", async () => {
+    vi.mocked(adminCommands.handleAdminCommand).mockResolvedValueOnce("狀態：ASKED")
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true }))
+    const { ctx, waitForBackgroundTasks } = createExecutionContext()
+
+    const rawBody = JSON.stringify({
+      events: [
+        {
+          type: "message",
+          replyToken: "r1",
+          source: { userId: "SON" },
+          message: { type: "text", text: "狀態" }
+        }
+      ]
+    })
+    const signature = await signBody(rawBody)
+
+    await webhookLineRoute.request(
+      "/webhook/line",
+      { method: "POST", headers: { "x-line-signature": signature }, body: rawBody },
+      TEST_ENV,
+      ctx
+    )
+    await waitForBackgroundTasks()
+
+    expect(dailyFlow.handleMomMessage).not.toHaveBeenCalled()
+    vi.unstubAllGlobals()
+  })
+
+  it("routes an audio event to handleMomMessage with the message id and duration", async () => {
+    const { ctx, waitForBackgroundTasks } = createExecutionContext()
+    const rawBody = JSON.stringify({
+      events: [
+        {
+          type: "message",
+          replyToken: "r2",
+          source: { userId: "U1" },
+          message: { type: "audio", id: "m1", duration: 8000 }
+        }
+      ]
+    })
+    const signature = await signBody(rawBody)
+
+    await webhookLineRoute.request(
+      "/webhook/line",
+      { method: "POST", headers: { "x-line-signature": signature }, body: rawBody },
+      TEST_ENV,
+      ctx
+    )
+    await waitForBackgroundTasks()
+
+    expect(dailyFlow.handleMomMessage).toHaveBeenCalledWith(
+      TEST_ENV,
+      TEST_ENV.DB,
+      "U1",
+      {
+        channel: "line",
+        kind: "voice",
+        voiceRefId: "m1",
+        durationMs: 8000,
+        lineReplyToken: "r2"
+      },
+      1,
+      true
+    )
+  })
+
+  it("routes non-mom family text to the family mailbox with the sender label", async () => {
+    vi.mocked(userResolver.resolveIdentity).mockResolvedValueOnce({
+      householdId: 9,
+      role: "family",
+      label: "家人",
+      canAdmin: false,
+      source: "db"
+    })
+    const { ctx, waitForBackgroundTasks } = createExecutionContext()
+    const rawBody = JSON.stringify({
+      events: [
+        {
+          type: "message",
+          replyToken: "r3",
+          source: { userId: "GRANDCHILD" },
+          message: { type: "text", text: "阿嬤我週末去看妳" }
+        }
+      ]
+    })
+    const signature = await signBody(rawBody)
+
+    await webhookLineRoute.request(
+      "/webhook/line",
+      { method: "POST", headers: { "x-line-signature": signature }, body: rawBody },
+      TEST_ENV,
+      ctx
+    )
+    await waitForBackgroundTasks()
+
+    expect(familyMailbox.handleFamilyMailboxMessage).toHaveBeenCalledWith(
+      TEST_ENV,
+      TEST_ENV.DB,
+      {
+        channel: "line",
+        kind: "text",
+        text: "阿嬤我週末去看妳",
+        senderLabel: "家人"
+      },
+      9
+    )
+  })
+
+  it("passes a LINE group reply token to the family mailbox", async () => {
+    vi.mocked(userResolver.resolveIdentity).mockResolvedValueOnce({
+      householdId: 9,
+      role: "family",
+      label: "家人",
+      canAdmin: false,
+      source: "db"
+    })
+    const { ctx, waitForBackgroundTasks } = createExecutionContext()
+    const rawBody = JSON.stringify({
+      events: [
+        {
+          type: "message",
+          replyToken: "group-ack",
+          source: { userId: "GRANDCHILD", groupId: "G1" },
+          message: { type: "text", text: "阿嬤我到家了" }
+        }
+      ]
+    })
+    const signature = await signBody(rawBody)
+
+    await webhookLineRoute.request(
+      "/webhook/line",
+      { method: "POST", headers: { "x-line-signature": signature }, body: rawBody },
+      TEST_ENV,
+      ctx
+    )
+    await waitForBackgroundTasks()
+
+    expect(familyMailbox.handleFamilyMailboxMessage).toHaveBeenCalledWith(
+      TEST_ENV,
+      TEST_ENV.DB,
+      {
+        channel: "line",
+        kind: "text",
+        text: "阿嬤我到家了",
+        lineChatType: "group",
+        lineReplyToken: "group-ack",
+        senderLabel: "家人"
+      },
+      9
+    )
+  })
+
+  it("routes shared feature buttons from a family group member to handleMomMessage", async () => {
+    vi.mocked(userResolver.resolveIdentity).mockResolvedValueOnce({
+      householdId: 9,
+      role: "family",
+      label: "家人",
+      canAdmin: false,
+      source: "db"
+    })
+    const { ctx, waitForBackgroundTasks } = createExecutionContext()
+    const rawBody = JSON.stringify({
+      events: [
+        {
+          type: "message",
+          replyToken: "group-reply",
+          source: { userId: "SON", groupId: "G1" },
+          message: { type: "text", text: "🌿 東方智慧" }
+        }
+      ]
+    })
+    const signature = await signBody(rawBody)
+
+    await webhookLineRoute.request(
+      "/webhook/line",
+      { method: "POST", headers: { "x-line-signature": signature }, body: rawBody },
+      TEST_ENV,
+      ctx
+    )
+    await waitForBackgroundTasks()
+
+    expect(dailyFlow.handleMomMessage).toHaveBeenCalledWith(
+      TEST_ENV,
+      TEST_ENV.DB,
+      "SON",
+      {
+        channel: "line",
+        kind: "text",
+        text: "🌿 東方智慧",
+        lineReplyToken: "group-reply"
+      },
+      9,
+      true
+    )
+    expect(familyMailbox.handleFamilyMailboxMessage).not.toHaveBeenCalled()
+  })
+})

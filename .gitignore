@@ -1,0 +1,17 @@
+# 本機與個人部署設定不進公開 Git，避免 Cloudflare 資源 ID、R2 網址、LINE ID 與家庭／看護個人設定外流。
+.env
+.env.*
+node_modules
+.wrangler
+.dev.vars
+.dev.vars.*
+wrangler.toml
+wrangler.jsonc
+private/
+dist
+*.log
+coverage
+
+# 公開設定範本保留在版控中
+!.dev.vars.example
+!wrangler.toml.example
