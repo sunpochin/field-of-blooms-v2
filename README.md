@@ -59,20 +59,27 @@ npm run eval:dry
 
 ### LLM Eval（Prompt 回歸與模型升級評測）
 
-本專案內建兩層式輕量 LLM Eval（直接引用線上 `src/gemini/prompt.ts` 與 `src/privacy/sensitiveFilter.ts`，使用去識別化合成家庭資料）：
+本專案內建兩層式輕量 LLM Eval（直接引用線上 `src/gemini/prompt.ts` 與 `src/privacy/sensitiveFilter.ts`，使用去識別化合成家庭資料），且已設定三重防呆讓維護者**無需死記指令**：
+
+1. **PR CI 自動離線檢查**：每次 push／PR 都會自動跑 `npm run eval:dry`。
+2. **AI Agent 自動檢查**：依 `AGENTS.md` 規範，Agent 修改 prompt、經文、安全過濾或模型設定時，會自動執行 `eval:dry` 與 `eval:check`。
+3. **GitHub Actions PR 自動實機評測**：同 repo PR 修改到 prompt／經文／模型時，`.github/workflows/eval.yml` 會自動跑實機評測、自動對比 `evals/baselines/default.json` 並直接在 PR 留言報告（需先透過 `gh secret set GEMINI_API_KEY` 設定 Secret，選填 `OPENAI_API_KEY` 啟用跨模型裁判）。
+
+本機短指令速查（無需記參數旗標）：
 
 ```bash
+# 改動 prompt 或換模型後自動對照預設基準線（evals/baselines/default.json）
+npm run eval:check
+npm run eval:check -- --model gemini-2.5-flash-lite
+
+# 只測經文類別省時間（一樣會自動比對基準線）
+npm run eval:scripture
+
+# 建立或更新預設基準線（實機跑完存入 evals/baselines/default.json）
+npm run eval:baseline
+
 # 離線驗證 20 題案例組裝與第一層決定性規則（PR CI 會自動跑）
 npm run eval:dry
-
-# 本機跑真實 Gemini 評測並存成基準線（需在環境變數或 .dev.vars 設定 API Key）
-npm run eval -- --provider gemini --model gemini-2.5-flash --save baseline.json
-
-# 改動 prompt 或換模型後與基準線比對是否有退化
-npm run eval -- --provider gemini --model gemini-2.5-flash-lite --baseline evals/results/baseline.json
-
-# 只跑經文類別，或只跑免費的第一層檢查（--no-judge）
-npm run eval -- --category scripture --no-judge
 ```
 
 本機 D1 migration：

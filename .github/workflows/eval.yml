@@ -1,10 +1,22 @@
-# 檔案用途：提供 GitHub Actions 手動觸發的真實 LLM Eval workflow（支援選擇模型與跨模型裁判，不上架至 self-hosted runner）。
-# 所在層：.github/workflows/；僅由 workflow_dispatch 手動啟動，避免 PR 期間無謂消耗 API 額度或因模型波動卡住合併。
-# 主要關聯：evals/run.ts、.github/workflows/ci.yml。
+# 檔案用途：提供 PR 修改 prompt/模型時自動觸發與手動觸發的真實 LLM Eval workflow（支援預設基準線比對、Job Summary 與 PR 留言，不上架至 self-hosted runner）。
+# 所在層：.github/workflows/；僅在同 repo PR 觸及相關檔案或 workflow_dispatch 手動啟動時於 GitHub 代管的 ubuntu-latest 執行。
+# 主要關聯：evals/run.ts、evals/baselines/default.json、.github/workflows/ci.yml。
 
-name: LLM Eval (Manual)
+name: LLM Eval
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/gemini/**"
+      - "src/openai/**"
+      - "src/domain/bibleVerses.ts"
+      - "src/domain/quranVerses.ts"
+      - "src/domain/chat.ts"
+      - "src/privacy/sensitiveFilter.ts"
+      - "evals/**"
+      - "wrangler.toml.example"
+      - ".github/workflows/eval.yml"
   workflow_dispatch:
     inputs:
       provider:
@@ -36,38 +48,150 @@ on:
         required: true
         default: true
         type: boolean
+      use_baseline:
+        description: "Compare against tracked default baseline if present"
+        required: true
+        default: true
+        type: boolean
+
+concurrency:
+  group: llm-eval-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
 
 jobs:
   eval:
-    # 公開 repo 一律使用 GitHub 代管 ubuntu-latest，絕不掛載本機 self-hosted runner 以免 fork PR 執行風險
+    # 公開 repo 一律使用 GitHub 代管 ubuntu-latest，且 PR 僅限同 repo 分支執行，避免 fork PR 觸碰 Secrets 或執行未受信任變更
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - name: Run live LLM evaluation
+      - name: Check API keys
+        id: keys
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PROVIDER: ${{ inputs.provider }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
-          ARGS="--provider ${{ inputs.provider }} --save eval-report.json"
-          if [ -n "${{ inputs.model }}" ]; then
-            ARGS="$ARGS --model ${{ inputs.model }}"
+          PROVIDER="${INPUT_PROVIDER:-gemini}"
+          HAS_KEY=false
+          if [ "$PROVIDER" = "gemini" ] && [ -n "$GEMINI_API_KEY" ]; then
+            HAS_KEY=true
+          elif [ "$PROVIDER" = "openai" ] && [ -n "$OPENAI_API_KEY" ]; then
+            HAS_KEY=true
           fi
-          if [ "${{ inputs.category }}" != "all" ]; then
-            ARGS="$ARGS --category ${{ inputs.category }}"
+
+          if [ "$HAS_KEY" != "true" ]; then
+            echo "can_run=false" >> "$GITHUB_OUTPUT"
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              {
+                echo "### LLM Eval Skipped (API Key Not Configured)"
+                echo ""
+                echo "尚未在 GitHub Secrets 設定 \`GEMINI_API_KEY\`，本次 PR 自動略過實機 LLM 評測（離線 \`eval:dry\` 仍由 \`CI\` workflow 嚴格把關）。"
+                echo ""
+                echo "若要啟用 PR 自動實機評測，請在本機執行："
+                echo "\`\`\`bash"
+                echo "gh secret set GEMINI_API_KEY"
+                echo "# 選填：設定 OPENAI_API_KEY 可啟用跨模型裁判（Cross-Provider Judge）"
+                echo "gh secret set OPENAI_API_KEY"
+                echo "\`\`\`"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            else
+              echo "Missing required API key for provider: $PROVIDER" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::Missing required API key secret for provider '$PROVIDER'."
+              exit 1
+            fi
           fi
-          if [ "${{ inputs.enable_judge }}" != "true" ]; then
-            ARGS="$ARGS --no-judge"
+
+          echo "can_run=true" >> "$GITHUB_OUTPUT"
+
+      - if: steps.keys.outputs.can_run == 'true'
+        uses: actions/checkout@v4
+
+      - if: steps.keys.outputs.can_run == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - if: steps.keys.outputs.can_run == 'true'
+        run: npm ci
+
+      - name: Run live LLM evaluation
+        if: steps.keys.outputs.can_run == 'true'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PROVIDER: ${{ inputs.provider }}
+          INPUT_MODEL: ${{ inputs.model }}
+          INPUT_CATEGORY: ${{ inputs.category }}
+          INPUT_ENABLE_JUDGE: ${{ inputs.enable_judge }}
+          INPUT_USE_BASELINE: ${{ inputs.use_baseline }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          PROVIDER="${INPUT_PROVIDER:-gemini}"
+          ARGS=(--provider "$PROVIDER" --save eval-report.json --markdown-summary evals/results/eval-summary.md)
+          if [ "$EVENT_NAME" = "pull_request" ] || [ "${INPUT_USE_BASELINE:-true}" = "true" ]; then
+            ARGS+=(--auto-baseline)
           fi
-          npm run eval -- $ARGS
+          if [ -n "$INPUT_MODEL" ]; then
+            ARGS+=(--model "$INPUT_MODEL")
+          fi
+          if [ -n "$INPUT_CATEGORY" ] && [ "$INPUT_CATEGORY" != "all" ]; then
+            ARGS+=(--category "$INPUT_CATEGORY")
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${INPUT_ENABLE_JUDGE:-true}" != "true" ]; then
+            ARGS+=(--no-judge)
+          fi
+          npm run eval -- "${ARGS[@]}"
+
+      - name: Publish Job Summary
+        if: always() && steps.keys.outputs.can_run == 'true'
+        run: |
+          if [ -f evals/results/eval-summary.md ]; then
+            cat evals/results/eval-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Comment on Pull Request
+        if: always() && github.event_name == 'pull_request' && steps.keys.outputs.can_run == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO_FULL_NAME: ${{ github.repository }}
+        run: |
+          if [ ! -f evals/results/eval-summary.md ]; then
+            exit 0
+          fi
+
+          MARKER="<!-- field-of-blooms-llm-eval -->"
+          BODY_FILE="evals/results/pr-comment.md"
+          printf '%s\n' "$MARKER" > "$BODY_FILE"
+          cat evals/results/eval-summary.md >> "$BODY_FILE"
+
+          # 不可用 `[...] | first // ""` 搭配 --paginate，否則沒命中的頁次會各印一空行造成 EXISTING_ID 含換行；改為僅印出命中 ID 並取第一筆
+          EXISTING_ID=$(gh api "repos/${REPO_FULL_NAME}/issues/${PR_NUMBER}/comments" --paginate \
+            --jq ".[] | select(.body | contains(\"${MARKER}\")) | .id" | sed -n '1p')
+
+          if [ -n "$EXISTING_ID" ]; then
+            gh api "repos/${REPO_FULL_NAME}/issues/comments/${EXISTING_ID}" \
+              -X PATCH \
+              -F "body=@${BODY_FILE}" >/dev/null
+          else
+            gh api "repos/${REPO_FULL_NAME}/issues/${PR_NUMBER}/comments" \
+              -X POST \
+              -F "body=@${BODY_FILE}" >/dev/null
+          fi
+
       - name: Upload eval report artifact
-        if: always()
+        if: always() && steps.keys.outputs.can_run == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: llm-eval-report-${{ inputs.provider }}
-          path: evals/results/eval-report.json
+          name: llm-eval-report-${{ inputs.provider || 'gemini' }}
+          path: |
+            evals/results/eval-report.json
+            evals/results/eval-summary.md
           if-no-files-found: warn

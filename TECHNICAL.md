@@ -6,6 +6,41 @@
 
 # TECHNICAL.md
 
+## 2026-12-26 — LLM Eval 自動觸發、預設基準線與 PR 報告 (Automated Eval Triggers & Tracked Baseline)
+
+### English
+
+Automated the LLM Eval workflow and simplified CLI ergonomics so prompt/model regressions are caught automatically without relying on human memory:
+
+1. **Zero-Memorization CLI & Pure Resolver (`evals/cli.ts`, `evals/run.ts`, `package.json`)**:
+   - Extracted pure CLI parsing (`parseCliArgs`) and baseline resolution (`resolveBaselineChoice`) into `evals/cli.ts` with zero Node built-ins so it stays compatible with `tsconfig.json` (which only excludes `evals/run.ts`).
+   - Added `--auto-baseline` (resolving `evals/baselines/default.json` when present, or skipping with a clear notice if absent or in `--dry-run`) and `--markdown-summary <path>` (`formatMarkdownReport` in `evals/report.ts`).
+   - Added short npm scripts: `eval:check`, `eval:scripture`, and `eval:baseline`, plus a guard preventing `--dry-run --save` from overwriting `evals/baselines/`.
+2. **Automatic Prompt-PR Evaluation (`.github/workflows/eval.yml`)**:
+   - Triggered `.github/workflows/eval.yml` automatically on `pull_request` to `main` when prompt, scripture, safety filter, eval, or model config files change (in addition to `workflow_dispatch`), restricted to same-repo PRs on `ubuntu-latest` with `concurrency` cancellation.
+   - Added graceful secret gating: if `GEMINI_API_KEY` is not yet configured in GitHub Secrets, `pull_request` runs write setup instructions to `$GITHUB_STEP_SUMMARY` and exit 0 (never blocking unrelated PRs), whereas manual `workflow_dispatch` fails fast. When run, the workflow posts a single sticky PR comment (`<!-- field-of-blooms-llm-eval -->`) and appends to Job Summary.
+3. **AI Agent Auto-Trigger (`AGENTS.md`)**:
+   - Added `LLM Eval Auto-Trigger Rule` requiring AI agents modifying prompt/scripture/safety/model files to automatically run `npm run eval:dry`, run `npm run eval:check` whenever local keys exist, and refresh `evals/baselines/default.json` on intentional upgrades.
+4. **Rejected Alternatives**:
+   - Failing PRs hard when `GEMINI_API_KEY` is absent in GitHub Secrets (would block merges before secrets are provisioned).
+   - Scheduled weekly live cron runs in CI (deferred to avoid unprompted API spend when prompts haven't changed; can be added later with one `schedule:` block).
+
+### 中文版
+
+為了解決開發者容易忘記手動跑 LLM Eval 的問題，將評測流程自動化並簡化為免記憶短指令：
+
+1. **短指令與自動基準線解析（`evals/cli.ts`、`evals/run.ts`、`package.json`）**：
+   - 抽離無 Node 相依的純函式模組 `evals/cli.ts`，支援 `--auto-baseline` 與 `--markdown-summary`，並補上 `npm run eval:check`、`eval:scripture`、`eval:baseline` 短指令；同時阻擋 `--dry-run --save` 寫入 `evals/baselines/`，避免離線假資料覆蓋實機基準線。
+2. **PR 改到 Prompt 時自動跑實機評測（`.github/workflows/eval.yml`）**：
+   - 針對同 repo 指向 `main` 且修改 prompt、經文、安全過濾或模型設定的 PR 自動觸發實機 Eval，輸出至 GitHub Job Summary 並更新單一置頂式 PR 留言（避免洗版）。
+   - 若 GitHub Secrets 尚未設定 `GEMINI_API_KEY`，PR 觸發時會寫入清楚設定指引並安全略過（exit 0），不卡住一般開發；手動 `workflow_dispatch` 缺金鑰則明確失敗。
+3. **AI Agent 自動把關（`AGENTS.md`）**：
+   - 明定 Agent 只要改動 prompt、經文、安全規則或模型參數，就必須主動跑 `eval:dry`、本機有金鑰時自動跑 `eval:check`，並在刻意升級時主動更新 `evals/baselines/default.json`。
+
+### 小朋友版
+
+我們幫小花田的「模擬考」裝上了全自動開關！現在不用自己背那些長長的考試指令，也不用擔心忘記考：只要 AI 幫手或是 Pull Request 改到小花田的說話規則，機器人就會自動幫它考一次試、跟上次最好的成績比一比，然後直接把成績單貼在 PR 下面給你看！
+
 ## Wave 2 Privacy, Group Isolation & Care Safety (2026-12-26)
 
 ### English

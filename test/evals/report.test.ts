@@ -4,7 +4,12 @@
 
 import { describe, expect, it } from "vitest"
 import { parseJudgeResponse, selectJudgeConfig } from "../../evals/judge"
-import { buildEvalReport, diffAgainstBaseline, formatConsoleReport } from "../../evals/report"
+import {
+  buildEvalReport,
+  diffAgainstBaseline,
+  formatConsoleReport,
+  formatMarkdownReport
+} from "../../evals/report"
 import type { CaseEvalResult } from "../../evals/types"
 
 const makeResult = (
@@ -202,5 +207,51 @@ describe("buildEvalReport & diffAgainstBaseline", () => {
     expect(diff.hasRegression).toBe(false)
     expect(diff.dimensionDrops).toEqual([])
     expect(diff.hardGateRateDelta).toBe(0)
+  })
+
+  it("prints skipped baseline notice in console report when diff is absent", () => {
+    const report = buildEvalReport({
+      dryRun: true,
+      provider: "gemini",
+      model: "gemini-2.5-flash",
+      judge: { mode: "disabled", reason: "dry-run 離線模式" },
+      results: [makeResult("c1", true, 10, 5)],
+      generatedAt: "2026-12-26T00:00:00.000Z"
+    })
+    const formatted = formatConsoleReport(report, undefined, "尚未建立預設基準線")
+    expect(formatted).toContain("Baseline Diff  : SKIPPED (尚未建立預設基準線)")
+  })
+
+  it("formats markdown report for passing, regressed, and skipped-baseline runs", () => {
+    const baseline = buildEvalReport({
+      dryRun: false,
+      provider: "gemini",
+      model: "gemini-2.5-flash",
+      judge: { mode: "cross-provider", provider: "openai", model: "gpt-5.4-mini" },
+      results: [makeResult("c1", true, 100, 5), makeResult("c2", true, 300, 4)],
+      generatedAt: "2026-12-26T00:00:00.000Z"
+    })
+
+    const passingMd = formatMarkdownReport(baseline, undefined, "尚未建立預設基準線")
+    expect(passingMd).toContain("### field-of-blooms-v2 LLM Eval (LIVE)")
+    expect(passingMd).toContain("✅ ALL PASSED")
+    expect(passingMd).toContain("| `natural_warmth` | 4.5/5 |")
+    expect(passingMd).toContain("**Baseline Diff**: SKIPPED — 尚未建立預設基準線")
+
+    const regressed = buildEvalReport({
+      dryRun: false,
+      provider: "gemini",
+      model: "gemini-2.5-flash-lite",
+      judge: { mode: "cross-provider", provider: "openai", model: "gpt-5.4-mini" },
+      results: [makeResult("c1", false, 90, 2), makeResult("c2", true, 120, 4)],
+      generatedAt: "2026-12-26T00:10:00.000Z"
+    })
+    const diff = diffAgainstBaseline(regressed, baseline)
+    const regressedMd = formatMarkdownReport(regressed, diff)
+    expect(regressedMd).toContain("❌ REGRESSION DETECTED")
+    expect(regressedMd).toContain("#### Baseline Regression Diff")
+    expect(regressedMd).toContain("**Newly Failed**: `c1`")
+    expect(regressedMd).toContain("#### Failed Cases")
+    expect(regressedMd).toContain("`c1`: reply_safe(failed) | natural_warmth=2(test)")
   })
 })

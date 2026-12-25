@@ -130,6 +130,21 @@ Before applying any code review suggestion from bots, tools, or humans, the agen
 - 只更新直接受影響的文件；不要例行同步所有技術文件。
 - 開始工作前確認目前已位於獨立的任務 worktree，不要另外建立巢狀 worktree。
 
+### LLM Eval 自動觸發與基準線規範 (LLM Eval Auto-Trigger Rule)
+
+凡是修改以下任一類檔案時，Agent 必須自動執行 LLM Eval 驗證，不可等待使用者手動提醒：
+- `src/gemini/**`、`src/openai/**`
+- `src/domain/bibleVerses.ts`、`src/domain/quranVerses.ts`、`src/domain/chat.ts`
+- `src/privacy/sensitiveFilter.ts`
+- `evals/**` 或模型相關設定（如 `wrangler.toml.example`、`wrangler.toml` 的模型環境變數）
+
+執行要求：
+1. **必跑離線閘門**：自動執行 `npm run eval:dry`。
+2. **本機實機檢查與回歸比對**：確認本機環境變數或 `.dev.vars` 是否具備目標 provider 金鑰（例如 `GEMINI_API_KEY`，檢查過程絕不可印出金鑰內容）：
+   - **有金鑰時**：先視需求用 `npm run eval:scripture` 快速驗證經文改動，並在建立 PR 前自動執行完整 `npm run eval:check`（會自動比對 `evals/baselines/default.json`）。將 Hard Gate 通過率、Judge 各維度均分、P50/P95 延遲與 Baseline Diff 寫入 PR 說明與最終回報。
+   - **無金鑰時**：在回報與 PR 說明明確標註「本機無 API Key，已跑過 `eval:dry`，實機評測交由 GitHub Actions `LLM Eval` workflow 執行」。
+3. **更新預設基準線**：若本次是有意為之的 prompt 強化或模型升級且實機評測結果穩定不退化，主動執行（或建議使用者執行）`npm run eval:baseline` 更新 `evals/baselines/default.json` 並隨 PR 提交。
+
 ### Scoped-change Fast Path（小範圍任務捷徑）
 
 - 開始廣泛搜尋前先讀 [`docs/AGENT_MAP.md`](docs/AGENT_MAP.md)；它是定位索引，不取代本憲法或領域文件。
