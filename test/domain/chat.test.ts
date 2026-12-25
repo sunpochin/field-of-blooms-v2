@@ -447,3 +447,86 @@ describe("generateMealCheckIn", () => {
     expect(vi.mocked(gemini.callGemini).mock.calls[0]![0]).toContain("小美")
   })
 })
+
+describe("multi-tenant persona isolation & hasCaregiver: false", () => {
+  let fake: FakeD1
+
+  beforeEach(() => {
+    fake = new FakeD1()
+    fake.addHousehold({ id: 1 })
+    fake.addHousehold({ id: 2 })
+    vi.clearAllMocks()
+  })
+
+  it("never leaks household 1 env personalization into household 2+ prompts or fallbacks", async () => {
+    const sharedEnv = {
+      CAREGIVER_NAME: "第一戶看護",
+      GATHERING_PLACE_NAME: "第一戶據點",
+      ELDER_PROFILE_HINT: "第一戶退休教師"
+    } as Env
+
+    const hh2Meal = await generateMealCheckIn(sharedEnv, asD1(fake), 13, 2)
+    expect(hh2Meal).not.toContain("第一戶看護")
+    expect(hh2Meal).not.toContain("看護")
+
+    const hh2Gathering = await generateReheGatheringReminder(sharedEnv, asD1(fake), "週二", 2)
+    expect(hh2Gathering).toContain("社區據點")
+    expect(hh2Gathering).not.toContain("第一戶據點")
+    expect(hh2Gathering).not.toContain("第一戶看護")
+
+    await repo.setHouseholdSettings(asD1(fake), 2, {
+      gatheringPlaceName: "向日葵日照中心",
+      elderProfileHint: "喜歡種花的退休阿公",
+      hasCaregiver: false
+    })
+    vi.mocked(gemini.callGemini).mockResolvedValue("今天去向日葵日照中心很開心喔 🌼")
+
+    await generateMomReply(
+      {
+        ...sharedEnv,
+        GEMINI_API_KEY: "test-key"
+      },
+      asD1(fake),
+      { mode: "chat", momText: "早安", householdId: 2 }
+    )
+    const chatPrompt = vi.mocked(gemini.callGemini).mock.calls[0]![0]
+    expect(chatPrompt).toContain("喜歡種花的退休阿公")
+    expect(chatPrompt).not.toContain("第一戶看護")
+    expect(chatPrompt).not.toContain("第一戶退休教師")
+  })
+
+  it("allows D1 household settings to override env defaults for household 1 as well", async () => {
+    await repo.setHouseholdSettings(asD1(fake), 1, {
+      caregiverName: "阿芳",
+      gatheringPlaceName: "新民活動中心",
+      hasCaregiver: true
+    })
+    const envWithFallback = {
+      CAREGIVER_NAME: "舊看護",
+      GATHERING_PLACE_NAME: "舊據點"
+    } as Env
+
+    const meal = await generateMealCheckIn(envWithFallback, asD1(fake), 19, 1)
+    expect(meal).toContain("阿芳")
+    expect(meal).not.toContain("舊看護")
+
+    const gathering = await generateReheGatheringReminder(envWithFallback, asD1(fake), "週三", 1)
+    expect(gathering).toContain("新民活動中心")
+    expect(gathering).not.toContain("舊據點")
+  })
+
+  it("omits caregiver and Indonesian hints when hasCaregiver is false", async () => {
+    await repo.setHouseholdSettings(asD1(fake), 2, { hasCaregiver: false })
+
+    const duolingoFallback = await generateDuolingoCheckIn({} as Env, asD1(fake), 2)
+    expect(duolingoFallback).toContain("Duolingo")
+    expect(duolingoFallback).not.toContain("看護")
+    expect(duolingoFallback).not.toContain("印尼文")
+
+    vi.mocked(gemini.callGemini).mockResolvedValue("今天有學到新單字嗎？ 🌼")
+    await generateDuolingoCheckIn(baseEnv, asD1(fake), 2)
+    const duolingoPrompt = vi.mocked(gemini.callGemini).mock.calls[0]![0]
+    expect(duolingoPrompt).not.toContain("學印尼文")
+    expect(duolingoPrompt).not.toContain("外籍照護人員幫助")
+  })
+})

@@ -148,4 +148,64 @@ describe("sendDaytimeCheckIn", () => {
     await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13)
     expect(dailyFlow.pushToMom).not.toHaveBeenCalled()
   })
+
+  it("skips disabled reminder types and filters wisdom traditions per household", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 1 })
+    fake.addHousehold({ id: 2 })
+    await repo.setLineGroupId(asD1(fake), "GROUP_2", 2)
+    await repo.setHouseholdSettings(asD1(fake), 2, {
+      enableDuolingo: false,
+      enabledWisdomTraditions: ["bible"],
+      enableMealCheckIn: true
+    })
+
+    // 第 1 次：跳過 duolingo，直接進 wisdom:bible
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 2, 13)
+    expect(dailyFlow.pushToMom).toHaveBeenLastCalledWith(
+      baseEnv,
+      asD1(fake),
+      "聖經陪伴 🌼",
+      true,
+      undefined,
+      2
+    )
+
+    // 第 2 次：進 meal
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 2, 19)
+    expect(dailyFlow.pushToMom).toHaveBeenLastCalledWith(
+      baseEnv,
+      asD1(fake),
+      "今天跟看護吃什麼呢？ 🌼",
+      true,
+      undefined,
+      2
+    )
+
+    // 第 3 次：再回到 wisdom:bible（不出現 quran/sutra/duolingo）
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 2, 13)
+    expect(dailyFlow.pushToMom).toHaveBeenLastCalledWith(
+      baseEnv,
+      asD1(fake),
+      "聖經陪伴 🌼",
+      true,
+      undefined,
+      2
+    )
+  })
+
+  it("skips without claiming slot when all daytime check-ins are disabled", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 2 })
+    await repo.setLineGroupId(asD1(fake), "GROUP_2", 2)
+    await repo.setHouseholdSettings(asD1(fake), 2, {
+      enableDuolingo: false,
+      enabledWisdomTraditions: [],
+      enableMealCheckIn: false
+    })
+
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 2, 13, "2026-07-06T13:00")
+    expect(dailyFlow.pushToMom).not.toHaveBeenCalled()
+    expect(await repo.getLastSentSlot(asD1(fake), "daytime_checkin", 2)).toBeNull()
+  })
 })

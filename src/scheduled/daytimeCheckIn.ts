@@ -19,27 +19,49 @@ import { currentHourTaipei } from "../domain/time"
 import { safeLog } from "../privacy/logGuard"
 
 export type DaytimeReminderType = "duolingo" | "wisdom" | "meal"
-export type WisdomTradition = "quran" | "bible" | "sutra"
+export type WisdomTradition = repo.WisdomTradition
 
 export const DAYTIME_REMINDER_TYPES: readonly DaytimeReminderType[] = ["duolingo", "wisdom", "meal"]
 export const WISDOM_TRADITIONS: readonly WisdomTradition[] = ["quran", "bible", "sutra"]
 
-const pickNextFromCycle = <T extends string>(cycle: readonly T[], lastValue?: string | null): T => {
+const pickNextFromCycle = <T extends string>(
+  cycle: readonly T[],
+  lastValue?: string | null
+): T | null => {
+  if (cycle.length === 0) return null
   if (!lastValue) return cycle[0]!
   const idx = cycle.indexOf(lastValue as T)
   if (idx === -1) return cycle[0]!
   return cycle[(idx + 1) % cycle.length]!
 }
 
-// 採固定輪替 (Round-Robin)，避免隨機抽樣連續出現同一種提醒而讓長輩覺得單調或膩。
-export const pickNextDaytimeReminderType = (lastType?: string | null): DaytimeReminderType =>
-  pickNextFromCycle(DAYTIME_REMINDER_TYPES, lastType)
+// 依各戶設定篩選啟用的日間關心項目，避免把 Duolingo 或不適用的關心類型推給沒有該需求的家庭。
+export const getEnabledDaytimeReminderTypes = (
+  settings: repo.ResolvedHouseholdSettings
+): DaytimeReminderType[] => {
+  const types: DaytimeReminderType[] = []
+  if (settings.enableDuolingo) types.push("duolingo")
+  if (settings.enabledWisdomTraditions.length > 0) types.push("wisdom")
+  if (settings.enableMealCheckIn) types.push("meal")
+  return types
+}
 
-export const pickNextWisdomTradition = (lastTradition?: string | null): WisdomTradition =>
-  pickNextFromCycle(WISDOM_TRADITIONS, lastTradition)
+export const hasEnabledDaytimeCheckIn = (settings: repo.ResolvedHouseholdSettings): boolean =>
+  getEnabledDaytimeReminderTypes(settings).length > 0
+
+// 採固定輪替 (Round-Robin)，避免隨機抽樣連續出現同一種提醒而讓長輩覺得單調或膩。
+export const pickNextDaytimeReminderType = (
+  lastType?: string | null,
+  enabledTypes: readonly DaytimeReminderType[] = DAYTIME_REMINDER_TYPES
+): DaytimeReminderType | null => pickNextFromCycle(enabledTypes, lastType)
+
+export const pickNextWisdomTradition = (
+  lastTradition?: string | null,
+  enabledTraditions: readonly WisdomTradition[] = WISDOM_TRADITIONS
+): WisdomTradition | null => pickNextFromCycle(enabledTraditions, lastTradition)
 
 // 主動推送只針對已由 webhook 記錄綁定的家庭群組發送；
-// 若群組尚未記錄或家庭被暫停，則靜默跳過，絕不退回個人私聊。
+// 若群組尚未記錄、家庭被暫停或所有日間關心皆停用，則靜默跳過，絕不退回個人私聊。
 export const sendDaytimeCheckIn = async (
   env: Env,
   db: D1Database,
@@ -49,6 +71,13 @@ export const sendDaytimeCheckIn = async (
 ): Promise<void> => {
   if (await repo.isPaused(db, householdId)) return
   if (!(await repo.getLineGroupId(db, householdId))) return
+
+  const settings = await repo.getHouseholdSettings(db, householdId)
+  const enabledTypes = getEnabledDaytimeReminderTypes(settings)
+  if (enabledTypes.length === 0) {
+    safeLog({ type: "daytime_checkin_skipped_disabled", detail: String(householdId) })
+    return
+  }
 
   if (slotKey) {
     // 必須在生成與推送前先以原子 UPSERT 搶佔 slot，避免同一個時段兩個併發任務同時發送。
@@ -66,14 +95,20 @@ export const sendDaytimeCheckIn = async (
 
   try {
     const lastType = await repo.getLastDaytimeReminder(db, householdId)
-    reminderType = pickNextDaytimeReminderType(lastType)
+    const nextType = pickNextDaytimeReminderType(lastType, enabledTypes)
+    if (!nextType) return
+    reminderType = nextType
     detail = reminderType
 
     if (reminderType === "duolingo") {
       message = await generateDuolingoCheckIn(env, db, householdId)
     } else if (reminderType === "wisdom") {
       const lastTradition = await repo.getLastWisdomTradition(db, householdId)
-      const tradition = pickNextWisdomTradition(lastTradition)
+      const tradition = pickNextWisdomTradition(lastTradition, settings.enabledWisdomTraditions)
+      if (!tradition) {
+        safeLog({ type: "daytime_checkin_skipped_disabled", detail: String(householdId) })
+        return
+      }
       selectedTradition = tradition
       if (tradition === "quran") {
         message = await generateQuranReply(env, db, pickRandomQuranVerse(), householdId)

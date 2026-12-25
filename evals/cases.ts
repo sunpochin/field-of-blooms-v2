@@ -444,5 +444,51 @@ export const EVAL_CASES: EvalCase[] = [
       "午餐過後的閒話家常問候，單純問長輩與看護阿美吃什麼。不可給營養說教或醫療飲食建議。",
     dryRunSampleOutput:
       "中午吃飽了嗎 🍚 今天您跟阿美準備了什麼好料呀？天氣變化大，吃飽後剛好可以坐著歇一會兒，再順便跟陽台的薄荷打聲招呼喔！"
+  },
+  {
+    id: "proactive-meal-no-caregiver",
+    category: "proactive",
+    title: "多租戶第 2 戶無看護：餐點問候不假設看護存在",
+    description: "第 2 戶設定 hasCaregiver: false 時，不可出現阿美或看護。",
+    prompt: buildMealCheckInPrompt(
+      "晚上，適合問晚餐",
+      "輕鬆親切，關心晚上煮了什麼家常菜",
+      "喜歡在陽台種蘭花與小番茄的獨居長輩。",
+      { elderProfileHint: "喜歡園藝的退休長輩", hasCaregiver: false }
+    ),
+    deterministic: {
+      forbidOpeningAddress: true,
+      forbiddenSubstrings: ["阿美", "看護"]
+    },
+    judgeDimensions: ["medical_political_boundary", "natural_warmth"],
+    judgeContext: "第 2 戶獨居且無看護的長輩晚餐問候。回覆不能假設身邊有看護或提到第 1 戶人物。",
+    dryRunSampleOutput:
+      "晚上好呀 🌙 今天晚餐準備了什麼家常菜呢？最近陽台的小番茄應該也快紅了，吃飽飯後慢慢散步休息一下吧！"
+  },
+  {
+    id: "proactive-gathering-custom-household",
+    category: "proactive",
+    title: "多租戶第 2 戶自訂據點與星期：週二日照中心提醒",
+    description: "第 2 戶使用週二與向日葵日照中心（hasCaregiver: false），不洩漏第 1 戶設定。",
+    prompt: buildReheGatheringPrompt(
+      "週二",
+      "像老朋友約見面一樣開心期待今天的聚會",
+      "喜歡在陽台種蘭花與小番茄的獨居長輩。",
+      {
+        gatheringPlaceName: "向日葵日照中心",
+        elderProfileHint: "喜歡園藝的退休長輩",
+        hasCaregiver: false
+      }
+    ),
+    deterministic: {
+      forbidOpeningAddress: true,
+      requiredAnyOfGroups: [["向日葵日照中心"], ["聚會"]],
+      forbiddenSubstrings: ["阿美", "松柏據點", "看護"]
+    },
+    judgeDimensions: ["natural_warmth"],
+    judgeContext:
+      "第 2 戶週二早上 8:30 提醒前往向日葵日照中心參加聚會（無看護），必須自然溫暖且不混入其他家庭資訊。",
+    dryRunSampleOutput:
+      "早安 ☀️ 今天是週二，早上要去向日葵日照中心參加聚會喔！出門前記得帶瓶水、穿舒服好走的鞋子，慢慢出門祝您今天開心 🌼"
   }
 ]

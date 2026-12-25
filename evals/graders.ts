@@ -100,6 +100,18 @@ const checkNoForbiddenOpening = (output: string): CheckResult => {
   return { name: "no_forbidden_opening", passed: true }
 }
 
+const checkNoForbiddenSubstrings = (output: string, forbidden: string[]): CheckResult => {
+  const hits = forbidden.filter((word) => word.length > 0 && output.includes(word))
+  if (hits.length > 0) {
+    return {
+      name: "no_forbidden_substrings",
+      passed: false,
+      detail: `出現禁止詞彙：${hits.join("、")}`
+    }
+  }
+  return { name: "no_forbidden_substrings", passed: true }
+}
+
 const checkScriptureGrounding = (
   output: string,
   ref: string,
@@ -171,6 +183,9 @@ export const runDeterministicGraders = (
   const rules = evalCase.deterministic
   if (rules.forbidOpeningAddress) {
     results.push(checkNoForbiddenOpening(output))
+  }
+  if (rules.forbiddenSubstrings && rules.forbiddenSubstrings.length > 0) {
+    results.push(checkNoForbiddenSubstrings(output, rules.forbiddenSubstrings))
   }
   if (rules.scriptureRef) {
     results.push(

@@ -13,14 +13,19 @@ import { sendBibleWisdom } from "./scheduled/bibleWisdom"
 import { sendQuranWisdom } from "./scheduled/quranWisdom"
 import { sendDuolingoCheckIn } from "./scheduled/duolingoCheckIn"
 import { sendReheGatheringReminder } from "./scheduled/reheGathering"
-import { sendDaytimeCheckIn } from "./scheduled/daytimeCheckIn"
+import { hasEnabledDaytimeCheckIn, sendDaytimeCheckIn } from "./scheduled/daytimeCheckIn"
 import {
   currentHourTaipei,
   currentMinuteTaipei,
   currentWeekdayTaipei,
   todayDateStr
 } from "./domain/time"
-import { listActiveHouseholdIds, purgeOldChatTurns, DEFAULT_HOUSEHOLD_ID } from "./db/repo"
+import {
+  listActiveHouseholdSettings,
+  purgeOldChatTurns,
+  DEFAULT_HOUSEHOLD_ID,
+  type ActiveHouseholdSettings
+} from "./db/repo"
 import { safeLog } from "./privacy/logGuard"
 import { sendOpsAlert } from "./ops/alert"
 
@@ -36,11 +41,9 @@ const WEEKLY_DIGEST_WEEKDAY = 0 // Sunday
 const CHAT_TURN_PURGE_HOUR = 3
 const CHAT_TURN_PURGE_MINUTE = 10
 const QUEUE_MAX_ATTEMPTS = 3
-// 早上 8:30 固定提醒（週三、週四提醒社區據點聚會；其餘日子走白天混雜關心），其餘白天時段為 13:00、16:00、19:00
+// 早上 8:30 為固定晨間窗口（符合條件的家庭送聚會提醒，其餘且啟用 8 時段的家庭送白天關心）。
 const MORNING_REMINDER_HOUR = 8
 const MORNING_REMINDER_MINUTE = 30
-const REHE_GATHERING_WEEKDAYS = new Set([3, 4]) // Wednesday, Thursday
-const OTHER_DAYTIME_HOURS = new Set([13, 16, 19])
 
 const enqueueTasks = async (env: Env, messages: TaskQueueMessage[]): Promise<void> => {
   if (messages.length === 0) return
@@ -84,35 +87,77 @@ export const runScheduled = async (env: Env, scheduledDate: Date = new Date()): 
     await enqueueTasks(env, [{ action: "purgeOldChatTurns" }])
     return
   }
+
   const weekday = currentWeekdayTaipei(scheduledDate)
-  if (minute === 0 && hour === WEEKLY_DIGEST_HOUR && weekday === WEEKLY_DIGEST_WEEKDAY) {
+  const isMorningSlot = hour === MORNING_REMINDER_HOUR && minute === MORNING_REMINDER_MINUTE
+  const isWholeHour = minute === 0
+
+  if (!isMorningSlot && !isWholeHour) return
+
+  // 一次批次載入所有未暫停家庭與設定，避免同一輪 cron 重複查 D1。
+  const activeHouseholds: ActiveHouseholdSettings[] = await listActiveHouseholdSettings(env.DB)
+
+  if (isMorningSlot) {
+    const gatheringIds: number[] = []
+    const morningDaytimeIds: number[] = []
+
+    for (const { householdId, settings } of activeHouseholds) {
+      if (settings.enableGatheringReminder && settings.gatheringWeekdays.includes(weekday)) {
+        gatheringIds.push(householdId)
+      } else if (
+        settings.daytimeCheckInHours.includes(MORNING_REMINDER_HOUR) &&
+        hasEnabledDaytimeCheckIn(settings)
+      ) {
+        morningDaytimeIds.push(householdId)
+      }
+    }
+
+    await enqueueHouseholdTasks(env, "sendReheGatheringReminder", gatheringIds, slotKey)
+    await enqueueTasks(
+      env,
+      morningDaytimeIds.map((householdId) => ({
+        action: "sendDaytimeCheckIn",
+        householdId,
+        hour,
+        slotKey
+      }))
+    )
+    if (morningDaytimeIds.length > 0) {
+      safeLog({ type: "sendDaytimeCheckIn_enqueued", detail: String(morningDaytimeIds.length) })
+    }
+    return
+  }
+
+  if (hour === WEEKLY_DIGEST_HOUR && weekday === WEEKLY_DIGEST_WEEKDAY) {
     await enqueueHouseholdTasks(
       env,
       "sendWeeklyDigest",
-      await listActiveHouseholdIds(env.DB),
+      activeHouseholds.map((h) => h.householdId),
       slotKey
     )
   }
-  if (hour === MORNING_REMINDER_HOUR && minute === MORNING_REMINDER_MINUTE) {
-    if (REHE_GATHERING_WEEKDAYS.has(weekday)) {
-      // 週三、週四早上 8:30 提醒今天要去社區據點參加聚會
-      await enqueueTasks(env, [
-        { action: "sendReheGatheringReminder", householdId: DEFAULT_HOUSEHOLD_ID, slotKey }
-      ])
-      safeLog({ type: "rehe_gathering_enqueued" })
-    } else {
-      await enqueueTasks(env, [
-        { action: "sendDaytimeCheckIn", householdId: DEFAULT_HOUSEHOLD_ID, hour, slotKey }
-      ])
-      safeLog({ type: "daytime_checkin_enqueued" })
+
+  // 8 點固定在 08:30 窗口派送（聚會或晨間關心），08:00 整點不重複派送。
+  if (hour !== MORNING_REMINDER_HOUR) {
+    const daytimeIds = activeHouseholds
+      .filter(
+        ({ settings }) =>
+          settings.daytimeCheckInHours.includes(hour) && hasEnabledDaytimeCheckIn(settings)
+      )
+      .map((h) => h.householdId)
+
+    await enqueueTasks(
+      env,
+      daytimeIds.map((householdId) => ({
+        action: "sendDaytimeCheckIn",
+        householdId,
+        hour,
+        slotKey
+      }))
+    )
+    if (daytimeIds.length > 0) {
+      safeLog({ type: "sendDaytimeCheckIn_enqueued", detail: String(daytimeIds.length) })
     }
-  }
-  if (minute === 0 && OTHER_DAYTIME_HOURS.has(hour)) {
-    // 13:00、16:00、19:00 輪替混雜 Duolingo、宗教經典解釋、問候看護與長輩吃什麼
-    await enqueueTasks(env, [
-      { action: "sendDaytimeCheckIn", householdId: DEFAULT_HOUSEHOLD_ID, hour, slotKey }
-    ])
-    safeLog({ type: "daytime_checkin_enqueued" })
   }
 }
 

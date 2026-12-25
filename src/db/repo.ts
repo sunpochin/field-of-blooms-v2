@@ -168,6 +168,213 @@ export const releaseClaimedSlot = async (
 const isMissingHouseholdsTable = (error: unknown): boolean =>
   error instanceof Error && error.message.includes("no such table: households")
 
+const isMissingHouseholdsOrSettingsColumn = (error: unknown): boolean =>
+  isMissingHouseholdsTable(error) ||
+  (error instanceof Error && error.message.includes("no such column: settings_json"))
+
+export type WisdomTradition = "quran" | "bible" | "sutra"
+
+const VALID_WISDOM_TRADITIONS = new Set<WisdomTradition>(["quran", "bible", "sutra"])
+
+export interface HouseholdSettings {
+  caregiverName?: string
+  gatheringPlaceName?: string
+  elderProfileHint?: string
+  hasCaregiver?: boolean
+  enableDuolingo?: boolean
+  enableMealCheckIn?: boolean
+  enableGatheringReminder?: boolean
+  gatheringWeekdays?: number[]
+  enabledWisdomTraditions?: WisdomTradition[]
+  daytimeCheckInHours?: number[]
+}
+
+export interface ResolvedHouseholdSettings {
+  caregiverName?: string
+  gatheringPlaceName?: string
+  elderProfileHint?: string
+  hasCaregiver: boolean
+  enableDuolingo: boolean
+  enableMealCheckIn: boolean
+  enableGatheringReminder: boolean
+  gatheringWeekdays: number[]
+  enabledWisdomTraditions: WisdomTradition[]
+  daytimeCheckInHours: number[]
+}
+
+export interface ActiveHouseholdSettings {
+  householdId: number
+  settings: ResolvedHouseholdSettings
+}
+
+const householdSettingsConfigKey = (householdId: number): string =>
+  `household_settings:${householdId}`
+
+const sanitizeBoundedUniqueInts = (
+  value: unknown,
+  min: number,
+  max: number
+): number[] | undefined => {
+  if (!Array.isArray(value)) return undefined
+  const seen = new Set<number>()
+  for (const item of value) {
+    if (typeof item === "number" && Number.isInteger(item) && item >= min && item <= max) {
+      seen.add(item)
+    }
+  }
+  return [...seen]
+}
+
+const sanitizeWisdomTraditions = (value: unknown): WisdomTradition[] | undefined => {
+  if (!Array.isArray(value)) return undefined
+  const seen = new Set<WisdomTradition>()
+  for (const item of value) {
+    if (typeof item === "string" && VALID_WISDOM_TRADITIONS.has(item as WisdomTradition)) {
+      seen.add(item as WisdomTradition)
+    }
+  }
+  return [...seen]
+}
+
+const sanitizeOptionalString = (value: unknown): string | undefined => {
+  if (typeof value !== "string") return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+const sanitizeHouseholdSettingsObject = (obj: Record<string, unknown>): HouseholdSettings => {
+  const result: HouseholdSettings = {}
+  const caregiverName = sanitizeOptionalString(obj.caregiverName)
+  const gatheringPlaceName = sanitizeOptionalString(obj.gatheringPlaceName)
+  const elderProfileHint = sanitizeOptionalString(obj.elderProfileHint)
+  if (caregiverName !== undefined) result.caregiverName = caregiverName
+  if (gatheringPlaceName !== undefined) result.gatheringPlaceName = gatheringPlaceName
+  if (elderProfileHint !== undefined) result.elderProfileHint = elderProfileHint
+
+  if (typeof obj.hasCaregiver === "boolean") result.hasCaregiver = obj.hasCaregiver
+  if (typeof obj.enableDuolingo === "boolean") result.enableDuolingo = obj.enableDuolingo
+  if (typeof obj.enableMealCheckIn === "boolean") result.enableMealCheckIn = obj.enableMealCheckIn
+  if (typeof obj.enableGatheringReminder === "boolean") {
+    result.enableGatheringReminder = obj.enableGatheringReminder
+  }
+
+  const gatheringWeekdays = sanitizeBoundedUniqueInts(obj.gatheringWeekdays, 0, 6)
+  if (gatheringWeekdays !== undefined) result.gatheringWeekdays = gatheringWeekdays
+
+  const enabledWisdomTraditions = sanitizeWisdomTraditions(obj.enabledWisdomTraditions)
+  if (enabledWisdomTraditions !== undefined) {
+    result.enabledWisdomTraditions = enabledWisdomTraditions
+  }
+
+  const daytimeCheckInHours = sanitizeBoundedUniqueInts(obj.daytimeCheckInHours, 0, 23)
+  if (daytimeCheckInHours !== undefined) result.daytimeCheckInHours = daytimeCheckInHours
+
+  return result
+}
+
+export const parseHouseholdSettings = (rawJson: string | null | undefined): HouseholdSettings => {
+  if (!rawJson || rawJson.trim().length === 0) return {}
+  try {
+    const parsed: unknown = JSON.parse(rawJson)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      safeLog({ type: "household_settings_parse_failed", detail: "non_object" })
+      return {}
+    }
+    return sanitizeHouseholdSettingsObject(parsed as Record<string, unknown>)
+  } catch {
+    safeLog({ type: "household_settings_parse_failed", detail: "invalid_json" })
+    return {}
+  }
+}
+
+export const resolveHouseholdSettings = (
+  householdId: number,
+  raw?: HouseholdSettings | null
+): ResolvedHouseholdSettings => {
+  const isDefault = householdId === DEFAULT_HOUSEHOLD_ID
+  // 只有預設家庭 (1) 保留既有照護習慣預設值；第 2 戶起採中性保守預設，避免誤推看護或特定宗教提醒。
+  const defaults: ResolvedHouseholdSettings = isDefault
+    ? {
+        hasCaregiver: true,
+        enableDuolingo: true,
+        enableMealCheckIn: true,
+        enableGatheringReminder: true,
+        gatheringWeekdays: [3, 4],
+        enabledWisdomTraditions: ["quran", "bible", "sutra"],
+        daytimeCheckInHours: [8, 13, 16, 19]
+      }
+    : {
+        hasCaregiver: false,
+        enableDuolingo: false,
+        enableMealCheckIn: true,
+        enableGatheringReminder: false,
+        gatheringWeekdays: [],
+        enabledWisdomTraditions: [],
+        daytimeCheckInHours: [13, 19]
+      }
+
+  if (!raw) return defaults
+  return {
+    ...(raw.caregiverName !== undefined ? { caregiverName: raw.caregiverName } : {}),
+    ...(raw.gatheringPlaceName !== undefined ? { gatheringPlaceName: raw.gatheringPlaceName } : {}),
+    ...(raw.elderProfileHint !== undefined ? { elderProfileHint: raw.elderProfileHint } : {}),
+    hasCaregiver: raw.hasCaregiver ?? defaults.hasCaregiver,
+    enableDuolingo: raw.enableDuolingo ?? defaults.enableDuolingo,
+    enableMealCheckIn: raw.enableMealCheckIn ?? defaults.enableMealCheckIn,
+    enableGatheringReminder: raw.enableGatheringReminder ?? defaults.enableGatheringReminder,
+    gatheringWeekdays: raw.gatheringWeekdays ?? defaults.gatheringWeekdays,
+    enabledWisdomTraditions: raw.enabledWisdomTraditions ?? defaults.enabledWisdomTraditions,
+    daytimeCheckInHours: raw.daytimeCheckInHours ?? defaults.daytimeCheckInHours
+  }
+}
+
+export const getHouseholdSettings = async (
+  db: D1Database,
+  householdId = DEFAULT_HOUSEHOLD_ID
+): Promise<ResolvedHouseholdSettings> => {
+  try {
+    const row = await db
+      .prepare("SELECT settings_json FROM households WHERE id = ?")
+      .bind(householdId)
+      .first<{ settings_json: string | null }>()
+    if (row?.settings_json && row.settings_json.trim().length > 0) {
+      return resolveHouseholdSettings(householdId, parseHouseholdSettings(row.settings_json))
+    }
+  } catch (error) {
+    if (!isMissingHouseholdsOrSettingsColumn(error)) throw error
+  }
+  // 方案 A 退回：尚未執行遠端 migration 0009 或欄位為空時，從 config 表讀取。
+  const rawConfig = await getConfig(db, householdSettingsConfigKey(householdId))
+  return resolveHouseholdSettings(householdId, parseHouseholdSettings(rawConfig))
+}
+
+export const setHouseholdSettings = async (
+  db: D1Database,
+  householdId: number,
+  settings: HouseholdSettings
+): Promise<void> => {
+  const sanitized = sanitizeHouseholdSettingsObject(settings as Record<string, unknown>)
+  const serialized = JSON.stringify(sanitized)
+  const configKey = householdSettingsConfigKey(householdId)
+
+  try {
+    const result = await db
+      .prepare("UPDATE households SET settings_json = ? WHERE id = ?")
+      .bind(serialized, householdId)
+      .run()
+    if ((result.meta?.changes ?? 0) > 0) {
+      // 方案 B 已寫入成功時清掉舊 config key，確保日後只有單一資料來源。
+      await db.prepare("DELETE FROM config WHERE key = ?").bind(configKey).run()
+      return
+    }
+  } catch (error) {
+    if (!isMissingHouseholdsOrSettingsColumn(error)) throw error
+  }
+
+  // 尚未套用 migration 0009 或 households 尚未建立對應列時，安全寫入方案 A config key。
+  await setConfig(db, configKey, serialized)
+}
+
 export const isPaused = async (
   db: D1Database,
   householdId = DEFAULT_HOUSEHOLD_ID
@@ -198,6 +405,8 @@ export const getHouseholdFamilyFacts = async (
   } catch (error) {
     if (!isMissingHouseholdsTable(error)) throw error
   }
+  // 嚴格租戶隔離：只有預設家庭 (1) 才退回舊全域 config.family_facts，避免第 1 戶記憶外洩到第 2+ 戶。
+  if (householdId !== DEFAULT_HOUSEHOLD_ID) return null
   return getConfig(db, "family_facts")
 }
 
@@ -359,6 +568,76 @@ export const listActiveHouseholdIds = async (db: D1Database): Promise<number[]> 
     if (isMissingHouseholdsTable(error)) return [DEFAULT_HOUSEHOLD_ID]
     throw error
   }
+}
+
+export const listActiveHouseholdSettings = async (
+  db: D1Database
+): Promise<ActiveHouseholdSettings[]> => {
+  let rows: Array<{ id: number; settings_json: string | null }> = []
+  try {
+    const result = await db
+      .prepare(
+        `SELECT id, settings_json FROM households
+         WHERE paused = 0
+         ORDER BY id`
+      )
+      .all<{ id: number; settings_json: string | null }>()
+    rows = result.results ?? []
+  } catch (error) {
+    if (isMissingHouseholdsTable(error)) {
+      if ((await getConfig(db, "paused")) === "true") return []
+      return [
+        {
+          householdId: DEFAULT_HOUSEHOLD_ID,
+          settings: await getHouseholdSettings(db, DEFAULT_HOUSEHOLD_ID)
+        }
+      ]
+    }
+    if (isMissingHouseholdsOrSettingsColumn(error)) {
+      const result = await db
+        .prepare(
+          `SELECT id FROM households
+           WHERE paused = 0
+           ORDER BY id`
+        )
+        .all<{ id: number }>()
+      rows = (result.results ?? []).map((row) => ({ id: row.id, settings_json: null }))
+    } else {
+      throw error
+    }
+  }
+
+  if (rows.length === 0) return []
+
+  // 若任何家庭尚未寫入 settings_json，一次批次讀取 config 表做方案 A fallback，避免 N+1 查詢。
+  const needsConfigFallback = rows.some(
+    (r) => !r.settings_json || r.settings_json.trim().length === 0
+  )
+  const fallbackByHouseholdId = new Map<number, string>()
+  if (needsConfigFallback) {
+    const configResult = await db
+      .prepare("SELECT key, value FROM config WHERE key LIKE ?")
+      .bind("household_settings:%")
+      .all<{ key: string; value: string }>()
+    for (const entry of configResult.results ?? []) {
+      const idPart = entry.key.slice("household_settings:".length)
+      const parsedId = Number(idPart)
+      if (Number.isInteger(parsedId) && parsedId > 0) {
+        fallbackByHouseholdId.set(parsedId, entry.value)
+      }
+    }
+  }
+
+  return rows.map((row) => {
+    const rawJson =
+      row.settings_json && row.settings_json.trim().length > 0
+        ? row.settings_json
+        : fallbackByHouseholdId.get(row.id)
+    return {
+      householdId: row.id,
+      settings: resolveHouseholdSettings(row.id, parseHouseholdSettings(rawJson))
+    }
+  })
 }
 
 // excludePromptId 給「換一題」用：換題不能換到同一題（不然使用者會覺得沒反應）。

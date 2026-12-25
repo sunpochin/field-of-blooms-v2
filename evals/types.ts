@@ -17,6 +17,7 @@ export type DeterministicCheckName =
   | "no_markdown_or_meta"
   | "traditional_chinese"
   | "no_forbidden_opening"
+  | "no_forbidden_substrings"
   | "scripture_grounding"
   | "required_entities"
   | "max_one_question"
@@ -24,6 +25,8 @@ export type DeterministicCheckName =
 export interface DeterministicRules {
   // 禁止回覆開頭出現「媽媽」「老師」等稱呼（經文分享與主動排程問候）
   forbidOpeningAddress?: boolean
+  // 禁止在回覆任何位置出現的詞彙（例如驗證無看護或第 2 戶不洩漏第 1 戶稱呼／據點名稱）
+  forbiddenSubstrings?: string[]
   // 經文引用強制檢核：必須原封不動帶出指定章節與關鍵經文片段
   scriptureRef?: string
   scriptureExcerptSnippets?: string[]
