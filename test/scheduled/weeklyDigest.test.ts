@@ -44,7 +44,7 @@ describe("sendWeeklyDigest — 只呈現參與率，不做認知推論（PLAN.md
     await sendWeeklyDigest(baseEnv, asD1(fake))
 
     expect(lineClient.pushText).toHaveBeenCalledWith(
-      "LINE_GROUP",
+      "SON_LINE",
       expect.stringContaining("完成 1/1 天"),
       "line-token"
     )

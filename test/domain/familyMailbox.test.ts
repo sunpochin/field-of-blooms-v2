@@ -152,11 +152,34 @@ describe("handleFamilyMailboxMessage — 家人語音信箱", () => {
     )
     expect(lineClient.pushAudio).toHaveBeenCalledWith(
       "LINE_GROUP",
-      expect.stringMatching(/^https:\/\/pub\.example\/mailbox\/.+\.m4a$/),
+      expect.stringMatching(
+        /^https:\/\/pub\.example\/mailbox\/\d{4}-\d{2}-\d{2}-\d+-[0-9a-f-]+\.m4a$/
+      ),
       4000,
       "line-token"
     )
     expect(telegramClient.sendVoice).not.toHaveBeenCalled()
+  })
+
+  it("clamps missing or zero durationMs to 1000ms for mailbox LINE audio", async () => {
+    vi.mocked(lineClient.fetchAudioContent).mockResolvedValue({
+      bytes: new ArrayBuffer(8),
+      mimeType: "audio/m4a"
+    })
+
+    await handleFamilyMailboxMessage(baseEnv, asD1(fake), {
+      channel: "line",
+      kind: "voice",
+      voiceRefId: "msg-zero",
+      durationMs: 0
+    })
+
+    expect(lineClient.pushAudio).toHaveBeenCalledWith(
+      "LINE_GROUP",
+      expect.any(String),
+      1000,
+      "line-token"
+    )
   })
 
   it("alerts the son when his voice could not be delivered", async () => {

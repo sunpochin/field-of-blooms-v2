@@ -83,6 +83,21 @@ describe("pushAudio", () => {
       ]
     })
   })
+
+  it("clamps duration 0 to 1 ms so LINE never rejects with 400", async () => {
+    const fetchSpy = vi.fn().mockResolvedValue({ ok: true })
+    vi.stubGlobal("fetch", fetchSpy)
+
+    await pushAudio("U1", "https://voice.example.com/a.m4a", 0, "token")
+
+    const [, init] = fetchSpy.mock.calls[0] as [string, RequestInit]
+    expect(JSON.parse(init.body as string)).toEqual({
+      to: "U1",
+      messages: [
+        { type: "audio", originalContentUrl: "https://voice.example.com/a.m4a", duration: 1 }
+      ]
+    })
+  })
 })
 
 describe("fetchAudioContent", () => {

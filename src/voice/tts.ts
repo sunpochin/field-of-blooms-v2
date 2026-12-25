@@ -104,7 +104,8 @@ export const synthesizeToR2 = async (env: Env, text: string): Promise<Synthesize
   try {
     const pcm = base64ToBytes(pcmB64)
     const wav = wavFromPcm(pcm)
-    const key = `tts/${todayDateStr()}-${Date.now()}.wav`
+    // 加上隨機 UUID 防止公開 R2 網址遭時間戳枚舉或併發寫入覆蓋。
+    const key = `tts/${todayDateStr()}-${Date.now()}-${crypto.randomUUID()}.wav`
 
     await env.VOICE_BUCKET.put(key, wav, { httpMetadata: { contentType: "audio/wav" } })
 

@@ -109,7 +109,8 @@ const relayVoiceToMom = async (
       return
     }
 
-    const key = `mailbox/${todayDateStr()}-${Date.now()}.ogg`
+    // 加上隨機 UUID 防止公開 R2 網址遭時間戳枚舉或併發覆蓋。
+    const key = `mailbox/${todayDateStr()}-${Date.now()}-${crypto.randomUUID()}.ogg`
     try {
       await env.VOICE_BUCKET.put(key, fetched.bytes, {
         httpMetadata: { contentType: fetched.mimeType }
@@ -151,7 +152,7 @@ const relayVoiceToMom = async (
     return
   }
 
-  const key = `mailbox/${todayDateStr()}-${Date.now()}.m4a`
+  const key = `mailbox/${todayDateStr()}-${Date.now()}-${crypto.randomUUID()}.m4a`
   try {
     await env.VOICE_BUCKET.put(key, fetched.bytes, {
       httpMetadata: { contentType: fetched.mimeType }
@@ -172,12 +173,12 @@ const relayVoiceToMom = async (
   )
   const elder = await getElderDeliveryTarget(db, env, householdId)
   const audioUrl = `${env.VOICE_PUBLIC_BASE_URL}/${key}`
-  // 暫停 Telegram 主動通知期間，家人語音也必須送進同一個 LINE 群組。
+  // 暫停 Telegram 主動通知期間，家人語音也必須送進同一個 LINE 群組；duration 至少 1000ms 避免 LINE 400。
   const sent = elder.lineTargetId
     ? await linePushAudio(
         elder.lineTargetId,
         audioUrl,
-        msg.durationMs ?? 0,
+        Math.max(1000, msg.durationMs || 1000),
         env.LINE_CHANNEL_ACCESS_TOKEN
       )
     : false

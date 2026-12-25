@@ -1,5 +1,9 @@
+// 檔案用途：驗證 LINE Webhook 事件解析器（文字、語音、貼圖／照片）。
+// 所在層：test/line；覆蓋各類訊息萃取與欄位過濾。
+// 主要關聯：src/line/eventParser.ts 與 src/line/types.ts。
+
 import { describe, expect, it } from "vitest"
-import { parseAudioEvents, parseTextEvents } from "../../src/line/eventParser"
+import { parseAudioEvents, parseOtherEvents, parseTextEvents } from "../../src/line/eventParser"
 import type { LineWebhookBody } from "../../src/line/types"
 
 describe("parseTextEvents", () => {
@@ -65,5 +69,37 @@ describe("parseAudioEvents", () => {
     }
 
     expect(parseAudioEvents(body)).toEqual([])
+  })
+})
+
+describe("parseOtherEvents", () => {
+  it("extracts sticker and image events for elder engagement", () => {
+    const body: LineWebhookBody = {
+      events: [
+        {
+          type: "message",
+          replyToken: "r1",
+          source: { userId: "U1", groupId: "G1" },
+          message: { type: "sticker" }
+        },
+        {
+          type: "message",
+          replyToken: "r2",
+          source: { userId: "U1" },
+          message: { type: "image" }
+        },
+        {
+          type: "message",
+          replyToken: "r3",
+          source: { userId: "U1" },
+          message: { type: "text", text: "哈囉" }
+        }
+      ]
+    }
+
+    expect(parseOtherEvents(body)).toEqual([
+      { replyToken: "r1", userId: "U1", groupId: "G1", messageType: "sticker" },
+      { replyToken: "r2", userId: "U1", messageType: "image" }
+    ])
   })
 })

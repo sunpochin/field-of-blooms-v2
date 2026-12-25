@@ -51,7 +51,7 @@ describe("forwardVoiceToSon — PLAN.md §5 語音轉送流程", () => {
     vi.setSystemTime(new Date("2026-07-06T02:00:00Z"))
   })
 
-  it("fetches from LINE, stores to R2 with a dated key, and pushes audio to the LINE group", async () => {
+  it("fetches from LINE, stores to R2 with a UUID-suffixed key, and pushes audio privately to the son", async () => {
     vi.mocked(lineClient.fetchAudioContent).mockResolvedValue({
       bytes: new ArrayBuffer(4),
       mimeType: "audio/m4a"
@@ -62,16 +62,32 @@ describe("forwardVoiceToSon — PLAN.md §5 語音轉送流程", () => {
     expect(lineClient.fetchAudioContent).toHaveBeenCalledWith("msg-1", "line-token")
     expect(bucket.put).toHaveBeenCalledTimes(1)
     const [key] = bucket.put.mock.calls[0]!
-    expect(key).toMatch(/^voice\/2026-07-06-\d+\.m4a$/)
+    expect(key).toMatch(/^voice\/2026-07-06-\d+-[0-9a-f-]+\.m4a$/)
 
     expect(lineClient.pushAudio).toHaveBeenCalledWith(
-      "LINE_GROUP",
+      "SON_LINE",
       expect.stringContaining(key),
       15000,
       "line-token"
     )
     expect(telegramClient.sendVoice).not.toHaveBeenCalled()
     expect(opsAlert.sendOpsAlert).not.toHaveBeenCalled()
+  })
+
+  it("clamps sub-second voice duration to positive ms so LINE never receives 0", async () => {
+    vi.mocked(lineClient.fetchAudioContent).mockResolvedValue({
+      bytes: new ArrayBuffer(4),
+      mimeType: "audio/m4a"
+    })
+
+    await forwardVoiceToSon(env, { channel: "line", refId: "msg-short", durationMs: 400 })
+
+    expect(lineClient.pushAudio).toHaveBeenCalledWith(
+      "SON_LINE",
+      expect.any(String),
+      400,
+      "line-token"
+    )
   })
 
   it("fetches from Telegram with an .ogg extension when the source channel is telegram", async () => {
@@ -93,7 +109,7 @@ describe("forwardVoiceToSon — PLAN.md §5 語音轉送流程", () => {
 
     expect(bucket.put).not.toHaveBeenCalled()
     expect(lineClient.pushText).toHaveBeenCalledWith(
-      "LINE_GROUP",
+      "SON_LINE",
       expect.stringContaining("15 秒"),
       "line-token"
     )
@@ -146,6 +162,10 @@ describe("forwardVoiceToSon — PLAN.md §5 語音轉送流程", () => {
     await forwardVoiceToSon(env, { channel: "line", refId: "msg-1", durationMs: 15000 })
 
     expect(lineClient.pushText).toHaveBeenCalled()
-    expect(opsAlert.sendOpsAlert).toHaveBeenCalledWith(expect.stringContaining("LINE 群組"), env, 1)
+    expect(opsAlert.sendOpsAlert).toHaveBeenCalledWith(
+      expect.stringContaining("照護者 LINE"),
+      env,
+      1
+    )
   })
 })

@@ -22,7 +22,13 @@ if [ ! -f "$PHOTO" ]; then
 fi
 
 EXT="${PHOTO##*.}"
-KEY="photos/$(date +%Y-%m-%d)-$(date +%s).${EXT}"
+# 使用 UUID 避免公開 R2 老照片網址被時間戳枚舉；若環境缺 uuidgen 則退回時間戳＋PID。
+RAND_ID=$(uuidgen 2>/dev/null | tr '[:upper:]' '[:lower:]' || printf '%s-%s' "$(date +%s)" "$$")
+KEY="photos/$(date +%Y-%m-%d)-${RAND_ID}.${EXT}"
+
+# ⚠️ 維運注意：實機確認 field-of-blooms-voice bucket 目前的 expire-voice-90d 生命週期規則
+# 套用在「全部 prefix (all prefixes)」。請將 expire-voice-90d 限定在 voice/、tts/、mailbox/，
+# 或將老照片拆至獨立無過期規則的 bucket，否則照片懷舊題會在 90 天後自動刪除變成死圖。
 
 echo "上傳中：$PHOTO → R2 key: $KEY"
 npx wrangler r2 object put "field-of-blooms-voice/${KEY}" --file "$PHOTO" --remote

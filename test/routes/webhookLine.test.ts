@@ -25,11 +25,13 @@ vi.mock("../../src/domain/userResolver", () => ({
 }))
 vi.mock("../../src/ops/alert", () => ({ sendOpsAlert: vi.fn().mockResolvedValue(undefined) }))
 
+const repo = await import("../../src/db/repo")
 const { webhookLineRoute } = await import("../../src/routes/webhookLine")
 const adminCommands = await import("../../src/domain/adminCommands")
 const dailyFlow = await import("../../src/domain/dailyFlow")
 const familyMailbox = await import("../../src/domain/familyMailbox")
 const userResolver = await import("../../src/domain/userResolver")
+const { FakeD1 } = await import("../testUtils/fakeD1")
 
 const CHANNEL_SECRET = "test-channel-secret"
 
@@ -228,7 +230,7 @@ describe("POST /webhook/line", () => {
     )
   })
 
-  it("passes a LINE group reply token to the family mailbox", async () => {
+  it("does not echo normal family chat inside a LINE group back to the family mailbox", async () => {
     vi.mocked(userResolver.resolveIdentity).mockResolvedValueOnce({
       householdId: 9,
       role: "family",
@@ -236,6 +238,8 @@ describe("POST /webhook/line", () => {
       canAdmin: false,
       source: "db"
     })
+    const fake = new FakeD1()
+    const envWithFake = { ...TEST_ENV, DB: fake as unknown as D1Database }
     const { ctx, waitForBackgroundTasks } = createExecutionContext()
     const rawBody = JSON.stringify({
       events: [
@@ -252,24 +256,97 @@ describe("POST /webhook/line", () => {
     await webhookLineRoute.request(
       "/webhook/line",
       { method: "POST", headers: { "x-line-signature": signature }, body: rawBody },
+      envWithFake,
+      ctx
+    )
+    await waitForBackgroundTasks()
+
+    expect(familyMailbox.handleFamilyMailboxMessage).not.toHaveBeenCalled()
+    expect(await repo.getLineGroupId(fake as unknown as D1Database, 9)).toBe("G1")
+  })
+
+  it("does not overwrite an already-bound line_group_id when a different group sends a message", async () => {
+    const fake = new FakeD1()
+    await repo.setLineGroupId(fake as unknown as D1Database, "PRIMARY_GROUP", 1)
+    const envWithFake = { ...TEST_ENV, DB: fake as unknown as D1Database }
+    const { ctx, waitForBackgroundTasks } = createExecutionContext()
+    const rawBody = JSON.stringify({
+      events: [
+        {
+          type: "message",
+          replyToken: "r-hijack",
+          source: { userId: "U1", groupId: "OTHER_GROUP" },
+          message: { type: "text", text: "嗨" }
+        }
+      ]
+    })
+    const signature = await signBody(rawBody)
+
+    await webhookLineRoute.request(
+      "/webhook/line",
+      { method: "POST", headers: { "x-line-signature": signature }, body: rawBody },
+      envWithFake,
+      ctx
+    )
+    await waitForBackgroundTasks()
+
+    expect(await repo.getLineGroupId(fake as unknown as D1Database, 1)).toBe("PRIMARY_GROUP")
+  })
+
+  it("routes elder sticker events to handleMomMessage(other) and ignores family stickers", async () => {
+    const { ctx, waitForBackgroundTasks } = createExecutionContext()
+    const rawBody = JSON.stringify({
+      events: [
+        {
+          type: "message",
+          replyToken: "r-sticker",
+          source: { userId: "U1", groupId: "G1" },
+          message: { type: "sticker" }
+        }
+      ]
+    })
+    const signature = await signBody(rawBody)
+
+    await webhookLineRoute.request(
+      "/webhook/line",
+      { method: "POST", headers: { "x-line-signature": signature }, body: rawBody },
       TEST_ENV,
       ctx
     )
     await waitForBackgroundTasks()
 
-    expect(familyMailbox.handleFamilyMailboxMessage).toHaveBeenCalledWith(
+    expect(dailyFlow.handleMomMessage).toHaveBeenCalledWith(
       TEST_ENV,
       TEST_ENV.DB,
+      "U1",
       {
         channel: "line",
-        kind: "text",
-        text: "阿嬤我到家了",
-        lineChatType: "group",
-        lineReplyToken: "group-ack",
-        senderLabel: "家人"
+        kind: "other",
+        lineReplyToken: "r-sticker",
+        lineReplyTargetId: "G1"
       },
-      9
+      1,
+      true
     )
+
+    vi.clearAllMocks()
+    vi.mocked(userResolver.resolveIdentity).mockResolvedValueOnce({
+      householdId: 1,
+      role: "family",
+      label: "家人",
+      canAdmin: false,
+      source: "db"
+    })
+    const ctx2 = createExecutionContext()
+    await webhookLineRoute.request(
+      "/webhook/line",
+      { method: "POST", headers: { "x-line-signature": signature }, body: rawBody },
+      TEST_ENV,
+      ctx2.ctx
+    )
+    await ctx2.waitForBackgroundTasks()
+
+    expect(dailyFlow.handleMomMessage).not.toHaveBeenCalled()
   })
 
   it("routes shared feature buttons from a family group member to handleMomMessage", async () => {

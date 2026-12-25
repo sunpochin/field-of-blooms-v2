@@ -6,6 +6,51 @@
 
 # TECHNICAL.md
 
+## Wave 2 Privacy, Group Isolation & Care Safety (2026-12-26)
+
+### English
+
+Resolved five P1/P2 privacy, group-UX, and safety blind spots without D1 schema migrations:
+
+1. **Separated Household Group vs. Private Caregiver Targets (#3)**:
+   - Updated `getCaregiverLineTargetIds` (`src/domain/memberDelivery.ts`), `sendOpsAlert` (`src/ops/alert.ts`, also unified brand prefix to `⚠️ 小花田告警`), and `src/voice/forward.ts` to deliver ops alerts, weekly participation digests, and voice/answer forwards privately to caregivers (`caregiver` members / `SON_LINE_USER_ID`) rather than posting into Mom's shared LINE group (only falling back to the group if no private caregiver ID exists, and blocking non-default households from leaking to legacy `env.*`).
+   - Updated `src/routes/webhookLine.ts` so normal family text/audio sent inside the shared LINE group is not echoed back through `handleFamilyMailboxMessage` (while 1-on-1 family DMs to the bot still relay to Mom).
+2. **Unpredictable R2 Keys & Photo Lifecycle Warning (#6)**:
+   - Appended `crypto.randomUUID()` to R2 keys in `src/voice/tts.ts`, `src/voice/forward.ts`, `src/domain/familyMailbox.ts`, and `scripts/import-photo.sh` to prevent timestamp enumeration and same-millisecond overwrites.
+   - **Confirmed live bucket finding**: `npx wrangler r2 bucket lifecycle list field-of-blooms-voice` shows `expire-voice-90d` currently targets `(all prefixes)`. Documented in `scripts/import-photo.sh` and `TECHNICAL.md` that `expire-voice-90d` must be scoped to `voice/`, `tts/`, `mailbox/` (or photos moved to a dedicated bucket) so permanent `photos/` prompts are not purged after 90 days.
+3. **Locked `line_group_id` Against Accidental Overwrites (#7)**:
+   - Added `bindLineGroupIfUnset` in `src/routes/webhookLine.ts` so unrelated groups containing the bot can no longer overwrite an already-bound `line_group_id`; added explicit admin command `綁定此群組` in `src/domain/adminCommands.ts`.
+4. **Clamped Audio Duration & Enabled Elder Sticker/Image Engagement (#10)**:
+   - Clamped LINE audio `duration` to `>= 1` ms in `src/line/client.ts`, `src/voice/forward.ts`, and `src/domain/familyMailbox.ts`.
+   - Added `parseOtherEvents` (`src/line/eventParser.ts`) and elder-only `sticker`/`image` routing in `src/routes/webhookLine.ts` so Mom's stickers/photos receive warm replies while family stickers in the group are ignored.
+5. **Elder Distress Red-Flag Detection (#11)**:
+   - Added `detectElderDistressSignal` (`src/privacy/sensitiveFilter.ts`) and invoked it in `handleMomMessage` (`src/domain/dailyFlow.ts`) over both text and voice transcripts, sending an immediate private caregiver alert without logging raw text or interrupting the warm response to Mom.
+
+### 中文版
+
+本次針對五項隱私、群組體驗與照護安全盲點進行補強（無需 D1 schema migration）：
+
+1. **拆開「家庭群組」與「照護者私訊」目標並停止群組回音（#3）**：
+   - `src/domain/memberDelivery.ts`、`src/ops/alert.ts`（同步將告警抬頭統一為 `⚠️ 小花田告警`）與 `src/voice/forward.ts` 改為優先私訊照護者（`caregiver`／`SON_LINE_USER_ID`），不再把系統告警、週參與摘要與語音備份貼進長輩所在的家庭群組；同時封鎖非預設家庭退回共用環境變數。
+   - `src/routes/webhookLine.ts` 改為只有私聊傳給 Bot 的家人訊息才走「家人語音信箱」轉送，群組內的自然聊天與語音不再重複回音洗版。
+2. **R2 檔名加入 UUID 防枚舉與老照片 90 天規則警告（#6）**：
+   - 為 `tts/`、`voice/`、`mailbox/` 與 `photos/` R2 key 全面加上隨機 UUID。
+   - **實機確認**：`field-of-blooms-voice` 的 `expire-voice-90d` 目前套用在全部 prefix；已於 `scripts/import-photo.sh` 與本文件註明須將該規則限定在語音／TTS／信箱前綴或拆分照片 bucket，避免老照片 90 天後失效。
+3. **防止 `line_group_id` 被其他群組劫持覆寫（#7）**：
+   - `src/routes/webhookLine.ts` 僅在尚未綁定群組時自動寫入；換群須由管理員在目標群組明確輸入 `綁定此群組`。
+4. **避免 `duration: 0` 被 LINE 拒收，並接住長輩貼圖／照片（#10）**：
+   - 統一將 LINE 音訊長度夾限為 `>= 1` ms，並透過 `parseOtherEvents` 讓長輩傳貼圖或照片時也能收到回應（家人群組貼圖則略過）。
+5. **長輩求救／生理不適紅旗偵測（#11）**：
+   - 新增 `detectElderDistressSignal`，在文字或語音逐字稿命中跌倒、胸痛、喘不過氣、輕生念頭等關鍵詞時，立即私訊照護者提醒關懷。
+
+### 小朋友版
+
+這次我們幫小花田把家裡的門鎖和傳話習慣整理得更好了：
+1. **小紙條不亂貼客廳**：系統警告、每週小報告和語音備份現在都會悄悄私訊給兒子，家人在群組聊天時小花田也不會一直重複搶話。
+2. **檔案加上隨機密碼鎖**：存進雲端箱子的語音和老照片都有難猜的隨機編號，別人猜不到網址。
+3. **不隨便換家門地址**：小花田認得原本的家庭群組後，不會因為被拉進別的群組就跑錯地方，只有大人說「綁定此群組」才會換。
+4. **看得懂阿嬤的早安貼圖，也會在危急時求救**：阿嬤傳貼圖或照片小花田會溫暖回應；如果聽到「跌倒」或「很不舒服」，小花田會馬上悄悄通知家人趕快關心！
+
 ## 2026-12-26 — 輕量級兩層 LLM Eval 測試架構 (Lightweight Two-Tier LLM Eval Harness)
 
 ### English

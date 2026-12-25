@@ -1,4 +1,14 @@
-import type { LineEvent, LineWebhookBody, ParsedAudioEvent, ParsedTextEvent } from "./types"
+// 檔案用途：將 LINE Webhook JSON 解析為文字、語音與貼圖／照片事件。
+// 所在層：src/line；隔離 LINE payload 格式細節。
+// 主要關聯：src/line/types.ts 與 src/routes/webhookLine.ts。
+
+import type {
+  LineEvent,
+  LineWebhookBody,
+  ParsedAudioEvent,
+  ParsedOtherEvent,
+  ParsedTextEvent
+} from "./types"
 
 const isMessageEventOfType = (event: LineEvent, messageType: string): boolean =>
   event.type === "message" && event.message?.type === messageType
@@ -26,4 +36,21 @@ export const parseAudioEvents = (body: LineWebhookBody): ParsedAudioEvent[] =>
       ...(event.source.groupId ? { groupId: event.source.groupId } : {}),
       messageId: event.message.id,
       ...(typeof event.message.duration === "number" ? { durationMs: event.message.duration } : {})
+    }))
+
+// 解析長輩常傳的貼圖與照片（早安圖、微笑、拍照），避免系統完全已讀不回。
+export const parseOtherEvents = (body: LineWebhookBody): ParsedOtherEvent[] =>
+  body.events
+    .filter(
+      (
+        event
+      ): event is LineEvent & {
+        message: { type: "sticker" | "image" }
+      } => isMessageEventOfType(event, "sticker") || isMessageEventOfType(event, "image")
+    )
+    .map((event) => ({
+      replyToken: event.replyToken,
+      userId: event.source.userId,
+      ...(event.source.groupId ? { groupId: event.source.groupId } : {}),
+      messageType: event.message.type
     }))

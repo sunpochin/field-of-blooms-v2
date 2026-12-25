@@ -8,17 +8,18 @@ import { safeLog } from "../privacy/logGuard"
 import * as repo from "../db/repo"
 import { getCaregiverLineTargetIds } from "../domain/memberDelivery"
 
+// 退回環境變數目標時優先私訊照護者，避免技術告警貼到長輩群組。
 const getFallbackTargetIds = (env: Env): string[] =>
-  env.LINE_GROUP_ID ? [env.LINE_GROUP_ID] : env.SON_LINE_USER_ID ? [env.SON_LINE_USER_ID] : []
+  env.SON_LINE_USER_ID ? [env.SON_LINE_USER_ID] : env.LINE_GROUP_ID ? [env.LINE_GROUP_ID] : []
 
-// Fail loudly（鐵律 4）：告警一律推給該家庭照護者 LINE 群組；
+// Fail loudly（鐵律 4）：告警一律優先私訊該家庭照護者；
 // 失敗本身也要被記錄，不能悄悄吞掉。
 export const sendOpsAlert = async (
   summary: string,
   env: Env,
   householdId = repo.DEFAULT_HOUSEHOLD_ID
 ): Promise<void> => {
-  const text = `⚠️ 小乖告警\n${summary}`
+  const text = `⚠️ 小花田告警\n${summary}`
   let targetIds: string[] = []
   if (env.DB) {
     try {

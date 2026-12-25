@@ -1,3 +1,7 @@
+// 檔案用途：測試管理員白名單指令（狀態、暫停／恢復、綁定群組與週摘要匯出）。
+// 所在層：test/domain；以 FakeD1 驗證指令權限與資料庫狀態變更。
+// 主要關聯：src/domain/adminCommands.ts 與 src/db/repo.ts。
+
 import { describe, expect, it, vi, beforeEach } from "vitest"
 import { FakeD1 } from "../testUtils/fakeD1"
 import * as repo from "../../src/db/repo"
@@ -133,6 +137,24 @@ describe("handleAdminCommand", () => {
   it("unrecognized text falls through to normal message handling (returns null)", async () => {
     const reply = await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "亂打一通")
     expect(reply).toBeNull()
+  })
+
+  it("綁定此群組 binds line_group_id when called inside a LINE group and prompts otherwise", async () => {
+    const dmReply = await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "綁定此群組")
+    expect(dmReply).toContain("請在要綁定的 LINE 群組裡輸入")
+
+    const groupReply = await handleAdminCommand(
+      baseEnv,
+      asD1(fake),
+      "line",
+      "SON_LINE",
+      "綁定此群組",
+      {
+        lineGroupId: "NEW_GROUP"
+      }
+    )
+    expect(groupReply).toContain("已將此群組設為")
+    expect(await repo.getLineGroupId(asD1(fake))).toBe("NEW_GROUP")
   })
 
   it("指令 / help shows the command list", async () => {
