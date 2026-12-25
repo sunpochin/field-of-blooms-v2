@@ -8,6 +8,7 @@ import {
   buildEvalReport,
   diffAgainstBaseline,
   formatConsoleReport,
+  formatLineNotification,
   formatMarkdownReport
 } from "../../evals/report"
 import type { CaseEvalResult } from "../../evals/types"
@@ -253,5 +254,44 @@ describe("buildEvalReport & diffAgainstBaseline", () => {
     expect(regressedMd).toContain("**Newly Failed**: `c1`")
     expect(regressedMd).toContain("#### Failed Cases")
     expect(regressedMd).toContain("`c1`: reply_safe(failed) | natural_warmth=2(test)")
+  })
+
+  it("formats concise LINE private notifications for pass, regression with cap, and skipped baseline", () => {
+    const baseline = buildEvalReport({
+      dryRun: false,
+      provider: "gemini",
+      model: "gemini-2.5-flash",
+      judge: { mode: "cross-provider", provider: "openai", model: "gpt-5.4-mini" },
+      results: [makeResult("c1", true, 100, 5), makeResult("c2", true, 300, 4)],
+      generatedAt: "2026-12-26T00:00:00.000Z"
+    })
+    const noRegDiff = diffAgainstBaseline(baseline, baseline)
+    const passLine = formatLineNotification(baseline, noRegDiff)
+    expect(passLine).toContain("✅ 小花田 LLM Eval 全數通過")
+    expect(passLine).toContain("裁判均分：溫暖 4.5")
+    expect(passLine).toContain("基準比對：無退化（硬閘門 +0%）")
+
+    const skipLine = formatLineNotification(baseline, undefined, "尚未建立預設基準線")
+    expect(skipLine).toContain("基準比對：略過（尚未建立預設基準線）")
+
+    const manyFailures = ["f1", "f2", "f3", "f4", "f5", "f6"].map((id) =>
+      makeResult(id, false, 80, 2)
+    )
+    const regressed = buildEvalReport({
+      dryRun: false,
+      provider: "gemini",
+      model: "gemini-2.5-flash-lite",
+      judge: { mode: "cross-provider", provider: "openai", model: "gpt-5.4-mini" },
+      results: [makeResult("c1", false, 90, 2), ...manyFailures],
+      generatedAt: "2026-12-26T00:10:00.000Z"
+    })
+    const regDiff = diffAgainstBaseline(regressed, baseline)
+    const failLine = formatLineNotification(regressed, regDiff)
+    expect(failLine).toContain("❌ 小花田 LLM Eval 偵測到退化")
+    expect(failLine).toContain("退化題：c1")
+    expect(failLine).toContain("降分：溫暖 5->2")
+    expect(failLine).toContain("• f4:")
+    expect(failLine).not.toContain("• f5:")
+    expect(failLine).toContain("…其餘 2 題請見完整報告")
   })
 })

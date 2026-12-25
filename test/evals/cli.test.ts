@@ -19,11 +19,12 @@ describe("parseCliArgs", () => {
       savePath: undefined,
       baselinePath: undefined,
       autoBaseline: false,
-      markdownSummaryPath: undefined
+      markdownSummaryPath: undefined,
+      lineSummaryPath: undefined
     })
   })
 
-  it("parses --auto-baseline, --markdown-summary, --model, --category, --save, and --baseline", () => {
+  it("parses --auto-baseline, --markdown-summary, --line-summary, --model, --category, --save, and --baseline", () => {
     const parsed = parseCliArgs([
       "--provider",
       "openai",
@@ -38,6 +39,8 @@ describe("parseCliArgs", () => {
       "out.json",
       "--markdown-summary",
       "evals/results/summary.md",
+      "--line-summary",
+      "evals/results/line.txt",
       "--no-judge",
       "--concurrency",
       "5"
@@ -53,7 +56,8 @@ describe("parseCliArgs", () => {
       savePath: "out.json",
       baselinePath: "custom.json",
       autoBaseline: true,
-      markdownSummaryPath: "evals/results/summary.md"
+      markdownSummaryPath: "evals/results/summary.md",
+      lineSummaryPath: "evals/results/line.txt"
     })
   })
 
@@ -64,6 +68,9 @@ describe("parseCliArgs", () => {
     )
     expect(() => parseCliArgs(["--markdown-summary", "--auto-baseline"])).toThrow(
       "Missing or invalid value for --markdown-summary"
+    )
+    expect(() => parseCliArgs(["--line-summary", "--auto-baseline"])).toThrow(
+      "Missing or invalid value for --line-summary"
     )
     expect(() => parseCliArgs(["--provider", "anthropic"])).toThrow("Invalid --provider")
     expect(() => parseCliArgs(["--category", "unknown"])).toThrow("Invalid --category")

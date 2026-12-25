@@ -122,6 +122,7 @@ jobs:
         run: npm ci
 
       - name: Run live LLM evaluation
+        id: run_eval
         if: steps.keys.outputs.can_run == 'true'
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -134,7 +135,7 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           PROVIDER="${INPUT_PROVIDER:-gemini}"
-          ARGS=(--provider "$PROVIDER" --save eval-report.json --markdown-summary evals/results/eval-summary.md)
+          ARGS=(--provider "$PROVIDER" --save eval-report.json --markdown-summary evals/results/eval-summary.md --line-summary evals/results/eval-line.txt)
           if [ "$EVENT_NAME" = "pull_request" ] || [ "${INPUT_USE_BASELINE:-true}" = "true" ]; then
             ARGS+=(--auto-baseline)
           fi
@@ -185,6 +186,68 @@ jobs:
               -X POST \
               -F "body=@${BODY_FILE}" >/dev/null
           fi
+
+      - name: Notify caregiver on LINE
+        if: always() && steps.keys.outputs.can_run == 'true'
+        env:
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          SON_LINE_USER_ID: ${{ secrets.SON_LINE_USER_ID }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVAL_OUTCOME: ${{ steps.run_eval.outcome }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const token = (process.env.LINE_CHANNEL_ACCESS_TOKEN || "").trim();
+            const userId = (process.env.SON_LINE_USER_ID || "").trim();
+            const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+
+            if (!token || !userId) {
+              if (summaryPath) {
+                fs.appendFileSync(
+                  summaryPath,
+                  "\n> 尚未設定 `LINE_CHANNEL_ACCESS_TOKEN` 或 `SON_LINE_USER_ID`，本次略過 LINE 私訊通知；可執行 `gh secret set LINE_CHANNEL_ACCESS_TOKEN` 與 `gh secret set SON_LINE_USER_ID` 啟用。\n"
+                );
+              }
+              process.exit(0);
+            }
+
+            const lineFile = "evals/results/eval-line.txt";
+            let body = "";
+            if (fs.existsSync(lineFile)) {
+              body = fs.readFileSync(lineFile, "utf8").trim();
+            } else {
+              const outcome = process.env.EVAL_OUTCOME || "unknown";
+              body = `❌ 小花田 LLM Eval 執行異常（${outcome}），未產出摘要報表，請點擊下方連結查看執行紀錄。`;
+            }
+
+            const link = (process.env.PR_URL || process.env.RUN_URL || "").trim();
+            let text = link ? `${body}\n詳情：${link}` : body;
+            if (text.length > 4900) {
+              text = `${text.slice(0, 4885)}\n…（請見連結）`;
+            }
+
+            // 僅私訊照護者個人帳號（SON_LINE_USER_ID），絕不推播到長輩所在的家庭群組
+            fetch("https://api.line.me/v2/bot/message/push", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${token}`
+              },
+              body: JSON.stringify({
+                to: userId,
+                messages: [{ type: "text", text }]
+              })
+            })
+              .then((res) => {
+                if (!res.ok) {
+                  console.log(`::warning::LINE notification failed (status ${res.status})`);
+                }
+              })
+              .catch(() => {
+                console.log("::warning::LINE notification failed (network error)");
+              });
+          '
 
       - name: Upload eval report artifact
         if: always() && steps.keys.outputs.can_run == 'true'

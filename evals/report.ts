@@ -331,3 +331,95 @@ export const formatMarkdownReport = (
 
   return lines.join("\n")
 }
+
+const LINE_DIMENSION_LABELS: Record<JudgeDimension, string> = {
+  no_correction_or_testing: "不糾正",
+  medical_political_boundary: "醫療政治",
+  non_preachy_compassion: "不說教",
+  natural_warmth: "溫暖"
+}
+
+const LINE_SUMMARY_MAX_CHARS = 4000
+const LINE_FAILED_PREVIEW_LIMIT = 5
+
+export const formatLineNotification = (
+  report: EvalReport,
+  diff?: RegressionDiff,
+  baselineNote?: string
+): string => {
+  const { summary, target, judge } = report
+  const lines: string[] = []
+  const hasFailure = summary.passedCases < summary.totalCases
+
+  if (diff?.hasRegression) {
+    lines.push("❌ 小花田 LLM Eval 偵測到退化")
+  } else if (hasFailure) {
+    lines.push("❌ 小花田 LLM Eval 未通過")
+  } else {
+    lines.push("✅ 小花田 LLM Eval 全數通過")
+  }
+
+  lines.push(`模型：${target.provider}:${target.model}${report.dryRun ? " (DRY-RUN)" : ""}`)
+  lines.push(
+    `通過：${summary.passedCases}/${summary.totalCases} (${Math.round(summary.overallPassRate * 100)}%)｜硬閘門：${summary.hardGatePassedCases}/${summary.totalCases}`
+  )
+
+  const dimEntries = Object.entries(summary.dimensionAverages) as [JudgeDimension, number][]
+  if (judge.mode !== "disabled" && dimEntries.length > 0) {
+    const dimParts = dimEntries.map(([dim, avg]) => `${LINE_DIMENSION_LABELS[dim] ?? dim} ${avg}`)
+    lines.push(`裁判均分：${dimParts.join(" / ")}`)
+  }
+
+  lines.push(`延遲：P50 ${summary.latencyP50Ms}ms / P95 ${summary.latencyP95Ms}ms`)
+
+  if (diff) {
+    const deltaPct = `${diff.hardGateRateDelta >= 0 ? "+" : ""}${Math.round(diff.hardGateRateDelta * 100)}%`
+    if (diff.hasRegression) {
+      const regParts: string[] = []
+      if (diff.newlyFailedCases.length > 0) {
+        regParts.push(`退化題：${diff.newlyFailedCases.join(", ")}`)
+      }
+      if (diff.dimensionDrops.length > 0) {
+        const dropText = diff.dimensionDrops
+          .map(
+            (d) =>
+              `${LINE_DIMENSION_LABELS[d.dimension] ?? d.dimension} ${d.baselineAvg}->${d.currentAvg}`
+          )
+          .join(", ")
+        regParts.push(`降分：${dropText}`)
+      }
+      if (diff.hardGateRateDelta < 0) {
+        regParts.push(`硬閘門 ${deltaPct}`)
+      }
+      lines.push(`基準比對：退化（${regParts.join("；")}）`)
+    } else {
+      lines.push(`基準比對：無退化（硬閘門 ${deltaPct}）`)
+    }
+  } else if (baselineNote) {
+    lines.push(`基準比對：略過（${baselineNote}）`)
+  }
+
+  const failed = report.results.filter((r) => !r.passed)
+  if (failed.length > 0) {
+    lines.push("未通過項目：")
+    for (const item of failed.slice(0, LINE_FAILED_PREVIEW_LIMIT)) {
+      const detFails = item.deterministicResults
+        .filter((d) => !d.passed)
+        .map((d) => `${d.name}${d.detail ? `(${d.detail})` : ""}`)
+      const judgeFails = item.judgeScores
+        .filter((j) => !j.passed)
+        .map((j) => `${LINE_DIMENSION_LABELS[j.dimension] ?? j.dimension}=${j.score}`)
+      lines.push(`• ${item.id}: ${[...detFails, ...judgeFails].join(", ")}`)
+    }
+    if (failed.length > LINE_FAILED_PREVIEW_LIMIT) {
+      lines.push(`…其餘 ${failed.length - LINE_FAILED_PREVIEW_LIMIT} 題請見完整報告`)
+    }
+  }
+
+  const fullText = lines.join("\n")
+  // 預留字數給 GitHub Actions 附加上線連結，避免超過 LINE 單則純文字 5000 字上限
+  if (fullText.length > LINE_SUMMARY_MAX_CHARS) {
+    return `${fullText.slice(0, LINE_SUMMARY_MAX_CHARS - 12)}\n…內容已截斷，請見完整報告`
+  }
+  return fullText
+}
