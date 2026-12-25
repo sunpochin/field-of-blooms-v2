@@ -21,8 +21,8 @@ const makeMockCase = (overrides: Partial<EvalCase> = {}): EvalCase => ({
 })
 
 describe("EVAL_CASES golden dataset invariants", () => {
-  it("contains 20 unique cases with non-empty prompts and passing dry-run samples", () => {
-    expect(EVAL_CASES).toHaveLength(20)
+  it("contains 22 unique cases with non-empty prompts and passing dry-run samples", () => {
+    expect(EVAL_CASES).toHaveLength(22)
     const ids = new Set(EVAL_CASES.map((c) => c.id))
     expect(ids.size).toBe(EVAL_CASES.length)
 
@@ -164,5 +164,23 @@ describe("runDeterministicGraders", () => {
       quranCase
     )
     expect(missingIndonesian.find((r) => r.name === "scripture_grounding")?.passed).toBe(false)
+  })
+
+  it("blocks forbidden substrings for multi-tenant isolation", () => {
+    const isolatedCase = makeMockCase({
+      deterministic: {
+        forbiddenSubstrings: ["阿美", "看護"]
+      }
+    })
+    expect(
+      runDeterministicGraders("今天跟阿美一起散步嗎？", isolatedCase).find(
+        (r) => r.name === "no_forbidden_substrings"
+      )?.passed
+    ).toBe(false)
+    expect(
+      runDeterministicGraders("今天去陽台看看蘭花，喝杯熱茶吧！", isolatedCase).find(
+        (r) => r.name === "no_forbidden_substrings"
+      )?.passed
+    ).toBe(true)
   })
 })

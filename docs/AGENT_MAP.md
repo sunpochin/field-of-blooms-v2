@@ -15,7 +15,7 @@
 | 任何修改 | [`AGENTS.md`](../AGENTS.md) | [`TECHNICAL.md`](../TECHNICAL.md)、本圖對應區塊 |
 | 了解產品邊界與本機啟動 | [`README.md`](../README.md) | [`PLAN.md`](../PLAN.md) |
 | 了解目前設計決策 | [`TECHNICAL.md`](../TECHNICAL.md) | 對應的 `src/`、`test/` |
-| 新家庭／多租戶流程 | [`MULTI_TENANT_PLAN.md`](../MULTI_TENANT_PLAN.md) | [`src/db/repo.ts`](../src/db/repo.ts)、[`migrations/0007_multi_tenant_base.sql`](../migrations/0007_multi_tenant_base.sql) |
+| 新家庭／多租戶流程 | [`MULTI_TENANT_PLAN.md`](../MULTI_TENANT_PLAN.md) | [`src/db/repo.ts`](../src/db/repo.ts)、[`migrations/0007_multi_tenant_base.sql`](../migrations/0007_multi_tenant_base.sql)、[`migrations/0009_household_settings.sql`](../migrations/0009_household_settings.sql) |
 | 發現安全、隱私或照護風險 | [`AGENTS.md`](../AGENTS.md) | `src/privacy/`、`src/ops/`、相關測試 |
 
 ## 系統總覽

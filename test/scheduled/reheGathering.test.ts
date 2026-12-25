@@ -84,4 +84,25 @@ describe("sendReheGatheringReminder", () => {
     await sendReheGatheringReminder(baseEnv, asD1(fake), 1, 3)
     expect(chat.generateReheGatheringReminder).not.toHaveBeenCalled()
   })
+
+  it("supports custom weekday labels and skips without claiming slot when gathering reminder is disabled", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 2 })
+    await repo.setLineGroupId(asD1(fake), "GROUP_2", 2)
+    await repo.setHouseholdSettings(asD1(fake), 2, {
+      enableGatheringReminder: true,
+      gatheringWeekdays: [2]
+    })
+
+    await sendReheGatheringReminder(baseEnv, asD1(fake), 2, 2, "2026-07-07T08:30")
+    expect(chat.generateReheGatheringReminder).toHaveBeenCalledWith(baseEnv, asD1(fake), "週二", 2)
+
+    vi.clearAllMocks()
+    await repo.setHouseholdSettings(asD1(fake), 2, {
+      enableGatheringReminder: false
+    })
+    await sendReheGatheringReminder(baseEnv, asD1(fake), 2, 2, "2026-07-14T08:30")
+    expect(chat.generateReheGatheringReminder).not.toHaveBeenCalled()
+    expect(await repo.getLastSentSlot(asD1(fake), "rehe_gathering", 2)).toBe("2026-07-07T08:30")
+  })
 })

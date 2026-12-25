@@ -20,7 +20,8 @@ import {
   resolveCaregiverName,
   resolveGatheringPlaceName,
   type ChatTurn,
-  type PromptPersonaOptions
+  type PromptPersonaOptions,
+  type WeekdayLabelZh
 } from "../gemini/prompt"
 import { isReplySafe, SCRIPTURE_MAX_REPLY_LENGTH } from "../privacy/sensitiveFilter"
 import { safeLog } from "../privacy/logGuard"
@@ -79,12 +80,22 @@ export interface ChatRequest {
 const toHistory = (rows: repo.ChatTurnRow[]): ChatTurn[] =>
   rows.map((r) => ({ role: r.role, content: r.content }))
 
-// 從環境變數擷取可個人化設定，讓公開原始碼維持通用預設值，執行期仍可注入真實稱呼與據點名稱
-const getPromptPersonaOptions = (env: Env): PromptPersonaOptions => ({
-  caregiverName: env.CAREGIVER_NAME,
-  gatheringPlaceName: env.GATHERING_PLACE_NAME,
-  elderProfileHint: env.ELDER_PROFILE_HINT
-})
+// 嚴格隔離每戶人設：只有預設家庭 (1) 才允許退回共用 env 設定，第 2 戶以上讀不到 D1 設定時退回中性預設。
+const resolvePromptPersonaOptions = async (
+  env: Env,
+  db: D1Database,
+  householdId: number
+): Promise<PromptPersonaOptions> => {
+  const settings = await repo.getHouseholdSettings(db, householdId)
+  const isDefault = householdId === repo.DEFAULT_HOUSEHOLD_ID
+  return {
+    caregiverName: settings.caregiverName ?? (isDefault ? env.CAREGIVER_NAME : undefined),
+    gatheringPlaceName:
+      settings.gatheringPlaceName ?? (isDefault ? env.GATHERING_PLACE_NAME : undefined),
+    elderProfileHint: settings.elderProfileHint ?? (isDefault ? env.ELDER_PROFILE_HINT : undefined),
+    hasCaregiver: settings.hasCaregiver
+  }
+}
 
 // 回傳 null 代表「LLM 不可用或輸出不安全」，呼叫端一律退回罐頭句，媽媽永遠會得到回覆。
 export const generateMomReply = async (
@@ -105,11 +116,12 @@ export const generateMomReply = async (
     return CAP_MESSAGE
   }
 
-  const history = toHistory(await repo.getRecentChatTurns(db, householdId))
-  // 長期記憶跟家庭綁定，避免多租戶後把 A 家故事帶進 B 家 prompt。
-  const familyFacts = await repo.getHouseholdFamilyFacts(db, householdId)
-
-  const personaOptions = getPromptPersonaOptions(env)
+  const [history, familyFacts, personaOptions] = await Promise.all([
+    repo.getRecentChatTurns(db, householdId).then(toHistory),
+    // 長期記憶跟家庭綁定，避免多租戶後把 A 家故事帶進 B 家 prompt。
+    repo.getHouseholdFamilyFacts(db, householdId),
+    resolvePromptPersonaOptions(env, db, householdId)
+  ])
   const prompt =
     request.mode === "follow_up"
       ? buildFollowUpPrompt(
@@ -225,8 +237,11 @@ export const generateSutraReply = async (
     return CAP_MESSAGE
   }
 
-  const familyFacts = await repo.getHouseholdFamilyFacts(db, householdId)
-  const prompt = buildSutraPrompt(sutraName, familyFacts, getPromptPersonaOptions(env))
+  const [familyFacts, personaOptions] = await Promise.all([
+    repo.getHouseholdFamilyFacts(db, householdId),
+    resolvePromptPersonaOptions(env, db, householdId)
+  ])
+  const prompt = buildSutraPrompt(sutraName, familyFacts, personaOptions)
 
   const reply = await callExplanationModel(env, prompt, "sutra_explanation")
 
@@ -263,8 +278,11 @@ export const generateQuranReply = async (
     return CAP_MESSAGE
   }
 
-  const familyFacts = await repo.getHouseholdFamilyFacts(db, householdId)
-  const prompt = buildQuranPrompt(verse, familyFacts, getPromptPersonaOptions(env))
+  const [familyFacts, personaOptions] = await Promise.all([
+    repo.getHouseholdFamilyFacts(db, householdId),
+    resolvePromptPersonaOptions(env, db, householdId)
+  ])
+  const prompt = buildQuranPrompt(verse, familyFacts, personaOptions)
 
   const reply = await callExplanationModel(env, prompt, "quran_explanation")
 
@@ -303,10 +321,13 @@ export const generateBibleReply = async (
     return CAP_MESSAGE
   }
 
-  const familyFacts = await repo.getHouseholdFamilyFacts(db, householdId)
+  const [familyFacts, personaOptions] = await Promise.all([
+    repo.getHouseholdFamilyFacts(db, householdId),
+    resolvePromptPersonaOptions(env, db, householdId)
+  ])
   const reply = await callExplanationModel(
     env,
-    buildBiblePrompt(verse, familyFacts, getPromptPersonaOptions(env)),
+    buildBiblePrompt(verse, familyFacts, personaOptions),
     "bible_explanation"
   )
 
@@ -321,32 +342,62 @@ export const generateBibleReply = async (
   return cleaned
 }
 
-// 定時主動關心長輩 Duolingo 學英文與印尼文進度；刻意輪換具體的「回答鉤子」，降低回答門檻並提醒可請看護幫忙英文介面。
-const buildDuolingoHookHints = (caregiverName: string): readonly string[] => [
-  "角色反轉當小老師：請她教小花田或家人一個今天在 Duolingo 看到的英文或印尼文單字，並邀請她直接用語音唸出來",
-  "輕鬆二選一：問她今天打開 Duolingo 時，覺得『聽聲音跟讀』比較好玩，還是『點字卡配對』比較順手，也提醒除了英文還可以試試印尼文",
-  "綠色小貓頭鷹趣味故事：問那隻綠色小貓頭鷹今天有沒有來報到、今天過了幾關，還是看兩眼就先休息了",
-  "生活日常聯想：問今天 Duolingo 有沒有教到跟『吃東西』或『打招呼』有關的英文或印尼文句子，隨便講一個印象最深的就好",
-  `和${caregiverName}一起學印尼文：提醒她 Duolingo 除了學英文也可以學印尼文，如果不知道怎麼用英文語系介面學印尼文，可以請${caregiverName}幫忙，順便跟${caregiverName}現學現賣一句`,
-  "難易心情分享：問她今天的題目覺得輕鬆簡單，還是有一點小挑戰，邀請她按語音聊聊剛剛學到哪裡",
-  `懷舊單字連結：問今天有沒有遇到以前在學校看過、覺得很懷念的英文單字，說一個讓大家猜猜看，也提醒有空可以跟${caregiverName}一起開 Duolingo 學印尼文`
-]
+// 定時主動關心長輩 Duolingo 學英文進度；有看護的家庭可提醒請看護協助切換印尼文，無看護家庭則聚焦純英文互動。
+const buildDuolingoHookHints = (
+  caregiverName: string,
+  hasCaregiver: boolean
+): readonly string[] => {
+  if (!hasCaregiver) {
+    return [
+      "角色反轉當小老師：請她教小花田或家人一個今天在 Duolingo 看到的英文單字，並邀請她直接用語音唸出來",
+      "輕鬆二選一：問她今天打開 Duolingo 時，覺得『聽聲音跟讀』比較好玩，還是『點字卡配對』比較順手",
+      "綠色小貓頭鷹趣味故事：問那隻綠色小貓頭鷹今天有沒有來報到、今天過了幾關，還是看兩眼就先休息了",
+      "生活日常聯想：問今天 Duolingo 有沒有教到跟『吃東西』或『打招呼』有關的英文句子，隨便講一個印象最深的就好",
+      "難易心情分享：問她今天的題目覺得輕鬆簡單，還是有一點小挑戰，邀請她按語音聊聊剛剛學到哪裡"
+    ]
+  }
+  return [
+    "角色反轉當小老師：請她教小花田或家人一個今天在 Duolingo 看到的英文或印尼文單字，並邀請她直接用語音唸出來",
+    "輕鬆二選一：問她今天打開 Duolingo 時，覺得『聽聲音跟讀』比較好玩，還是『點字卡配對』比較順手，也提醒除了英文還可以試試印尼文",
+    "綠色小貓頭鷹趣味故事：問那隻綠色小貓頭鷹今天有沒有來報到、今天過了幾關，還是看兩眼就先休息了",
+    "生活日常聯想：問今天 Duolingo 有沒有教到跟『吃東西』或『打招呼』有關的英文或印尼文句子，隨便講一個印象最深的就好",
+    `和${caregiverName}一起學印尼文：提醒她 Duolingo 除了學英文也可以學印尼文，如果不知道怎麼用英文語系介面學印尼文，可以請${caregiverName}幫忙，順便跟${caregiverName}現學現賣一句`,
+    "難易心情分享：問她今天的題目覺得輕鬆簡單，還是有一點小挑戰，邀請她按語音聊聊剛剛學到哪裡",
+    `懷舊單字連結：問今天有沒有遇到以前在學校看過、覺得很懷念的英文單字，說一個讓大家猜猜看，也提醒有空可以跟${caregiverName}一起開 Duolingo 學印尼文`
+  ]
+}
 
-const buildDuolingoFallbackReplies = (caregiverName: string): readonly string[] => [
-  `今天 Duolingo 裡有沒有出現哪個好玩的英文單字？對了，除了英文也可以用 Duolingo 學印尼文喔，如果英文介面不會操作，可以請${caregiverName}幫忙，教我一個字唸給我聽好不好？ 🌼`,
-  `Duolingo 那隻綠色小貓頭鷹今天有沒有來找您報到呀？除了英文之外也可以試試學印尼文，不會用英文介面切換的話記得請${caregiverName}幫忙喔，今天玩了幾關呢？ 🌼`,
-  `今天玩 Duolingo 的時候，覺得是『聽聲音』比較有趣，還是『點字卡』比較順手呀？也可以請${caregiverName}幫忙用 Duolingo 學幾句印尼文，跟我說說最喜歡哪一個 🌼`,
-  `今天 Duolingo 有沒有教到跟吃東西或打招呼有關的句子？除了英文也可以學印尼文喔，若英文介面不熟可以請${caregiverName}協助，挑一句唸給我和${caregiverName}聽聽看 🌼`,
-  `今天的 Duolingo 題目覺得順手嗎？學英文之餘也可以用它學印尼文，如果不知道怎麼用英文語系學印尼文，隨時可以請${caregiverName}幫忙喔！按個語音跟我分享一下吧 🌼`
-]
+const buildDuolingoFallbackReplies = (
+  caregiverName: string,
+  hasCaregiver: boolean
+): readonly string[] => {
+  if (!hasCaregiver) {
+    return [
+      "今天 Duolingo 裡有沒有出現哪個好玩的英文單字？如果方便的話，教我一個字唸給我聽好不好？ 🌼",
+      "Duolingo 那隻綠色小貓頭鷹今天有沒有來找您報到呀？今天玩了幾關呢？ 🌼",
+      "今天玩 Duolingo 的時候，覺得是『聽聲音』比較有趣，還是『點字卡』比較順手呀？跟我說說最喜歡哪一個 🌼",
+      "今天 Duolingo 有沒有教到跟吃東西或打招呼有關的英文句子？挑一句唸給我聽聽看 🌼",
+      "今天的 Duolingo 題目覺得順手嗎？就算還沒打開也沒關係，按個語音跟我聊聊吧 🌼"
+    ]
+  }
+  return [
+    `今天 Duolingo 裡有沒有出現哪個好玩的英文單字？對了，除了英文也可以用 Duolingo 學印尼文喔，如果英文介面不會操作，可以請${caregiverName}幫忙，教我一個字唸給我聽好不好？ 🌼`,
+    `Duolingo 那隻綠色小貓頭鷹今天有沒有來找您報到呀？除了英文之外也可以試試學印尼文，不會用英文介面切換的話記得請${caregiverName}幫忙喔，今天玩了幾關呢？ 🌼`,
+    `今天玩 Duolingo 的時候，覺得是『聽聲音』比較有趣，還是『點字卡』比較順手呀？也可以請${caregiverName}幫忙用 Duolingo 學幾句印尼文，跟我說說最喜歡哪一個 🌼`,
+    `今天 Duolingo 有沒有教到跟吃東西或打招呼有關的句子？除了英文也可以學印尼文喔，若英文介面不熟可以請${caregiverName}協助，挑一句唸給我和${caregiverName}聽聽看 🌼`,
+    `今天的 Duolingo 題目覺得順手嗎？學英文之餘也可以用它學印尼文，如果不知道怎麼用英文語系學印尼文，隨時可以請${caregiverName}幫忙喔！按個語音跟我分享一下吧 🌼`
+  ]
+}
 
 export const generateDuolingoCheckIn = async (
   env: Env,
   db: D1Database,
   householdId = repo.DEFAULT_HOUSEHOLD_ID
 ): Promise<string> => {
-  const caregiverName = resolveCaregiverName(env.CAREGIVER_NAME)
-  const fallbackReplies = buildDuolingoFallbackReplies(caregiverName)
+  const personaOptions = await resolvePromptPersonaOptions(env, db, householdId)
+  const hasCaregiver = personaOptions.hasCaregiver !== false
+  const caregiverName = resolveCaregiverName(personaOptions.caregiverName)
+  const fallbackReplies = buildDuolingoFallbackReplies(caregiverName, hasCaregiver)
 
   if (!hasExplanationApiKey(env)) {
     safeLog({ type: "duolingo_checkin_skipped_no_api_key" })
@@ -364,10 +415,10 @@ export const generateDuolingoCheckIn = async (
   }
 
   const familyFacts = await repo.getHouseholdFamilyFacts(db, householdId)
-  const hookHint = pickRandomItem(buildDuolingoHookHints(caregiverName))
+  const hookHint = pickRandomItem(buildDuolingoHookHints(caregiverName, hasCaregiver))
   const reply = await callExplanationModel(
     env,
-    buildDuolingoCheckInPrompt(hookHint, familyFacts, getPromptPersonaOptions(env)),
+    buildDuolingoCheckInPrompt(hookHint, familyFacts, personaOptions),
     "duolingo_checkin"
   )
 
@@ -380,7 +431,7 @@ export const generateDuolingoCheckIn = async (
   return cleaned
 }
 
-// 週三、週四早上 8:30 提醒前往社區據點聚會；刻意輪換語氣與保底句，避免每次都像同一句鬧鐘。
+// 排程早上 8:30 提醒前往社區據點聚會；刻意輪換語氣與保底句，避免每次都像同一句鬧鐘。
 const REHE_TONE_HINTS = [
   "輕快有朝氣，像早安打招呼一樣順口提醒",
   "溫柔貼心，提醒她慢慢整理出門、記得喝水",
@@ -388,12 +439,22 @@ const REHE_TONE_HINTS = [
   "簡短親切，提醒出門穿舒服的衣服和鞋子"
 ] as const
 
-const buildReheFallbackReplies = (placeName: string, caregiverName: string): readonly string[] => [
-  `早安！今天早上要去${placeName}參加聚會喔，慢慢準備出門，祝您今天玩得開心 🌼`,
-  `早安呀！提醒您今天早上要去${placeName}參加聚會喔，記得帶瓶水、走路慢慢走 🌼`,
-  `天氣不錯的早晨！今天早上要去${placeName}參加聚會喔，跟大家見面聊聊天一定很熱鬧 🌼`,
-  `早安！今天早上要去${placeName}參加聚會喔，跟${caregiverName}一起慢慢出門，祝您有個愉快的一天 🌼`
-]
+const buildReheFallbackReplies = (
+  placeName: string,
+  caregiverName: string,
+  hasCaregiver: boolean
+): readonly string[] => {
+  const base: readonly string[] = [
+    `早安！今天早上要去${placeName}參加聚會喔，慢慢準備出門，祝您今天玩得開心 🌼`,
+    `早安呀！提醒您今天早上要去${placeName}參加聚會喔，記得帶瓶水、走路慢慢走 🌼`,
+    `天氣不錯的早晨！今天早上要去${placeName}參加聚會喔，跟大家見面聊聊天一定很熱鬧 🌼`
+  ]
+  if (!hasCaregiver) return base
+  return [
+    ...base,
+    `早安！今天早上要去${placeName}參加聚會喔，跟${caregiverName}一起慢慢出門，祝您有個愉快的一天 🌼`
+  ]
+}
 
 const pickRandomItem = <T>(items: readonly T[]): T =>
   items[Math.floor(Math.random() * items.length)]!
@@ -401,12 +462,14 @@ const pickRandomItem = <T>(items: readonly T[]): T =>
 export const generateReheGatheringReminder = async (
   env: Env,
   db: D1Database,
-  weekdayLabel: "週三" | "週四",
+  weekdayLabel: WeekdayLabelZh,
   householdId = repo.DEFAULT_HOUSEHOLD_ID
 ): Promise<string> => {
-  const caregiverName = resolveCaregiverName(env.CAREGIVER_NAME)
-  const placeName = resolveGatheringPlaceName(env.GATHERING_PLACE_NAME)
-  const fallbackReplies = buildReheFallbackReplies(placeName, caregiverName)
+  const personaOptions = await resolvePromptPersonaOptions(env, db, householdId)
+  const hasCaregiver = personaOptions.hasCaregiver !== false
+  const caregiverName = resolveCaregiverName(personaOptions.caregiverName)
+  const placeName = resolveGatheringPlaceName(personaOptions.gatheringPlaceName)
+  const fallbackReplies = buildReheFallbackReplies(placeName, caregiverName, hasCaregiver)
 
   if (!hasExplanationApiKey(env)) {
     safeLog({ type: "rehe_gathering_skipped_no_api_key" })
@@ -428,7 +491,7 @@ export const generateReheGatheringReminder = async (
   const toneHint = pickRandomItem(REHE_TONE_HINTS)
   const reply = await callExplanationModel(
     env,
-    buildReheGatheringPrompt(weekdayLabel, toneHint, familyFacts, getPromptPersonaOptions(env)),
+    buildReheGatheringPrompt(weekdayLabel, toneHint, familyFacts, personaOptions),
     "rehe_gathering_reminder"
   )
 
@@ -441,7 +504,7 @@ export const generateReheGatheringReminder = async (
   return cleaned
 }
 
-// 單純問候今天長輩與看護吃什麼；依時段自動調整問法（早餐／午餐／下午點心／晚餐）。
+// 單純問候今天長輩（與看護）吃什麼；依時段自動調整問法（早餐／午餐／下午點心／晚餐）。
 const MEAL_TONE_HINTS = [
   "輕鬆好奇，像家人聊天一樣問問今天吃了什麼",
   "溫暖親切，關心今天胃口好不好",
@@ -455,7 +518,17 @@ const mealTimeHintForHour = (hour: number): string => {
   return "晚上，適合問晚餐"
 }
 
-const mealFallbackForHour = (hour: number, caregiverName: string): string => {
+const mealFallbackForHour = (
+  hour: number,
+  caregiverName: string,
+  hasCaregiver: boolean
+): string => {
+  if (!hasCaregiver) {
+    if (hour < 11) return "早安！今天早上準備吃什麼早餐呢？慢慢吃喔 🌼"
+    if (hour < 15) return "中午到囉！今天準備吃什麼好料呀？ 🌼"
+    if (hour < 18) return "下午好！今天中午吃了什麼，還是晚上有想吃的菜色嗎？ 🌼"
+    return "晚餐時間到囉！今天晚上吃什麼呢？祝您吃得開心 🌼"
+  }
   if (hour < 11) return `早安！今天早上跟${caregiverName}準備吃什麼早餐呢？慢慢吃喔 🌼`
   if (hour < 15) return `中午到囉！今天跟${caregiverName}吃什麼好料呀？ 🌼`
   if (hour < 18) return `下午好！今天中午跟${caregiverName}吃了什麼，還是晚上有想吃的菜色嗎？ 🌼`
@@ -468,11 +541,13 @@ export const generateMealCheckIn = async (
   hour: number,
   householdId = repo.DEFAULT_HOUSEHOLD_ID
 ): Promise<string> => {
-  const caregiverName = resolveCaregiverName(env.CAREGIVER_NAME)
+  const personaOptions = await resolvePromptPersonaOptions(env, db, householdId)
+  const hasCaregiver = personaOptions.hasCaregiver !== false
+  const caregiverName = resolveCaregiverName(personaOptions.caregiverName)
 
   if (!hasExplanationApiKey(env)) {
     safeLog({ type: "meal_checkin_skipped_no_api_key" })
-    return mealFallbackForHour(hour, caregiverName)
+    return mealFallbackForHour(hour, caregiverName, hasCaregiver)
   }
 
   const [configuredCap, turnsToday] = await Promise.all([
@@ -492,7 +567,7 @@ export const generateMealCheckIn = async (
       mealTimeHintForHour(hour),
       pickRandomItem(MEAL_TONE_HINTS),
       familyFacts,
-      getPromptPersonaOptions(env)
+      personaOptions
     ),
     "meal_checkin"
   )
@@ -500,7 +575,7 @@ export const generateMealCheckIn = async (
   const cleaned = reply ? removeOpeningAddress(reply) : null
   if (!isReplySafe(cleaned)) {
     if (reply) safeLog({ type: "meal_checkin_blocked" })
-    return mealFallbackForHour(hour, caregiverName)
+    return mealFallbackForHour(hour, caregiverName, hasCaregiver)
   }
 
   return cleaned

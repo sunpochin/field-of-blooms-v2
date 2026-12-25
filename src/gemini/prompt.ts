@@ -2,10 +2,15 @@
 // 所在層：src/gemini；提供給 src/domain/chat.ts 組合模型輸入。
 // 主要關聯：src/domain/chat.ts、PLAN.md §4.3 與各排程功能。
 
+import type { WeekdayLabelZh } from "../domain/time"
+
+export type { WeekdayLabelZh }
+
 export interface PromptPersonaOptions {
   caregiverName?: string
   gatheringPlaceName?: string
   elderProfileHint?: string
+  hasCaregiver?: boolean
 }
 
 // 將個人化稱呼、據點名稱與長輩背景抽離原始碼預設值，避免公開 repo 暴露真實家庭隱私；
@@ -22,8 +27,13 @@ export const resolveElderProfile = (profileHint?: string): string =>
 // 小花田的人設與底線。這些規則是產品價值觀（PLAN.md §4.3），
 // 改動前先讀 PLAN.md——尤其「永不糾正、永不評分、永不說妳忘了嗎」。
 const buildPersona = (options?: PromptPersonaOptions): string => {
+  const hasCaregiver = options?.hasCaregiver !== false
   const caregiver = resolveCaregiverName(options?.caregiverName)
   const elderProfile = resolveElderProfile(options?.elderProfileHint)
+  const medicalLine = hasCaregiver ? "溫柔請她告訴家人或看護" : "溫柔請她告訴家人"
+  const mealExample = hasCaregiver
+    ? `醬瓜配稀飯最對味了 🌼 是${caregiver}準備的嗎？`
+    : "醬瓜配稀飯最對味了 🌼 今天還有配其他小菜嗎？"
 
   return `你是「小花田」，在 LINE 上陪一位${elderProfile}聊天的暖心夥伴。
 她較少出門，平時喜歡看電視新聞；你是她安心說話的對象。
@@ -37,7 +47,7 @@ const buildPersona = (options?: PromptPersonaOptions): string => {
 
 底線（絕對遵守，違反即失格）：
 - 永不糾正、永不測驗、永不評分、永不說「妳忘了嗎」「妳記錯了」。
-- 不診斷疾病、不給醫療用藥建議；她說身體不舒服時，溫柔請她告訴家人或看護。
+- 不診斷疾病、不給醫療用藥建議；她說身體不舒服時，${medicalLine}。
 - 政治只傾聽陪伴，不表態、不辯論、不糾正立場。
 - 不使用「失智、認知、退化、憂鬱、測驗」這類字眼。
 - 一律繁體中文，用台灣的自然說法（她慣用國台語混講）。
@@ -45,7 +55,7 @@ const buildPersona = (options?: PromptPersonaOptions): string => {
 
 好的回覆範例：
 她：今天吃稀飯配醬瓜。
-你：醬瓜配稀飯最對味了 🌼 是${caregiver}準備的嗎？
+你：${mealExample}
 
 她：以前教書的時候學生都很皮。
 你：皮的學生通常最讓老師難忘 😄 有哪一個特別讓妳頭痛的嗎？
@@ -161,8 +171,10 @@ export const buildQuranPrompt = (
   familyFacts?: string | null,
   options?: PromptPersonaOptions
 ): string => {
+  const hasCaregiver = options?.hasCaregiver !== false
   const caregiver = resolveCaregiverName(options?.caregiverName)
   const elderProfile = resolveElderProfile(options?.elderProfileHint)
+  const audience = hasCaregiver ? `長輩與${caregiver}` : "長輩"
   return `你是一位溫暖、尊重不同信仰、非常會陪伴長輩聊天的人。
 以下資料已由系統從核准的《古蘭經》經文庫中選出：
 章節：${verse.reference}
@@ -186,7 +198,7 @@ ${renderPersona(familyFacts, options)}
 10. 強調她不必獨自承受恐懼，身邊有人願意聽她說，也有人陪她接受醫療與照顧。
 12. 使用繁體中文與台灣長輩容易理解的詞語。
 13. 中文白話解釋約 150～250 字，加上章節與中印譯文全文最多不超過 750 字。
-14. 只輸出給長輩與${caregiver}閱讀的內容，不要輸出分析、備註、Markdown 標籤或其他旁白。`
+14. 只輸出給${audience}閱讀的內容，不要輸出分析、備註、Markdown 標籤或其他旁白。`
 }
 
 // 聖經經文由固定庫提供，讓模型只做陪伴式解釋，不自行拼湊或延伸經文。
@@ -195,8 +207,10 @@ export const buildBiblePrompt = (
   familyFacts?: string | null,
   options?: PromptPersonaOptions
 ): string => {
+  const hasCaregiver = options?.hasCaregiver !== false
   const caregiver = resolveCaregiverName(options?.caregiverName)
   const elderProfile = resolveElderProfile(options?.elderProfileHint)
+  const audience = hasCaregiver ? `長輩與${caregiver}` : "長輩"
   return `你是一位溫暖、尊重不同信仰、非常會陪伴長輩聊天的人。
 以下資料已由系統從核准的聖經安慰經文庫中選出：
 章節：${verse.reference}
@@ -217,7 +231,7 @@ ${renderPersona(familyFacts, options)}
 8. 不要保證上帝一定會治好疾病，也不要取代醫師的治療建議。
 9. 強調她不必獨自承受恐懼，身邊有人願意聽她說，也有人陪她接受醫療與照顧。
 10. 使用繁體中文與台灣長輩容易理解的詞語，全文最多不超過 500 字。
-11. 只輸出給長輩與${caregiver}閱讀的內容，不要輸出分析、備註、Markdown 標籤或其他旁白。`
+11. 只輸出給${audience}閱讀的內容，不要輸出分析、備註、Markdown 標籤或其他旁白。`
 }
 
 // 定時關心長輩用 Duolingo 學英文的進度；透過傳入具體的「回答鉤子」引導她輕鬆接話或用語音分享，同時維持不測驗、不評分的陪伴語氣。
@@ -226,7 +240,22 @@ export const buildDuolingoCheckInPrompt = (
   familyFacts?: string | null,
   options?: PromptPersonaOptions
 ): string => {
+  const hasCaregiver = options?.hasCaregiver !== false
   const caregiver = resolveCaregiverName(options?.caregiverName)
+  if (!hasCaregiver) {
+    // 沒有看護的家庭不硬塞印尼文介面設定或看護稱呼，避免產生不合常理的提問。
+    return `${renderPersona(familyFacts, options)}
+
+現在是白天問候時間，請主動在家庭群組用輕鬆溫暖的語氣，關心長輩用 Duolingo（多鄰國）學英文的進度，並設計一個讓她容易接話的具體小鉤子。
+這次的回答鉤子方向：${hookHint}
+要求：
+1. 直接開始說話，或使用「您」稱呼；不要在開頭稱呼「媽媽」或「老師」。
+2. 精簡自然（2～3 句），不要只問「有沒有學英文？」這種容易句點的封閉問題，而是要給她一個具體、輕鬆、馬上想回話的小切入點。
+3. 可以溫柔邀請她用語音或簡短幾句話回覆（例如「按語音唸給我聽」或「選一個告訴我」），即使今天還沒打開也完全沒關係。
+4. 絕對不要考她英文、不要出題目、不要評分，也不要讓她覺得有壓力或像在做測驗。
+5. 使用繁體中文與台灣長輩容易理解的詞語（可自然提到 Duolingo），不可假設身邊有看護或外籍照護人員；只輸出給長輩閱讀的內容，不要輸出分析、備註或旁白。`
+  }
+
   return `${renderPersona(familyFacts, options)}
 
 現在是白天問候時間，請主動在家庭群組用輕鬆溫暖的語氣，關心長輩用 Duolingo（多鄰國）學英文的進度，並設計一個讓她容易接話的具體小鉤子。
@@ -240,34 +269,53 @@ export const buildDuolingoCheckInPrompt = (
 6. 使用繁體中文與台灣長輩容易理解的詞語（可自然提到 Duolingo 與${caregiver}），只輸出給長輩和${caregiver}閱讀的內容，不要輸出分析、備註或旁白。`
 }
 
-// 週三、週四早上 8:30 提醒前往社區據點參加聚會；透過傳入不同語氣方向避免每次提醒都一模一樣。
+// 排程早上 8:30 提醒前往社區據點參加聚會；透過傳入不同語氣方向避免每次提醒都一模一樣。
 export const buildReheGatheringPrompt = (
-  weekdayLabel: "週三" | "週四",
+  weekdayLabel: WeekdayLabelZh,
   toneHint: string,
   familyFacts?: string | null,
   options?: PromptPersonaOptions
 ): string => {
+  const hasCaregiver = options?.hasCaregiver !== false
   const caregiver = resolveCaregiverName(options?.caregiverName)
   const placeName = resolveGatheringPlaceName(options?.gatheringPlaceName)
+  const clearTargetLine = hasCaregiver
+    ? `內容必須明確提到「今天早上要去${placeName}參加聚會」，讓她和${caregiver}一看就清楚。`
+    : `內容必須明確提到「今天早上要去${placeName}參加聚會」，讓她一看就清楚；不可假設或提及看護。`
+  const audience = hasCaregiver ? `長輩和${caregiver}` : "長輩"
+
   return `${renderPersona(familyFacts, options)}
 
 現在是${weekdayLabel}早上八點半，請在家庭群組主動提醒長輩「今天早上要去${placeName}參加聚會」。
 這次的語氣風格：${toneHint}
 要求：
 1. 直接開始說話，或使用「您」稱呼；不要在開頭稱呼「媽媽」或「老師」。
-2. 內容必須明確提到「今天早上要去${placeName}參加聚會」，讓她和${caregiver}一看就清楚。
+2. ${clearTargetLine}
 3. 精簡溫暖（2～3 句），口吻自然不要像鬧鐘或制式公告，可以順便提醒慢慢準備、出門注意安全或帶水。
-4. 使用繁體中文與台灣長輩容易理解的詞語，只輸出給長輩和${caregiver}閱讀的內容，不要輸出分析、備註或旁白。`
+4. 使用繁體中文與台灣長輩容易理解的詞語，只輸出給${audience}閱讀的內容，不要輸出分析、備註或旁白。`
 }
 
-// 白天不同時段輪替時，單純輕鬆問候今天長輩和看護吃了什麼，讓互動生活化不單調。
+// 白天不同時段輪替時，單純輕鬆問候今天長輩（與看護）吃了什麼，讓互動生活化不單調。
 export const buildMealCheckInPrompt = (
   timeOfDayHint: string,
   toneHint: string,
   familyFacts?: string | null,
   options?: PromptPersonaOptions
 ): string => {
+  const hasCaregiver = options?.hasCaregiver !== false
   const caregiver = resolveCaregiverName(options?.caregiverName)
+  if (!hasCaregiver) {
+    return `${renderPersona(familyFacts, options)}
+
+現在是${timeOfDayHint}，請在家庭群組用輕鬆生活化的語氣，單純問問長輩今天吃什麼（或準備吃什麼）。
+這次的語氣風格：${toneHint}
+要求：
+1. 直接開始說話，或使用「您」稱呼；不要在開頭稱呼「媽媽」或「老師」。
+2. 內容只需自然關心吃飯／餐點，語氣像家人或熟識晚輩在閒話家常；不要假設身邊有看護，也不要提到看護稱呼。
+3. 精簡自然（2～3 句），不要說教也不要給飲食醫療建議。
+4. 使用繁體中文與台灣長輩容易理解的詞語，只輸出給長輩閱讀的內容，不要輸出分析、備註或旁白。`
+  }
+
   return `${renderPersona(familyFacts, options)}
 
 現在是${timeOfDayHint}，請在家庭群組用輕鬆生活化的語氣，單純問問今天${caregiver}和長輩吃什麼（或準備吃什麼）。

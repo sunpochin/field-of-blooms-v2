@@ -1,3 +1,7 @@
+// 檔案用途：驗證 D1 repository 查詢／寫入、題庫去重、多租戶隔離與雙層家庭設定（方案 A + B）。
+// 所在層：test/db；以 FakeD1 驗證資料存取與 schema 相容 fallback。
+// 主要關聯：src/db/repo.ts 與 migrations/0009_household_settings.sql。
+
 import { describe, expect, it } from "vitest"
 import { FakeD1 } from "../testUtils/fakeD1"
 import * as repo from "../../src/db/repo"
@@ -109,5 +113,128 @@ describe("config", () => {
     expect(await repo.getLastDaytimeReminder(asD1(fake), 1)).toBe("meal")
     expect(await repo.getLastWisdomTradition(asD1(fake), 1)).toBe("bible")
     expect(await repo.getLastDaytimeReminder(asD1(fake), 2)).toBeNull()
+  })
+})
+
+describe("dual-layer per-household settings (Option A + Option B) & isolation", () => {
+  it("returns distinct defaults for household 1 vs household 2+", async () => {
+    const fake = new FakeD1()
+    const hh1 = await repo.getHouseholdSettings(asD1(fake), 1)
+    expect(hh1).toEqual({
+      hasCaregiver: true,
+      enableDuolingo: true,
+      enableMealCheckIn: true,
+      enableGatheringReminder: true,
+      gatheringWeekdays: [3, 4],
+      enabledWisdomTraditions: ["quran", "bible", "sutra"],
+      daytimeCheckInHours: [8, 13, 16, 19]
+    })
+
+    const hh2 = await repo.getHouseholdSettings(asD1(fake), 2)
+    expect(hh2).toEqual({
+      hasCaregiver: false,
+      enableDuolingo: false,
+      enableMealCheckIn: true,
+      enableGatheringReminder: false,
+      gatheringWeekdays: [],
+      enabledWisdomTraditions: [],
+      daytimeCheckInHours: [13, 19]
+    })
+  })
+
+  it("reads and writes Option B settings_json and cleans up legacy Option A config key", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 1 })
+    fake.addHousehold({ id: 2 })
+    await repo.setConfig(
+      asD1(fake),
+      "household_settings:2",
+      JSON.stringify({ caregiverName: "舊設定" })
+    )
+
+    await repo.setHouseholdSettings(asD1(fake), 2, {
+      gatheringPlaceName: "向日葵日照中心",
+      hasCaregiver: false,
+      enableGatheringReminder: true,
+      gatheringWeekdays: [2, 2, 9],
+      enabledWisdomTraditions: ["bible"],
+      daytimeCheckInHours: [8, 13, 25]
+    })
+
+    expect(fake.config.has("household_settings:2")).toBe(false)
+    const hh2 = await repo.getHouseholdSettings(asD1(fake), 2)
+    expect(hh2.gatheringPlaceName).toBe("向日葵日照中心")
+    expect(hh2.gatheringWeekdays).toEqual([2])
+    expect(hh2.enabledWisdomTraditions).toEqual(["bible"])
+    expect(hh2.daytimeCheckInHours).toEqual([8, 13])
+  })
+
+  it("falls back to Option A config when settings_json column is missing or NULL", async () => {
+    const fake = new FakeD1()
+    fake.simulateMissingSettingsColumn = true
+    fake.addHousehold({ id: 1 })
+    fake.addHousehold({ id: 2 })
+
+    await repo.setHouseholdSettings(asD1(fake), 2, {
+      elderProfileHint: "愛種花的爺爺",
+      enableMealCheckIn: false,
+      daytimeCheckInHours: [13]
+    })
+
+    expect(fake.config.has("household_settings:2")).toBe(true)
+    const hh2 = await repo.getHouseholdSettings(asD1(fake), 2)
+    expect(hh2.elderProfileHint).toBe("愛種花的爺爺")
+    expect(hh2.enableMealCheckIn).toBe(false)
+    expect(hh2.daytimeCheckInHours).toEqual([13])
+
+    // 就算欄位存在但值為 NULL，仍會退回 config 的舊資料
+    fake.simulateMissingSettingsColumn = false
+    const loaded = await repo.getHouseholdSettings(asD1(fake), 2)
+    expect(loaded.elderProfileHint).toBe("愛種花的爺爺")
+  })
+
+  it("batch-hydrates listActiveHouseholdSettings across Option A and Option B without N+1", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({
+      id: 1,
+      settings_json: JSON.stringify({ gatheringPlaceName: "陽光據點" })
+    })
+    fake.addHousehold({ id: 2, settings_json: null })
+    fake.addHousehold({ id: 3, paused: 1, settings_json: null })
+    await repo.setConfig(
+      asD1(fake),
+      "household_settings:2",
+      JSON.stringify({ enableGatheringReminder: true, gatheringWeekdays: [5] })
+    )
+
+    const active = await repo.listActiveHouseholdSettings(asD1(fake))
+    expect(active.map((h) => h.householdId)).toEqual([1, 2])
+    expect(active[0]!.settings.gatheringPlaceName).toBe("陽光據點")
+    expect(active[1]!.settings.enableGatheringReminder).toBe(true)
+    expect(active[1]!.settings.gatheringWeekdays).toEqual([5])
+
+    // 模擬遠端尚未跑 migration 0009 的狀態
+    fake.simulateMissingSettingsColumn = true
+    const activeFallback = await repo.listActiveHouseholdSettings(asD1(fake))
+    expect(activeFallback.map((h) => h.householdId)).toEqual([1, 2])
+    expect(activeFallback[1]!.settings.gatheringWeekdays).toEqual([5])
+  })
+
+  it("handles malformed settings JSON gracefully without throwing", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 2, settings_json: "{not-valid-json" })
+    const hh2 = await repo.getHouseholdSettings(asD1(fake), 2)
+    expect(hh2.hasCaregiver).toBe(false)
+    expect(hh2.daytimeCheckInHours).toEqual([13, 19])
+  })
+
+  it("isolates legacy config.family_facts so household 2+ never inherits household 1 facts", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 1, family_facts: null })
+    fake.addHousehold({ id: 2, family_facts: null })
+    await repo.setConfig(asD1(fake), "family_facts", "第 1 戶專屬家族記憶")
+
+    expect(await repo.getHouseholdFamilyFacts(asD1(fake), 1)).toBe("第 1 戶專屬家族記憶")
+    expect(await repo.getHouseholdFamilyFacts(asD1(fake), 2)).toBeNull()
   })
 })

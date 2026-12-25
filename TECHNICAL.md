@@ -6,6 +6,48 @@
 
 # TECHNICAL.md
 
+## 2026-12-26 — 多租戶每戶設定、功能開關與分戶排程 (Multi-Tenant Per-Household Settings & Scheduling)
+
+### English
+
+Resolved the three remaining multi-tenant bottlenecks so one Cloudflare Worker / LINE OA cleanly serves multiple households with distinct backgrounds, caregiving setups, and schedules without leaking Household 1's personalization or breaking before remote D1 migration:
+
+1. **Dual-Layer Storage (Option A + Option B) (`migrations/0009_household_settings.sql`, `src/db/repo.ts`)**:
+   - Added `migrations/0009_household_settings.sql` (`ALTER TABLE households ADD COLUMN settings_json TEXT;`, Option B) alongside automatic fallback to `config` key `household_settings:<householdId>` (Option A) whenever `settings_json` is `NULL` or not yet migrated.
+   - `setHouseholdSettings` writes to `households.settings_json` and cleans up any legacy `config` key once the column exists, falling back cleanly to `config` before migration.
+   - `listActiveHouseholdSettings` fetches all active households in a single query and performs at most one batch `LIKE 'household_settings:%'` query when any row falls back to Option A, avoiding N+1 D1 queries during cron dispatch.
+2. **Strict `env` & `family_facts` Isolation (`src/domain/chat.ts`, `src/db/repo.ts`, `src/gemini/prompt.ts`)**:
+   - Only `householdId === DEFAULT_HOUSEHOLD_ID (1)` falls back to `env.CAREGIVER_NAME`, `env.GATHERING_PLACE_NAME`, `env.ELDER_PROFILE_HINT`, or legacy `config.family_facts`. Non-default households resolve to neutral defaults or their own D1 settings/facts so Household 1's data never leaks across tenants.
+   - Added `hasCaregiver?: boolean` to `PromptPersonaOptions` (defaulting to `true` for Household 1 and `false` for Household 2+ unless overridden), allowing prompts and fallback replies (`meal`, `gathering`, `duolingo`, `persona`) to omit caregiver and Indonesian-interface assumptions when `hasCaregiver: false`.
+3. **Multi-Household Daytime & Gathering Scheduling (`src/index.ts`, `src/scheduled/daytimeCheckIn.ts`, `src/scheduled/reheGathering.ts`, `src/domain/time.ts`)**:
+   - Replaced hardcoded `DEFAULT_HOUSEHOLD_ID` cron dispatches in `runScheduled` with `listActiveHouseholdSettings(env.DB)` evaluation per household (`enableGatheringReminder`, `gatheringWeekdays`, `daytimeCheckInHours`).
+   - Added per-household feature-flag filtering in `sendDaytimeCheckIn` (`enableDuolingo`, `enabledWisdomTraditions`, `enableMealCheckIn`) and `sendReheGatheringReminder` (`enableGatheringReminder`, dynamic `weekdayLabelTaipei`), skipping disabled households before claiming slots.
+4. **LLM Eval Multi-Tenant Coverage (`evals/types.ts`, `evals/graders.ts`, `evals/cases.ts`)**:
+   - Added `forbiddenSubstrings` deterministic grading and 2 anonymized synthetic multi-tenant cases (`proactive-meal-no-caregiver`, `proactive-gathering-custom-household`, bringing `EVAL_CASES` to 22).
+5. **Rejected Alternatives**:
+   - Requiring remote D1 migration to run strictly before deploying code (too brittle; dual-layer fallback lets code ship safely first).
+   - Letting Household 2+ inherit Household 1's `[vars]` or `config.family_facts` (unacceptable cross-tenant privacy/UX leak).
+
+### 中文版
+
+本次解決了多租戶架構最後三個瓶頸，讓單一 Worker / LINE OA 能同時服務生活背景與作息完全不同的多個家庭，且不會發生跨戶洩漏或部署順序卡死：
+
+1. **雙層儲存相容（方案 A + 方案 B：`migrations/0009_household_settings.sql`、`src/db/repo.ts`）**：
+   - 新增 `migrations/0009_household_settings.sql` 在 `households` 加上 `settings_json TEXT`（方案 B），同時在 `repo.ts` 保留 `config` 表 `household_settings:<householdId>` 的自動退回機制（方案 A）：遠端 D1 還沒跑 migration 前照樣正常讀寫，跑完後寫入 `settings_json` 會自動清理舊 `config` key，避免雙份資料不同步。
+   - 排程批次讀取 `listActiveHouseholdSettings` 最多只多查一次 `LIKE 'household_settings:%'`，避免家庭數增加時產生 N+1 D1 查詢。
+2. **嚴格隔離 `env` 個人化參數與 `family_facts`（`src/domain/chat.ts`、`src/db/repo.ts`、`src/gemini/prompt.ts`）**：
+   - 只有預設家庭（`id = 1`）才會退回共用 `env.CAREGIVER_NAME`、`GATHERING_PLACE_NAME`、`ELDER_PROFILE_HINT` 與舊版 `config.family_facts`；第 2 戶以上讀不到該戶 D1 設定時只用中性預設值，絕不把第 1 戶資料帶到別家。
+   - 支援 `hasCaregiver: false`：沒有請看護的家庭在吃飯問候、據點提醒、Duolingo 關心與保底句都會自然省略看護稱呼與印尼文介面提示。
+3. **多戶分流排程與功能開關（`src/index.ts`、`src/scheduled/daytimeCheckIn.ts`、`src/scheduled/reheGathering.ts`、`src/domain/time.ts`）**：
+   - `runScheduled` 不再寫死 `DEFAULT_HOUSEHOLD_ID`，改依每戶 `gatheringWeekdays`、`enableGatheringReminder`、`daytimeCheckInHours` 與已啟用的關心類型分頭派送 Queue。
+   - `sendDaytimeCheckIn` 與 `sendReheGatheringReminder` 會在搶佔冪等 slot 前先檢查該戶功能開關，停用的項目直接略過且不佔用 slot；`reheGathering` 也透過 `weekdayLabelTaipei` 支援任意星期標籤。
+4. **LLM Eval 多租戶守護（`evals/`）**：
+   - 新增 `forbiddenSubstrings` 決定性檢查與 2 題多租戶隔離合成題（共 22 題），確保第 2 戶不會誤叫看護或錯跑據點名稱。
+
+### 小朋友版
+
+小花田現在學會幫「不同家庭」準備各自專屬的小檔案囉！以前不管哪一家打電話進來，小花田有時會把第一家的看護名字或常去的公園記混；現在每一戶都有自己的小抽屜，沒請看護的家庭就不會一直被問「今天跟看護吃什麼」，只拜訪某個據點或週二才出門的家庭也不會收錯鬧鐘！
+
 ## 2026-12-26 — LLM Eval 自動觸發、預設基準線與 PR 報告 (Automated Eval Triggers & Tracked Baseline)
 
 ### English

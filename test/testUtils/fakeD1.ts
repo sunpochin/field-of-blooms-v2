@@ -45,6 +45,7 @@ export interface FakeHouseholdRow {
   reminder_enabled: number
   reminder_hour: number
   paused: number
+  settings_json: string | null
 }
 
 export interface FakeMemberRow {
@@ -64,6 +65,7 @@ export class FakeD1 {
   households: FakeHouseholdRow[] = []
   members: FakeMemberRow[] = []
   config = new Map<string, string>()
+  simulateMissingSettingsColumn = false
   private nextPromptId = 1
   private nextSessionId = 1
   private nextChatTurnId = 1
@@ -95,6 +97,7 @@ export class FakeD1 {
       reminder_enabled: 0,
       reminder_hour: 19,
       paused: 0,
+      settings_json: null,
       ...partial
     }
     this.households.push(row)
@@ -171,6 +174,18 @@ class FakeStatement {
       return value === undefined ? null : { value }
     }
 
+    if (sql.startsWith("SELECT key, value FROM config WHERE key LIKE ?")) {
+      const pattern = String(args[0] ?? "")
+      const prefix = pattern.endsWith("%") ? pattern.slice(0, -1) : pattern
+      const results: Array<{ key: string; value: string }> = []
+      for (const [key, value] of db.config.entries()) {
+        if (key.startsWith(prefix)) {
+          results.push({ key, value })
+        }
+      }
+      return results
+    }
+
     if (
       sql.startsWith("INSERT INTO config") &&
       sql.includes("WHERE config.value != excluded.value")
@@ -195,6 +210,42 @@ class FakeStatement {
         return { changes: 1 }
       }
       return { changes: 0 }
+    }
+
+    if (sql.startsWith("DELETE FROM config WHERE key = ?")) {
+      const key = args[0] as string
+      const existed = db.config.delete(key)
+      return { changes: existed ? 1 : 0 }
+    }
+
+    if (sql.startsWith("SELECT settings_json FROM households WHERE id = ?")) {
+      if (db.simulateMissingSettingsColumn) {
+        throw new Error("no such column: settings_json")
+      }
+      const householdId = args[0] as number
+      const household = db.households.find((h) => h.id === householdId)
+      return household ? { settings_json: household.settings_json } : null
+    }
+
+    if (sql.startsWith("SELECT id, settings_json FROM households WHERE paused = 0")) {
+      if (db.simulateMissingSettingsColumn) {
+        throw new Error("no such column: settings_json")
+      }
+      return db.households
+        .filter((h) => h.paused === 0)
+        .sort((a, b) => a.id - b.id)
+        .map((h) => ({ id: h.id, settings_json: h.settings_json }))
+    }
+
+    if (sql.startsWith("UPDATE households SET settings_json = ? WHERE id = ?")) {
+      if (db.simulateMissingSettingsColumn) {
+        throw new Error("no such column: settings_json")
+      }
+      const [settingsJson, householdId] = args as [string, number]
+      const household = db.households.find((h) => h.id === householdId)
+      if (!household) return { changes: 0 }
+      household.settings_json = settingsJson
+      return { changes: 1 }
     }
 
     if (sql.includes("FROM households") && sql.includes("reminder_enabled = 1")) {

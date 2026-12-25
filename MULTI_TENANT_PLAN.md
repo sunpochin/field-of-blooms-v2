@@ -1,3 +1,9 @@
+<!--
+檔案用途：定義小花田多租戶 Mode C 架構藍圖、分戶設定欄位與新家庭 Onboarding 操作手冊。
+所在層：repository root；產品與架構規劃文件，程式碼實作以 src/ 與 migrations/ 為準。
+主要關聯：src/db/repo.ts、src/index.ts、migrations/0007_multi_tenant_base.sql 與 migrations/0009_household_settings.sql。
+-->
+
 # 小花田多租戶最終架構藍圖 (Mode C)
 
 ## 核心設計決策：如何做到好上手又便宜？
@@ -252,19 +258,26 @@ INSERT INTO members (
 );
 ```
 
-### Step 5：設定 Persona 與 Family Facts
+### Step 5：設定 Persona、Family Facts 與每戶功能開關
 
-用最少必要資訊補齊 `persona` 與 `family_facts`：
+用最少必要資訊補齊 `persona`、`family_facts` 與 `settings_json`（雙層相容：`households.settings_json` 或未套 `0009` migration 時的 `config` 表 `household_settings:<household_id>`）：
 
 - Persona：小花田對這位長輩說話時的語氣與禁忌。
 - Family facts：只放能幫助聊天延續的長期背景，例如重要家人稱呼、興趣、生活節奏。
+- `settings_json`：設定每戶獨立的個人化稱呼與功能開關（第 2 戶以上若未設定，預設 `hasCaregiver: false`、`enableDuolingo: false`、`enableGatheringReminder: false`、`enabledWisdomTraditions: []`、`daytimeCheckInHours: [13, 19]`，且絕不會繼承第 1 戶的 `env` 變數）：
+  - `caregiverName` / `gatheringPlaceName` / `elderProfileHint`
+  - `hasCaregiver`、`enableDuolingo`、`enableMealCheckIn`、`enableGatheringReminder`
+  - `gatheringWeekdays`（`0`–`6`，週日到週六）
+  - `enabledWisdomTraditions`（`"quran"` / `"bible"` / `"sutra"` 子集合）
+  - `daytimeCheckInHours`（`0`–`23`，`8` 代表 `08:30` 晨間窗口）
 - 不放醫療診斷、完整地址、財務資訊、證件號碼、OAuth 或任何 secrets。
 
 ```sql
 UPDATE households
 SET
   persona = :persona,
-  family_facts = :family_facts
+  family_facts = :family_facts,
+  settings_json = '{"hasCaregiver":false,"gatheringPlaceName":"向日葵日照中心","enableGatheringReminder":true,"gatheringWeekdays":[2],"daytimeCheckInHours":[8,13,19]}'
 WHERE id = :household_id;
 ```
 

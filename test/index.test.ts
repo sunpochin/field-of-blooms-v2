@@ -21,9 +21,13 @@ vi.mock("../src/scheduled/duolingoCheckIn", () => ({
 vi.mock("../src/scheduled/reheGathering", () => ({
   sendReheGatheringReminder: vi.fn().mockResolvedValue(undefined)
 }))
-vi.mock("../src/scheduled/daytimeCheckIn", () => ({
-  sendDaytimeCheckIn: vi.fn().mockResolvedValue(undefined)
-}))
+vi.mock("../src/scheduled/daytimeCheckIn", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/scheduled/daytimeCheckIn")>()
+  return {
+    ...actual,
+    sendDaytimeCheckIn: vi.fn().mockResolvedValue(undefined)
+  }
+})
 vi.mock("../src/ops/alert", () => ({ sendOpsAlert: vi.fn().mockResolvedValue(undefined) }))
 
 const workerModule = await import("../src/index")
@@ -74,6 +78,7 @@ describe("runScheduled — 每 10 分鐘一次的 dispatcher 只負責 Queue fan
   })
 
   it("enqueues Rehe gathering reminder at 08:30 on Wed/Thu and daytime check-in on other mornings", async () => {
+    fake.addHousehold({ id: 1 })
     vi.setSystemTime(new Date("2026-07-08T00:30:00Z")) // 台北 週三 08:30
     await runScheduled(env)
     expect(queue.sent).toEqual([
@@ -96,6 +101,7 @@ describe("runScheduled — 每 10 分鐘一次的 dispatcher 只負責 Queue fan
   })
 
   it("enqueues daytime check-in at 13:00, 16:00, 19:00 and stays quiet at 10:00 and 22:00", async () => {
+    fake.addHousehold({ id: 1 })
     vi.setSystemTime(new Date("2026-07-06T02:00:00Z")) // 台北 10:00（已移至 8:30）
     await runScheduled(env)
     expect(queue.sent).toEqual([])
@@ -111,6 +117,56 @@ describe("runScheduled — 每 10 分鐘一次的 dispatcher 只負責 Queue fan
     vi.setSystemTime(new Date("2026-07-06T14:00:00Z")) // 台北 22:00，夜間不推送
     await runScheduled(env)
     expect(queue.sent).toEqual([])
+  })
+
+  it("fans out morning gathering and daytime check-ins across households using per-household settings", async () => {
+    fake.addHousehold({ id: 1 }) // 預設：週三/週四 8:30 聚會；8/13/16/19 白天關心
+    fake.addHousehold({
+      id: 2,
+      settings_json: JSON.stringify({
+        enableGatheringReminder: false,
+        daytimeCheckInHours: [8, 19],
+        enableMealCheckIn: true
+      })
+    })
+    fake.addHousehold({
+      id: 3,
+      settings_json: JSON.stringify({
+        enableGatheringReminder: true,
+        gatheringWeekdays: [2],
+        enableDuolingo: false,
+        enableMealCheckIn: false,
+        enabledWisdomTraditions: [],
+        daytimeCheckInHours: [13]
+      })
+    })
+    fake.addHousehold({ id: 4, paused: 1 })
+
+    // 週三 08:30：第 1 戶走聚會提醒、第 2 戶走晨間關心、第 3 戶沒有啟用晨間關心也不在週二聚會、第 4 戶暫停
+    vi.setSystemTime(new Date("2026-07-08T00:30:00Z"))
+    await runScheduled(env)
+    expect(queue.sent).toEqual([
+      { action: "sendReheGatheringReminder", householdId: 1, slotKey: "2026-07-08T08:30" },
+      { action: "sendDaytimeCheckIn", householdId: 2, hour: 8, slotKey: "2026-07-08T08:30" }
+    ])
+
+    // 週二 08:30：第 3 戶走聚會提醒、第 1 與第 2 戶走晨間關心
+    queue.sent.length = 0
+    vi.setSystemTime(new Date("2026-07-07T00:30:00Z"))
+    await runScheduled(env)
+    expect(queue.sent).toEqual([
+      { action: "sendReheGatheringReminder", householdId: 3, slotKey: "2026-07-07T08:30" },
+      { action: "sendDaytimeCheckIn", householdId: 1, hour: 8, slotKey: "2026-07-07T08:30" },
+      { action: "sendDaytimeCheckIn", householdId: 2, hour: 8, slotKey: "2026-07-07T08:30" }
+    ])
+
+    // 週二 13:00：只有第 1 戶有有效日間關心（第 3 戶雖排 13:00 但所有日間關心項目皆停用）
+    queue.sent.length = 0
+    vi.setSystemTime(new Date("2026-07-07T05:00:00Z"))
+    await runScheduled(env)
+    expect(queue.sent).toEqual([
+      { action: "sendDaytimeCheckIn", householdId: 1, hour: 13, slotKey: "2026-07-07T13:00" }
+    ])
   })
 
   it("enqueues the weekly digest only on Sunday 20:00", async () => {
@@ -296,6 +352,8 @@ describe("queue consumer", () => {
 describe("scheduled handler fail-loudly fallback", () => {
   it("uses event.scheduledTime so a 1-minute cron delay still dispatches the exact slot", async () => {
     vi.setSystemTime(new Date("2026-07-08T00:31:15Z")) // 台北 週三 08:31（晚了 75 秒）
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 1 })
     const queue = fakeQueue()
     const tasks: Promise<unknown>[] = []
     const ctx = {
@@ -307,7 +365,7 @@ describe("scheduled handler fail-loudly fallback", () => {
 
     await workerModule.default.scheduled(
       { scheduledTime: Date.parse("2026-07-08T00:30:00Z") } as ScheduledEvent,
-      { DB: asD1(new FakeD1()), TASK_QUEUE: queue } as unknown as Env,
+      { DB: asD1(fake), TASK_QUEUE: queue } as unknown as Env,
       ctx
     )
     await Promise.all(tasks)
