@@ -14,6 +14,7 @@ import {
   buildEvalReport,
   diffAgainstBaseline,
   formatConsoleReport,
+  formatLineNotification,
   formatMarkdownReport
 } from "./report"
 import type { CaseEvalResult, EvalCase, EvalReport } from "./types"
@@ -207,6 +208,13 @@ const main = async (): Promise<void> => {
     mkdirSync(dirname(summaryFullPath), { recursive: true })
     writeFileSync(summaryFullPath, `${formatMarkdownReport(report, diff, baselineNote)}\n`, "utf8")
     console.log(`Saved markdown summary to ${summaryFullPath}`)
+  }
+
+  if (options.lineSummaryPath) {
+    const lineFullPath = resolve(options.lineSummaryPath)
+    mkdirSync(dirname(lineFullPath), { recursive: true })
+    writeFileSync(lineFullPath, `${formatLineNotification(report, diff, baselineNote)}\n`, "utf8")
+    console.log(`Saved LINE summary to ${lineFullPath}`)
   }
 
   if (options.savePath) {

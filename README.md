@@ -63,7 +63,7 @@ npm run eval:dry
 
 1. **PR CI 自動離線檢查**：每次 push／PR 都會自動跑 `npm run eval:dry`。
 2. **AI Agent 自動檢查**：依 `AGENTS.md` 規範，Agent 修改 prompt、經文、安全過濾或模型設定時，會自動執行 `eval:dry` 與 `eval:check`。
-3. **GitHub Actions PR 自動實機評測**：同 repo PR 修改到 prompt／經文／模型時，`.github/workflows/eval.yml` 會自動跑實機評測、自動對比 `evals/baselines/default.json` 並直接在 PR 留言報告（需先透過 `gh secret set GEMINI_API_KEY` 設定 Secret，選填 `OPENAI_API_KEY` 啟用跨模型裁判）。
+3. **GitHub Actions PR 自動實機評測與 LINE 私訊通知**：同 repo PR 修改到 prompt／經文／模型時，`.github/workflows/eval.yml` 會自動跑實機評測、自動對比 `evals/baselines/default.json` 並直接在 PR 留言報告（需先透過 `gh secret set GEMINI_API_KEY` 設定 Secret，選填 `OPENAI_API_KEY` 啟用跨模型裁判）；若再設定 `LINE_CHANNEL_ACCESS_TOKEN` 與 `SON_LINE_USER_ID` Secrets，**無論全過 ✅ 或退化 ❌ 都會私訊通知照護者手機**（絕不打擾長輩群組）。
 
 本機短指令速查（無需記參數旗標）：
 

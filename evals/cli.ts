@@ -23,6 +23,7 @@ export interface CliOptions {
   baselinePath?: string
   autoBaseline: boolean
   markdownSummaryPath?: string
+  lineSummaryPath?: string
 }
 
 const VALID_CATEGORIES = new Set<EvalCategory>([
@@ -52,6 +53,7 @@ export const parseCliArgs = (argv: string[]): CliOptions => {
   let baselinePath: string | undefined
   let autoBaseline = false
   let markdownSummaryPath: string | undefined
+  let lineSummaryPath: string | undefined
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -99,6 +101,9 @@ export const parseCliArgs = (argv: string[]): CliOptions => {
     } else if (arg === "--markdown-summary") {
       markdownSummaryPath = requireFlagValue(arg, next)
       i++
+    } else if (arg === "--line-summary") {
+      lineSummaryPath = requireFlagValue(arg, next)
+      i++
     } else {
       throw new Error(`Unknown or incomplete argument: ${arg}`)
     }
@@ -115,7 +120,8 @@ export const parseCliArgs = (argv: string[]): CliOptions => {
     savePath,
     baselinePath,
     autoBaseline,
-    markdownSummaryPath
+    markdownSummaryPath,
+    lineSummaryPath
   }
 }
 
