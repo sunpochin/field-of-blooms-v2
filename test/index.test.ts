@@ -61,27 +61,38 @@ describe("runScheduled — 每 10 分鐘一次的 dispatcher 只負責 Queue fan
     vi.clearAllMocks()
   })
 
-  it("enqueues chat turn purge at minute 10, regardless of households", async () => {
+  it("enqueues chat turn purge only at Taipei 03:10, not at other hours", async () => {
     fake.addHousehold({ id: 1 })
-    vi.setSystemTime(new Date("2026-07-06T02:10:00Z")) // 台北 10:10
+    vi.setSystemTime(new Date("2026-07-05T19:10:00Z")) // 台北 03:10
     await runScheduled(env)
     expect(queue.sent).toEqual([{ action: "purgeOldChatTurns" }])
+
+    queue.sent.length = 0
+    vi.setSystemTime(new Date("2026-07-06T02:10:00Z")) // 台北 10:10 不應重複清理
+    await runScheduled(env)
+    expect(queue.sent).toEqual([])
   })
 
   it("enqueues Rehe gathering reminder at 08:30 on Wed/Thu and daytime check-in on other mornings", async () => {
     vi.setSystemTime(new Date("2026-07-08T00:30:00Z")) // 台北 週三 08:30
     await runScheduled(env)
-    expect(queue.sent).toEqual([{ action: "sendReheGatheringReminder", householdId: 1 }])
+    expect(queue.sent).toEqual([
+      { action: "sendReheGatheringReminder", householdId: 1, slotKey: "2026-07-08T08:30" }
+    ])
 
     queue.sent.length = 0
     vi.setSystemTime(new Date("2026-07-09T00:30:00Z")) // 台北 週四 08:30
     await runScheduled(env)
-    expect(queue.sent).toEqual([{ action: "sendReheGatheringReminder", householdId: 1 }])
+    expect(queue.sent).toEqual([
+      { action: "sendReheGatheringReminder", householdId: 1, slotKey: "2026-07-09T08:30" }
+    ])
 
     queue.sent.length = 0
     vi.setSystemTime(new Date("2026-07-06T00:30:00Z")) // 台北 週一 08:30
     await runScheduled(env)
-    expect(queue.sent).toEqual([{ action: "sendDaytimeCheckIn", householdId: 1, hour: 8 }])
+    expect(queue.sent).toEqual([
+      { action: "sendDaytimeCheckIn", householdId: 1, hour: 8, slotKey: "2026-07-06T08:30" }
+    ])
   })
 
   it("enqueues daytime check-in at 13:00, 16:00, 19:00 and stays quiet at 10:00 and 22:00", async () => {
@@ -92,7 +103,9 @@ describe("runScheduled — 每 10 分鐘一次的 dispatcher 只負責 Queue fan
     queue.sent.length = 0
     vi.setSystemTime(new Date("2026-07-06T05:00:00Z")) // 台北 13:00
     await runScheduled(env)
-    expect(queue.sent).toEqual([{ action: "sendDaytimeCheckIn", householdId: 1, hour: 13 }])
+    expect(queue.sent).toEqual([
+      { action: "sendDaytimeCheckIn", householdId: 1, hour: 13, slotKey: "2026-07-06T13:00" }
+    ])
 
     queue.sent.length = 0
     vi.setSystemTime(new Date("2026-07-06T14:00:00Z")) // 台北 22:00，夜間不推送
@@ -107,8 +120,8 @@ describe("runScheduled — 每 10 分鐘一次的 dispatcher 只負責 Queue fan
     vi.setSystemTime(new Date("2026-07-05T12:00:00Z")) // 2026-07-05 is a Sunday, 台北 20:00
     await runScheduled(env)
     expect(queue.sent).toEqual([
-      { action: "sendWeeklyDigest", householdId: 1 },
-      { action: "sendWeeklyDigest", householdId: 3 }
+      { action: "sendWeeklyDigest", householdId: 1, slotKey: "2026-07-05T20:00" },
+      { action: "sendWeeklyDigest", householdId: 3, slotKey: "2026-07-05T20:00" }
     ])
     expect(digestModule.sendWeeklyDigest).not.toHaveBeenCalled()
   })
@@ -129,8 +142,21 @@ describe("runScheduled — 每 10 分鐘一次的 dispatcher 只負責 Queue fan
 describe("queue consumer", () => {
   it("dispatches Rehe gathering reminder and daytime check-in messages", async () => {
     const messages = [
-      { body: { action: "sendReheGatheringReminder", householdId: 7 }, ack: vi.fn() },
-      { body: { action: "sendDaytimeCheckIn", householdId: 7, hour: 13 }, ack: vi.fn() }
+      {
+        body: { action: "sendReheGatheringReminder", householdId: 7, slotKey: "2026-07-08T08:30" },
+        ack: vi.fn(),
+        retry: vi.fn()
+      },
+      {
+        body: {
+          action: "sendDaytimeCheckIn",
+          householdId: 7,
+          hour: 13,
+          slotKey: "2026-07-08T13:00"
+        },
+        ack: vi.fn(),
+        retry: vi.fn()
+      }
     ]
     await workerModule.default.queue(
       { messages } as unknown as MessageBatch<TaskQueueMessage>,
@@ -139,15 +165,50 @@ describe("queue consumer", () => {
     expect(reheGatheringModule.sendReheGatheringReminder).toHaveBeenCalledWith(
       expect.anything(),
       expect.anything(),
-      7
+      7,
+      undefined,
+      "2026-07-08T08:30"
     )
     expect(daytimeCheckInModule.sendDaytimeCheckIn).toHaveBeenCalledWith(
       expect.anything(),
       expect.anything(),
       7,
-      13
+      13,
+      "2026-07-08T13:00"
     )
     expect(messages.every((m) => m.ack.mock.calls.length === 1)).toBe(true)
+  })
+
+  it("isolates failing queue messages, calls retry, and alerts ops on final attempt", async () => {
+    vi.mocked(daytimeCheckInModule.sendDaytimeCheckIn).mockRejectedValueOnce(
+      new Error("push failed")
+    )
+    const failing = {
+      body: { action: "sendDaytimeCheckIn", householdId: 7, hour: 13, slotKey: "2026-07-08T13:00" },
+      attempts: 3,
+      ack: vi.fn(),
+      retry: vi.fn()
+    }
+    const healthy = {
+      body: { action: "purgeOldChatTurns" },
+      attempts: 1,
+      ack: vi.fn(),
+      retry: vi.fn()
+    }
+
+    await workerModule.default.queue(
+      { messages: [failing, healthy] } as unknown as MessageBatch<TaskQueueMessage>,
+      { DB: asD1(new FakeD1()) } as Env
+    )
+
+    expect(failing.ack).not.toHaveBeenCalled()
+    expect(failing.retry).toHaveBeenCalledOnce()
+    expect(healthy.ack).toHaveBeenCalledOnce()
+    expect(opsAlert.sendOpsAlert).toHaveBeenCalledWith(
+      expect.stringContaining("排程任務重試後仍失敗"),
+      expect.anything(),
+      7
+    )
   })
 
   it("dispatches backward-compatible Duolingo check-in messages", async () => {
@@ -225,13 +286,37 @@ describe("queue consumer", () => {
     expect(digestModule.sendWeeklyDigest).toHaveBeenCalledWith(
       expect.anything(),
       expect.anything(),
-      3
+      3,
+      undefined
     )
     expect(messages.every((message) => message.ack.mock.calls.length === 1)).toBe(true)
   })
 })
 
 describe("scheduled handler fail-loudly fallback", () => {
+  it("uses event.scheduledTime so a 1-minute cron delay still dispatches the exact slot", async () => {
+    vi.setSystemTime(new Date("2026-07-08T00:31:15Z")) // 台北 週三 08:31（晚了 75 秒）
+    const queue = fakeQueue()
+    const tasks: Promise<unknown>[] = []
+    const ctx = {
+      waitUntil: (promise: Promise<unknown>) => {
+        tasks.push(promise)
+      },
+      passThroughOnException: () => undefined
+    } as unknown as ExecutionContext
+
+    await workerModule.default.scheduled(
+      { scheduledTime: Date.parse("2026-07-08T00:30:00Z") } as ScheduledEvent,
+      { DB: asD1(new FakeD1()), TASK_QUEUE: queue } as unknown as Env,
+      ctx
+    )
+    await Promise.all(tasks)
+
+    expect(queue.sent).toEqual([
+      { action: "sendReheGatheringReminder", householdId: 1, slotKey: "2026-07-08T08:30" }
+    ])
+  })
+
   it("alerts ops when the top-level scheduled dispatcher throws", async () => {
     vi.setSystemTime(new Date("2026-07-06T05:00:00Z")) // 台北 13:00，落在白天排程時段。
     const tasks: Promise<unknown>[] = []

@@ -20,6 +20,15 @@ export const sendQuranWisdom = async (
 
   // 經文由預先審核的固定經文庫抽取，避免模型自由發揮導致不適當的責備或法律教義語境
   const reply = await generateQuranReply(env, db, pickRandomQuranVerse(), householdId)
-  await pushToMom(env, db, reply, true, undefined, householdId)
+  const results = await pushToMom(env, db, reply, true, undefined, householdId)
+  if (!results.some(Boolean)) {
+    safeLog({ type: "quran_wisdom_push_failed" })
+    throw new Error("quranWisdom push failed")
+  }
+  try {
+    await repo.addChatTurn(db, "bot", reply, householdId)
+  } catch {
+    safeLog({ type: "quran_wisdom_post_write_failed" })
+  }
   safeLog({ type: "quran_wisdom_sent" })
 }

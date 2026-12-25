@@ -6,6 +6,55 @@
 
 # TECHNICAL.md
 
+## Wave 1 Reliability & Delivery Hardening (2026-12-26)
+
+### English
+
+Resolved four P0 reliability and care UX blind spots without D1 schema migrations:
+
+1. **Decoupled 2x Scripture Limits & TTS Speech Filtering (#1)**:
+   - Added `SCRIPTURE_MAX_REPLY_LENGTH = 900` in `src/privacy/sensitiveFilter.ts` (keeping `DEFAULT_MAX_REPLY_LENGTH = 500` for normal chat) and stripped opening addresses (`removeOpeningAddress`) before safety/emptiness checks in `src/domain/chat.ts`.
+   - Updated `buildQuranPrompt` (`src/gemini/prompt.ts`) to allow up to 750 chars total alongside the ~300-char 2x bilingual excerpts.
+   - Raised `MAX_SPEECH_LENGTH` to `600` in `src/voice/tts.ts`, stripped Indonesian translation lines/long Latin paragraphs from Chinese TTS (`Leda`) while preserving them in text for the caregiver and keeping short English names (`Duolingo`, `Moon River`), and clamped `durationMs >= 1` for LINE audio API compliance.
+2. **Proactive Push Conversational Memory (#2)**:
+   - Recorded successfully delivered scheduled messages (`sendDaytimeCheckIn`, `sendReheGatheringReminder`, and legacy check-in handlers) as `bot` turns in `chat_turns` so subsequent elder replies have full conversational context.
+3. **LINE Reply-to-Push Fallback, API Error Visibility & D1-Safe Ops Alerts (#4)**:
+   - Logged non-2xx LINE Messaging API responses (`line_api_error` with endpoint and status) in `src/line/client.ts`.
+   - Updated `pushToMom` (`src/domain/dailyFlow.ts`) to fall back from expired `replyToken` to push (preserving the originating DM/group target ID via `lineReplyTargetId` so DM replies never leak into the household group), and from `pushTextWithAudio` to text-only `pushText`, plus `pushToMomWithAlert` in `handleMomMessage`/`resendToday` so delivery failures never fail silently.
+   - Wrapped D1 target lookup inside `sendOpsAlert` (`src/ops/alert.ts`) with `try/catch` to fall back to `env` targets when D1 itself is down.
+4. **Cron `scheduledTime`, Daily Purge, Atomic Slot Idempotency & Queue Retry Isolation (#5)**:
+   - Switched `scheduled()` (`src/index.ts`) to evaluate `event.scheduledTime` instead of execution wall-clock time so >60s cron jitter never drops reminders; moved `purgeOldChatTurns` from hourly `:10` to Taipei `03:10` once daily.
+   - Added atomic slot claiming (`tryClaimSlot`/`releaseClaimedSlot` on `config` table `last_sent_slot:<jobKey>:<householdId>`) before sending so concurrent Queue executions never duplicate pushes while failed deliveries release the slot for retry, and isolated per-message `retry()` + final-attempt `sendOpsAlert` in the Queue consumer.
+
+Design decisions & rejected alternatives:
+- **Reused `config` table for `last_sent_slot`**: Avoids a D1 schema migration while guaranteeing at-least-once cron/Queue retries never duplicate pushes.
+- **Stripped Indonesian only in TTS**: Preserves Indonesian translation in LINE text for the caregiver while ensuring the elder's Chinese TTS reads the full Chinese verse and comforting explanation without hitting the length cap.
+
+### 中文版
+
+本次針對四項 P0 系統盲點進行可靠性與照護體驗補強（無需 D1 schema migration）：
+
+1. **解除 2 倍長經文與 500 字過濾 / 300 字 TTS 截斷衝突（#1）**：
+   - 在 `src/privacy/sensitiveFilter.ts` 區分一般對話上限（500 字）與經文陪伴上限（`SCRIPTURE_MAX_REPLY_LENGTH = 900`），並在 `src/domain/chat.ts` 改為先執行 `removeOpeningAddress` 再檢查安全與空字串。
+   - 更新 `buildQuranPrompt` 字數指引為 750 字內，配合約 300 字的雙語經節。
+   - `src/voice/tts.ts` 將語音上限放寬至 600 字、在中文 TTS 前處理略過印尼文譯文段（文字仍完整保留給看護閱讀，且保留 `Duolingo`／`Moon River` 等短英文詞），並將極短音訊 `durationMs` 夾限為至少 `1` 毫秒以免被 LINE 400 拒收。
+2. **補齊主動推播記憶（#2）**：
+   - `sendDaytimeCheckIn`、`sendReheGatheringReminder` 等主動排程送達後寫入 `chat_turns`（`role = 'bot'`），讓長輩接話時小花田能接續上下文。
+3. **LINE `replyToken` 退回原對話 `push`、API 錯誤可視化與 D1 斷線可告警（#4）**：
+   - `src/line/client.ts` 記錄所有非 2xx 回應狀態碼；`pushToMom` 在 `replyToken` 過期時保留原始來源目標（私聊退回原 `userId`、群組退回 `groupId`）改以 `push` 補送，音訊推送失敗時退回純文字，並於 `handleMomMessage`／`resendToday` 送達失敗時觸發 `sendOpsAlert`。
+   - `sendOpsAlert` 查詢 D1 目標失敗時立即退回環境變數目標，避免資料庫故障時連告警一起崩潰。
+4. **Cron 改依 `event.scheduledTime`、每日單次清理、原子 Slot 冪等鎖與 Queue 單筆重試（#5）**：
+   - `src/index.ts` 改以 `event.scheduledTime` 換算台北時間，避免排程延遲超過 60 秒漏發；`purgeOldChatTurns` 改為每日台北 `03:10` 執行一次。
+   - 沿用 `config` 表透過單一 SQLite UPSERT（`tryClaimSlot`／`releaseClaimedSlot`）在發送前原子搶佔 `last_sent_slot`，防止併發重複洗版；推播失敗時釋放 slot、不推進輪替游標並觸發單筆 `message.retry()`，達重試上限自動告警。
+
+### 小朋友版
+
+我們幫小花田修好了四個小迷糊：
+1. **長故事也能完整唸完**：小花田現在不會因為古蘭經故事比較長就把後面剪掉，唸聲音時也會自動跳過長長的印尼文段落，把中文故事從頭到尾好好唸給媽媽聽。
+2. **記得自己剛問過什麼**：小花田主動打招呼問吃飯或學英文後，會立刻記在小本本上，媽媽回話時小花田就接得上了。
+3. **回信寄丟會改寄平信並舉手求救**：萬一 LINE 快速回信過期了，小花田會立刻改用一般送信寄給媽媽；真的寄不出去也會記下來並通知家人。
+4. **鬧鐘遲到一分鐘也不會忘記做事**：就算鬧鐘晚到了一點點，小花田還是認得原本幾點的任務，而且同一個時段只會寄一次，不會重複吵人！
+
 ## Open-Source Hygiene & Configuration Parameterization (2026-12-24)
 
 To keep `field-of-blooms-v2` safe to develop and showcase publicly without exposing real family details or Cloudflare bindings:

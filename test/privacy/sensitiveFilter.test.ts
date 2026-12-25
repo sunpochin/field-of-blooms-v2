@@ -1,5 +1,13 @@
+// 檔案用途：測試敏感詞過濾與一般／經文回覆字數上限。
+// 所在層：test/privacy；覆蓋照護禁忌詞與長度防線。
+// 主要關聯：src/privacy/sensitiveFilter.ts 與 src/domain/chat.ts。
+
 import { describe, expect, it } from "vitest"
-import { containsBlockedWord, isReplySafe } from "../../src/privacy/sensitiveFilter"
+import {
+  containsBlockedWord,
+  isReplySafe,
+  SCRIPTURE_MAX_REPLY_LENGTH
+} from "../../src/privacy/sensitiveFilter"
 
 describe("containsBlockedWord — 敏感詞防線", () => {
   it("blocks dementia-related words", () => {
@@ -38,5 +46,11 @@ describe("isReplySafe", () => {
 
   it("accepts a short warm reply", () => {
     expect(isReplySafe("說得真好 🌼\n那後來呢？")).toBe(true)
+  })
+
+  it("allows longer scripture replies up to SCRIPTURE_MAX_REPLY_LENGTH while still rejecting runaway text", () => {
+    expect(isReplySafe("經".repeat(750), SCRIPTURE_MAX_REPLY_LENGTH)).toBe(true)
+    expect(isReplySafe("經".repeat(950), SCRIPTURE_MAX_REPLY_LENGTH)).toBe(false)
+    expect(isReplySafe("經".repeat(700) + "失智", SCRIPTURE_MAX_REPLY_LENGTH)).toBe(false)
   })
 })

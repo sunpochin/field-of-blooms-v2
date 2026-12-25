@@ -1,3 +1,7 @@
+// 檔案用途：提供記憶體版 D1 替身（FakeD1）以支援 domain／scheduled／routes 單元測試。
+// 所在層：test/testUtils；模擬 repo.ts 使用的 SQLite 樣式與寫入變更數（meta.changes）。
+// 主要關聯：src/db/repo.ts 與各 test/ 測試檔。
+
 // 輕量假 D1：只實作 repo.ts 實際用到的那幾種 SQL 樣式，backed by in-memory
 // 陣列／Map，用關鍵字比對取代真正的 SQL parser。不是通用 SQL engine，
 // 只求讓 domain 層（adminCommands／dailyFlow）能在不碰真正 D1 的情況下被測試。
@@ -139,9 +143,18 @@ class FakeStatement {
     return (this.execute() as T) ?? null
   }
 
-  async run(): Promise<{ meta: { last_row_id: number } }> {
-    const lastRowId = this.execute() as number | undefined
-    return { meta: { last_row_id: lastRowId ?? 0 } }
+  async run(): Promise<{ meta: { last_row_id: number; changes: number } }> {
+    const res = this.execute()
+    if (res && typeof res === "object" && "changes" in res) {
+      return {
+        meta: {
+          last_row_id: 0,
+          changes: (res as { changes: number }).changes
+        }
+      }
+    }
+    const lastRowId = res as number | undefined
+    return { meta: { last_row_id: lastRowId ?? 0, changes: 1 } }
   }
 
   async all<T>(): Promise<{ results: T[] }> {
@@ -158,9 +171,30 @@ class FakeStatement {
       return value === undefined ? null : { value }
     }
 
+    if (
+      sql.startsWith("INSERT INTO config") &&
+      sql.includes("WHERE config.value != excluded.value")
+    ) {
+      const key = args[0] as string
+      const value = args[1] as string
+      if (db.config.get(key) === value) return { changes: 0 }
+      db.config.set(key, value)
+      return { changes: 1 }
+    }
+
     if (sql.startsWith("INSERT INTO config")) {
       db.config.set(args[0] as string, args[1] as string)
       return undefined
+    }
+
+    if (sql.startsWith("DELETE FROM config WHERE key = ? AND value = ?")) {
+      const key = args[0] as string
+      const value = args[1] as string
+      if (db.config.get(key) === value) {
+        db.config.delete(key)
+        return { changes: 1 }
+      }
+      return { changes: 0 }
     }
 
     if (sql.includes("FROM households") && sql.includes("reminder_enabled = 1")) {

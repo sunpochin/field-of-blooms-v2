@@ -1,3 +1,7 @@
+// 檔案用途：驗證 LINE Messaging API client 的送出格式與錯誤日誌。
+// 所在層：test/line；覆蓋 push/reply/audio 與非 2xx 回應記錄。
+// 主要關聯：src/line/client.ts 與 src/privacy/logGuard.ts。
+
 import { describe, it, expect, vi, afterEach } from "vitest"
 import { fetchAudioContent, pushAudio, pushText, replyText } from "../../src/line/client"
 
@@ -32,9 +36,14 @@ describe("pushText", () => {
     })
   })
 
-  it("returns false on a non-ok response", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 500 }))
+  it("returns false and logs HTTP status on a non-ok response", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {})
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 429 }))
+
     expect(await pushText("U1", "hello", "token")).toBe(false)
+    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('"type":"line_api_error"'))
+    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('"status":429'))
+    logSpy.mockRestore()
   })
 })
 

@@ -1,3 +1,7 @@
+// 檔案用途：將小花田回覆文字清洗後交由 Gemini TTS 合成語音 WAV，並存入 R2 供長輩播放。
+// 所在層：src/voice；隔離 TTS 前處理、WAV 封裝與 R2 上傳，失敗時安全退回純文字。
+// 主要關聯：src/gemini/client.ts、src/domain/dailyFlow.ts 與 R2 binding。
+
 import type { Env } from "../config/env"
 import { callGeminiTts } from "../gemini/client"
 import { safeLog } from "../privacy/logGuard"
@@ -13,16 +17,32 @@ const DEFAULT_TTS_VOICE = "Leda"
 const SAMPLE_RATE = 24000
 const BYTES_PER_MS = (SAMPLE_RATE * 2) / 1000 // mono 16-bit
 
-// 唸出來會很怪的東西先拿掉：emoji、裝飾符號。長度上限防 TTS 費用失控。
-const MAX_SPEECH_LENGTH = 300
+// 2 倍長經文與白話解釋約 350～550 字；放寬至 600 字避免低視力長輩聽語音時被截在半句。
+const MAX_SPEECH_LENGTH = 600
+
+// 印尼文譯文保留在 LINE 文字訊息中供看護閱讀，但中文 TTS（Leda）唸長串印尼文會發音怪異又佔掉字數上限，
+// 因此在語音前處理階段濾除「印尼文...：」標記行與獨立的長段純拉丁字母段落，同時保留像「Moon River」這類短英文歌名。
+const stripIndonesianBlocksForSpeech = (text: string): string => {
+  const withoutLabeledLines = text.replace(/^\s*印尼文[^：:\n]*[：:].*$/gm, "")
+  return withoutLabeledLines
+    .split("\n")
+    .filter((line) => {
+      const hasCjk = /[\u4e00-\u9fff]/.test(line)
+      if (hasCjk) return true
+      const latinWords = line.match(/[A-Za-zÀ-ÖØ-öø-ÿ'-]+/g)
+      return (latinWords?.length ?? 0) < 6
+    })
+    .join("\n")
+}
 
 export const stripForSpeech = (text: string): string =>
-  text
+  stripIndonesianBlocksForSpeech(text)
     .replace(/https?:\/\/\S+/g, "") // 連結不入語音（音樂題附 YouTube 連結，唸出來會是災難）
     .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE00}-\u{FE0F}\u{200D}]/gu, "")
     .replace(/[｜|~*_#>`]/g, "，")
     .replace(/\s*\n\s*/g, "，")
     .replace(/，{2,}/g, "，")
+    .replace(/^，+|，+$/g, "")
     .trim()
     .slice(0, MAX_SPEECH_LENGTH)
 
@@ -90,7 +110,8 @@ export const synthesizeToR2 = async (env: Env, text: string): Promise<Synthesize
 
     return {
       url: `${env.VOICE_PUBLIC_BASE_URL}/${key}`,
-      durationMs: Math.round(pcm.length / BYTES_PER_MS)
+      // LINE Messaging API 要求 audio duration 至少 >= 1 ms，極短音訊不能送出 0 以免 400 錯誤。
+      durationMs: Math.max(1, Math.round(pcm.length / BYTES_PER_MS))
     }
   } catch {
     safeLog({ type: "tts_store_failed" })

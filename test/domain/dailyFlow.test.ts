@@ -56,7 +56,8 @@ vi.mock("../../src/domain/chat", () => ({
   generateBibleReply: vi.fn().mockResolvedValue("今天想跟您分享聖經裡的一句話……")
 }))
 
-const { askToday, handleMomMessage, resendToday } = await import("../../src/domain/dailyFlow")
+const { askToday, handleMomMessage, resendToday, pushToMom } =
+  await import("../../src/domain/dailyFlow")
 const lineClient = await import("../../src/line/client")
 const telegramClient = await import("../../src/telegram/client")
 const opsAlert = await import("../../src/ops/alert")
@@ -606,5 +607,97 @@ describe("resendToday — 立即出題不回確認文，直接（重新）推題
       expect.any(Array)
     )
     expect(fake.sessions).toHaveLength(1) // 不重複開 session
+  })
+})
+
+describe("pushToMom — LINE reply fallback 與失敗告警", () => {
+  let fake: FakeD1
+
+  beforeEach(() => {
+    fake = new FakeD1()
+    vi.clearAllMocks()
+    vi.setSystemTime(new Date("2026-07-06T02:00:00Z"))
+  })
+
+  it("falls back from replyTextWithAudio to pushTextWithAudio when replyToken expires", async () => {
+    vi.mocked(tts.synthesizeToR2).mockResolvedValueOnce({
+      url: "https://pub.example/tts/a.wav",
+      durationMs: 2500
+    })
+    vi.mocked(lineClient.replyTextWithAudio).mockResolvedValueOnce(false)
+
+    const results = await pushToMom(baseEnv, asD1(fake), "嗨", false, "expired-token")
+
+    expect(results).toEqual([true])
+    expect(lineClient.replyTextWithAudio).toHaveBeenCalledOnce()
+    expect(lineClient.pushTextWithAudio).toHaveBeenCalledWith(
+      "LINE_GROUP",
+      "嗨",
+      { url: "https://pub.example/tts/a.wav", durationMs: 2500 },
+      "line-token",
+      undefined
+    )
+  })
+
+  it("falls back from pushTextWithAudio to text-only pushText when audio push fails", async () => {
+    vi.mocked(tts.synthesizeToR2).mockResolvedValueOnce({
+      url: "https://pub.example/tts/a.wav",
+      durationMs: 2500
+    })
+    vi.mocked(lineClient.pushTextWithAudio).mockResolvedValueOnce(false)
+
+    const results = await pushToMom(baseEnv, asD1(fake), "純文字補送", false)
+
+    expect(results).toEqual([true])
+    expect(lineClient.pushTextWithAudio).toHaveBeenCalledOnce()
+    expect(lineClient.pushText).toHaveBeenCalledWith(
+      "LINE_GROUP",
+      "純文字補送",
+      "line-token",
+      undefined
+    )
+  })
+
+  it("fires sendOpsAlert in freeChat when both reply and push fail", async () => {
+    vi.mocked(lineClient.replyText).mockResolvedValueOnce(false)
+    vi.mocked(lineClient.pushText).mockResolvedValueOnce(false)
+
+    await handleMomMessage(baseEnv, asD1(fake), "MOM_LINE", {
+      channel: "line",
+      kind: "text",
+      text: "你好",
+      lineReplyToken: "expired-token"
+    })
+
+    expect(opsAlert.sendOpsAlert).toHaveBeenCalledWith(
+      expect.stringContaining("LINE 訊息送達長輩失敗"),
+      baseEnv,
+      1
+    )
+  })
+
+  it("falls back to the originating DM userId instead of leaking to the household LINE group", async () => {
+    vi.mocked(lineClient.replyText).mockResolvedValueOnce(false)
+
+    await handleMomMessage(baseEnv, asD1(fake), "MOM_LINE", {
+      channel: "line",
+      kind: "text",
+      text: "私聊測試",
+      lineReplyToken: "expired-dm-token",
+      lineReplyTargetId: "MOM_LINE"
+    })
+
+    expect(lineClient.pushText).toHaveBeenCalledWith(
+      "MOM_LINE",
+      expect.any(String),
+      "line-token",
+      expect.any(Array)
+    )
+    expect(lineClient.pushText).not.toHaveBeenCalledWith(
+      "LINE_GROUP",
+      expect.anything(),
+      expect.anything(),
+      expect.anything()
+    )
   })
 })
