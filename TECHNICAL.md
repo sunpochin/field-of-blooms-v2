@@ -21,9 +21,9 @@ Automated the LLM Eval workflow and simplified CLI ergonomics so prompt/model re
    - Added graceful secret gating: if `GEMINI_API_KEY` is not yet configured in GitHub Secrets, `pull_request` runs write setup instructions to `$GITHUB_STEP_SUMMARY` and exit 0 (never blocking unrelated PRs), whereas manual `workflow_dispatch` fails fast. When run, the workflow posts a single sticky PR comment (`<!-- field-of-blooms-llm-eval -->`) and appends to Job Summary.
 3. **AI Agent Auto-Trigger (`AGENTS.md`)**:
    - Added `LLM Eval Auto-Trigger Rule` requiring AI agents modifying prompt/scripture/safety/model files to automatically run `npm run eval:dry`, run `npm run eval:check` whenever local keys exist, and refresh `evals/baselines/default.json` on intentional upgrades.
-4. **Private Caregiver LINE Notifications on Both Pass & Fail (`.github/workflows/eval.yml`, `evals/report.ts`)**:
-   - Added `--line-summary` and `formatLineNotification` to generate a concise mobile-friendly summary (overall pass rate, hard gates, Traditional Chinese judge averages, P50/P95 latency, regression status, and up to 5 failed cases).
-   - Added `Notify caregiver on LINE` in `.github/workflows/eval.yml` running with `if: always()` after live eval so **both ✅ pass and ❌ fail/regression (or unexpected runner crash)** push a private DM strictly to `SON_LINE_USER_ID` (never `LINE_GROUP_ID`). Missing LINE secrets degrade cleanly without blocking CI.
+4. **Private Caregiver LINE & Telegram Notifications on Both Pass & Fail (`.github/workflows/eval.yml`, `evals/report.ts`, `evals/run.ts`)**:
+   - Added `--line-summary` and `formatLineNotification` to generate a concise mobile-friendly summary (overall pass rate, hard gates, Traditional Chinese judge averages, P50/P95 latency, regression status, and up to 5 failed cases), plus `--notify-telegram` in `evals/cli.ts`/`evals/run.ts` for one-shot local Telegram testing.
+   - Added `Notify caregiver on LINE` and `Notify caregiver on Telegram` in `.github/workflows/eval.yml` running with `if: always()` after live eval so **both ✅ pass and ❌ fail/regression (or unexpected runner crash)** push private DMs strictly to `SON_LINE_USER_ID` / `SON_TELEGRAM_CHAT_ID` (never `LINE_GROUP_ID` / elder chats), clamping Telegram text to `<= 4050` chars and never logging Telegram URLs/errors that embed the bot token. Missing secrets degrade cleanly without blocking CI.
 5. **Rejected Alternatives**:
    - Failing PRs hard when `GEMINI_API_KEY` is absent in GitHub Secrets (would block merges before secrets are provisioned).
    - Scheduled weekly live cron runs in CI (deferred to avoid unprompted API spend when prompts haven't changed; can be added later with one `schedule:` block).
@@ -39,12 +39,12 @@ Automated the LLM Eval workflow and simplified CLI ergonomics so prompt/model re
    - 若 GitHub Secrets 尚未設定 `GEMINI_API_KEY`，PR 觸發時會寫入清楚設定指引並安全略過（exit 0），不卡住一般開發；手動 `workflow_dispatch` 缺金鑰則明確失敗。
 3. **AI Agent 自動把關（`AGENTS.md`）**：
    - 明定 Agent 只要改動 prompt、經文、安全規則或模型參數，就必須主動跑 `eval:dry`、本機有金鑰時自動跑 `eval:check`，並在刻意升級時主動更新 `evals/baselines/default.json`。
-4. **LINE 私訊主動回報（全過與失敗皆通知）**：
-   - 只要在 GitHub Secrets 設定 `LINE_CHANNEL_ACCESS_TOKEN` 與 `SON_LINE_USER_ID`，每次實機評測結束後（無論全過 ✅ 或退化／異常 ❌）都會把簡潔成績單私訊到照護者 LINE（嚴格只送個人帳號，不進長輩群組），徹底不用自己記得開 GitHub 看結果。
+4. **LINE／Telegram 私訊主動回報（全過與失敗皆通知）**：
+   - 只要在 GitHub Secrets 設定 `LINE_CHANNEL_ACCESS_TOKEN` + `SON_LINE_USER_ID` 或 `TELEGRAM_BOT_TOKEN` + `SON_TELEGRAM_CHAT_ID`，每次實機評測結束後（無論全過 ✅ 或退化／異常 ❌）都會把簡潔成績單私訊到照護者手機（嚴格只送個人帳號，不進長輩群組；Telegram 錯誤處理絕不印出含 token 的 URL），也支援本機用 `--notify-telegram` 單次測試推播。
 
 ### 小朋友版
 
-我們幫小花田的「模擬考」裝上了全自動開關！現在不用自己背那些長長的考試指令，也不用擔心忘記考：只要 AI 幫手或是 Pull Request 改到小花田的說話規則，機器人就會自動幫它考一次試、跟上次最好的成績比一比，把成績單貼在 PR 下面，還會主動傳 LINE 私訊到你手機告訴你考過了還是退步了！
+我們幫小花田的「模擬考」裝上了全自動開關！現在不用自己背那些長長的考試指令，也不用擔心忘記考：只要 AI 幫手或是 Pull Request 改到小花田的說話規則，機器人就會自動幫它考一次試、跟上次最好的成績比一比，把成績單貼在 PR 下面，還會主動傳 LINE 和 Telegram 私訊到你手機告訴你考過了還是退步了！
 
 ## Wave 2 Privacy, Group Isolation & Care Safety (2026-12-26)
 
@@ -104,9 +104,9 @@ Added a zero-drift, two-tier LLM evaluation harness under `evals/` and `test/eva
 3. **CI & Runner Security Boundary**:
    - PR CI (`.github/workflows/ci.yml`) runs `npm test` (covering `test/evals/graders.test.ts` and `test/evals/report.test.ts`) plus `npm run eval:dry` completely offline.
    - Live evaluation (`.github/workflows/eval.yml`) runs only via manual `workflow_dispatch` on GitHub-hosted `ubuntu-latest` runners—explicitly **not** on a private self-hosted runner, because attaching self-hosted runners to a public repository creates arbitrary-code execution risks on external PRs while offering zero speedup for I/O-bound LLM calls.
-4. **Private Caregiver LINE Notifications on Both Pass & Fail (`.github/workflows/eval.yml`, `evals/report.ts`)**:
-   - Added `--line-summary` and `formatLineNotification` to generate a concise mobile-friendly summary (overall pass rate, hard gates, Traditional Chinese judge averages, P50/P95 latency, regression status, and up to 5 failed cases).
-   - Added `Notify caregiver on LINE` in `.github/workflows/eval.yml` running with `if: always()` after live eval so **both ✅ pass and ❌ fail/regression (or unexpected runner crash)** push a private DM strictly to `SON_LINE_USER_ID` (never `LINE_GROUP_ID`). Missing LINE secrets degrade cleanly without blocking CI.
+4. **Private Caregiver LINE & Telegram Notifications on Both Pass & Fail (`.github/workflows/eval.yml`, `evals/report.ts`, `evals/run.ts`)**:
+   - Added `--line-summary` and `formatLineNotification` to generate a concise mobile-friendly summary (overall pass rate, hard gates, Traditional Chinese judge averages, P50/P95 latency, regression status, and up to 5 failed cases), plus `--notify-telegram` in `evals/cli.ts`/`evals/run.ts` for one-shot local Telegram testing.
+   - Added `Notify caregiver on LINE` and `Notify caregiver on Telegram` in `.github/workflows/eval.yml` running with `if: always()` after live eval so **both ✅ pass and ❌ fail/regression (or unexpected runner crash)** push private DMs strictly to `SON_LINE_USER_ID` / `SON_TELEGRAM_CHAT_ID` (never `LINE_GROUP_ID` / elder chats), clamping Telegram text to `<= 4050` chars and never logging Telegram URLs/errors that embed the bot token. Missing secrets degrade cleanly without blocking CI.
 5. **Rejected Alternatives**: Heavyweight external eval frameworks (extra dependencies and prompt duplication) and running live non-deterministic LLM calls on every PR (flaky CI and unnecessary API spend).
 
 ### 中文版

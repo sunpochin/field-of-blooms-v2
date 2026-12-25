@@ -20,11 +20,12 @@ describe("parseCliArgs", () => {
       baselinePath: undefined,
       autoBaseline: false,
       markdownSummaryPath: undefined,
-      lineSummaryPath: undefined
+      lineSummaryPath: undefined,
+      notifyTelegram: false
     })
   })
 
-  it("parses --auto-baseline, --markdown-summary, --line-summary, --model, --category, --save, and --baseline", () => {
+  it("parses --auto-baseline, --markdown-summary, --line-summary, --notify-telegram, --model, --category, --save, and --baseline", () => {
     const parsed = parseCliArgs([
       "--provider",
       "openai",
@@ -33,6 +34,7 @@ describe("parseCliArgs", () => {
       "--category",
       "scripture",
       "--auto-baseline",
+      "--notify-telegram",
       "--baseline",
       "custom.json",
       "--save",
@@ -57,7 +59,8 @@ describe("parseCliArgs", () => {
       baselinePath: "custom.json",
       autoBaseline: true,
       markdownSummaryPath: "evals/results/summary.md",
-      lineSummaryPath: "evals/results/line.txt"
+      lineSummaryPath: "evals/results/line.txt",
+      notifyTelegram: true
     })
   })
 
