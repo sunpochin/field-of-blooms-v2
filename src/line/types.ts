@@ -1,3 +1,7 @@
+// 檔案用途：定義 LINE Webhook 事件與 Quick Reply 的共用 TypeScript 型別。
+// 所在層：src/line；提供 eventParser 與 client 使用。
+// 主要關聯：src/line/eventParser.ts、src/line/client.ts 與 src/routes/webhookLine.ts。
+
 export interface LineQuickReplyItem {
   type: "action"
   action: {
@@ -31,4 +35,11 @@ export interface ParsedAudioEvent {
   groupId?: string
   messageId: string
   durationMs?: number
+}
+
+export interface ParsedOtherEvent {
+  replyToken?: string
+  userId?: string
+  groupId?: string
+  messageType: "sticker" | "image"
 }

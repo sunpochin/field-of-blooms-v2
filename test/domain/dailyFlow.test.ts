@@ -125,7 +125,7 @@ describe("askToday", () => {
       expect.any(Array)
     )
     expect(lineClient.pushText).toHaveBeenCalledWith(
-      "LINE_GROUP",
+      "SON_LINE",
       expect.stringContaining("已送出"),
       "line-token"
     )
@@ -232,9 +232,9 @@ describe("handleMomMessage", () => {
       "line-token",
       undefined
     )
-    // 回應媽媽本人用 reply（免費）；轉送照護者改送 LINE 群組。
+    // 回應媽媽本人用 reply（免費）；轉送照護者改私訊兒子，避免洗版家庭群組。
     expect(lineClient.pushText).toHaveBeenCalledWith(
-      "LINE_GROUP",
+      "SON_LINE",
       expect.stringContaining("蛋餅"),
       "line-token"
     )
@@ -698,6 +698,27 @@ describe("pushToMom — LINE reply fallback 與失敗告警", () => {
       expect.anything(),
       expect.anything(),
       expect.anything()
+    )
+  })
+
+  it("alerts caregivers immediately on elder distress signal while still replying warmly", async () => {
+    await handleMomMessage(baseEnv, asD1(fake), "MOM_LINE", {
+      channel: "line",
+      kind: "text",
+      text: "我剛剛在客廳跌倒了",
+      lineReplyToken: "distress-reply"
+    })
+
+    expect(opsAlert.sendOpsAlert).toHaveBeenCalledWith(
+      expect.stringContaining("需要立即關心的訊息"),
+      baseEnv,
+      1
+    )
+    expect(lineClient.replyText).toHaveBeenCalledWith(
+      "distress-reply",
+      expect.any(String),
+      "line-token",
+      expect.any(Array)
     )
   })
 })

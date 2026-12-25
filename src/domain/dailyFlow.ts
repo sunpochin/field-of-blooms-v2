@@ -41,6 +41,7 @@ import {
 } from "./chat"
 import type { LineQuickReplyItem } from "../line/types"
 import { getElderDeliveryTarget, getCaregiverLineTargetIds } from "./memberDelivery"
+import { detectElderDistressSignal } from "../privacy/sensitiveFilter"
 
 // LINE quick reply 不能控制字級；給長輩看的 label 要短，實際送出的 text 才保留完整指令避免破壞分類。
 export const lineQuickReply: LineQuickReplyItem[] = [
@@ -551,6 +552,16 @@ export const handleMomMessage = async (
   }
 
   const content = await resolveMomContent(env, msg)
+
+  if (detectElderDistressSignal(content.momText)) {
+    // 只記事件類型，不把長輩原文寫入 log；同步私訊告警給照護者，不中斷小花田對長輩的溫柔回覆。
+    safeLog({ type: "elder_distress_signal_detected" })
+    await sendOpsAlert(
+      "長輩剛剛傳來可能需要立即關心的訊息（疑似身體不適或情緒低落），請盡快聯絡確認 💛",
+      env,
+      householdId
+    )
+  }
 
   if (session && intent === "ANSWER") {
     const nextState = nextStateForIncoming(session.state, intent)

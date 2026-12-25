@@ -45,3 +45,27 @@ export const isReplySafe = (
   if (trimmed.length > maxLength) return false
   return !containsBlockedWord(trimmed)
 }
+
+// 偵測長輩文字或語音逐字稿中的急迫生理／情緒求救訊號，讓系統能在不打斷溫柔陪伴的前提下同步私訊照護者。
+const DISTRESS_SIGNALS = [
+  "摔倒",
+  "跌倒",
+  "胸口痛",
+  "胸痛",
+  "喘不過氣",
+  "呼吸困難",
+  "流血",
+  "昏倒",
+  "頭很暈",
+  "很不舒服",
+  "救命",
+  "不想活",
+  "想死",
+  "活著沒意思",
+  "活不下去",
+  "結束生命",
+  "去死"
+] as const
+
+export const detectElderDistressSignal = (text: string): string | null =>
+  DISTRESS_SIGNALS.find((signal) => text.includes(signal)) ?? null

@@ -16,14 +16,27 @@ const env = {
 
 const asD1 = (fake: FakeD1) => fake as unknown as D1Database
 
-describe("member delivery LINE group precedence", () => {
-  it("uses the household group before the legacy env fallback", async () => {
+describe("member delivery LINE group vs caregiver private precedence", () => {
+  it("routes elder messages to the household group while keeping caregiver notices private to caregivers", async () => {
     const fake = new FakeD1()
     await repo.setLineGroupId(asD1(fake), "HOUSEHOLD_GROUP")
 
     await expect(getElderDeliveryTarget(asD1(fake), env)).resolves.toEqual({
       lineTargetId: "HOUSEHOLD_GROUP"
     })
-    await expect(getCaregiverLineTargetIds(asD1(fake), env)).resolves.toEqual(["HOUSEHOLD_GROUP"])
+    await expect(getCaregiverLineTargetIds(asD1(fake), env)).resolves.toEqual(["SON_LINE"])
+  })
+
+  it("prefers DB caregiver line_user_ids over env fallback and isolates non-default households", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 2 })
+    fake.addMember({ household_id: 2, role: "caregiver", line_user_id: "CAREGIVER_2" })
+    fake.addHousehold({ id: 3 })
+
+    await expect(getCaregiverLineTargetIds(asD1(fake), env, 2)).resolves.toEqual(["CAREGIVER_2"])
+    await expect(getCaregiverLineTargetIds(asD1(fake), env, 3)).resolves.toEqual([])
+    await expect(getElderDeliveryTarget(asD1(fake), env, 3)).resolves.toEqual({
+      lineTargetId: null
+    })
   })
 })

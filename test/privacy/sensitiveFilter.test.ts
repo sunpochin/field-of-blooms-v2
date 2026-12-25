@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vitest"
 import {
   containsBlockedWord,
+  detectElderDistressSignal,
   isReplySafe,
   SCRIPTURE_MAX_REPLY_LENGTH
 } from "../../src/privacy/sensitiveFilter"
@@ -52,5 +53,17 @@ describe("isReplySafe", () => {
     expect(isReplySafe("經".repeat(750), SCRIPTURE_MAX_REPLY_LENGTH)).toBe(true)
     expect(isReplySafe("經".repeat(950), SCRIPTURE_MAX_REPLY_LENGTH)).toBe(false)
     expect(isReplySafe("經".repeat(700) + "失智", SCRIPTURE_MAX_REPLY_LENGTH)).toBe(false)
+  })
+})
+
+describe("detectElderDistressSignal — 長輩急迫求救／危機訊號偵測", () => {
+  it("detects urgent physical or emotional distress keywords", () => {
+    expect(detectElderDistressSignal("我剛剛在浴室跌倒了")).toBe("跌倒")
+    expect(detectElderDistressSignal("今天胸口痛又喘不過氣")).toBe("胸口痛")
+    expect(detectElderDistressSignal("我覺得活不下去")).toBe("活不下去")
+  })
+
+  it("returns null for ordinary everyday messages", () => {
+    expect(detectElderDistressSignal("今天中午吃炒青菜配魚")).toBeNull()
   })
 })

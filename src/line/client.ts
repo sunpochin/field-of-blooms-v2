@@ -88,7 +88,8 @@ const buildTextWithAudioMessages = (
   {
     type: "audio",
     originalContentUrl: voice.url,
-    duration: voice.durationMs,
+    // LINE Messaging API 規定 audio.duration 必須 >= 1 ms
+    duration: Math.max(1, Math.round(voice.durationMs)),
     ...(quickReply ? { quickReply: { items: quickReply } } : {})
   }
 ]
@@ -177,7 +178,7 @@ export const pushAudio = async (
         {
           type: "audio",
           originalContentUrl: audioUrl,
-          duration: durationMs
+          duration: Math.max(1, Math.round(durationMs))
         }
       ]
     })

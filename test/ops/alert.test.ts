@@ -24,13 +24,23 @@ const baseEnv: Env = {
   SON_TELEGRAM_CHAT_ID: "SON_TG"
 }
 
-describe("sendOpsAlert — 告警送照護者 LINE 群組", () => {
+describe("sendOpsAlert — 告警優先私訊照護者", () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
 
-  it("sends the alert to the LINE group only", async () => {
+  it("sends the alert privately to the son instead of the household group", async () => {
     await sendOpsAlert("題庫是空的", baseEnv)
+
+    expect(lineClient.pushText).toHaveBeenCalledWith(
+      "SON_LINE",
+      expect.stringContaining("⚠️ 小花田告警\n題庫是空的"),
+      "line-token"
+    )
+  })
+
+  it("falls back to LINE_GROUP when SON_LINE_USER_ID is empty", async () => {
+    await sendOpsAlert("題庫是空的", { ...baseEnv, SON_LINE_USER_ID: "" })
 
     expect(lineClient.pushText).toHaveBeenCalledWith(
       "LINE_GROUP",
@@ -54,7 +64,7 @@ describe("sendOpsAlert — 告警送照護者 LINE 群組", () => {
     expect(lineClient.pushText).not.toHaveBeenCalled()
   })
 
-  it("falls back to env targets and still delivers alert when D1 throws", async () => {
+  it("falls back to env son target and still delivers alert when D1 throws", async () => {
     const brokenDb = {
       prepare: () => {
         throw new Error("D1 unavailable")
@@ -64,7 +74,7 @@ describe("sendOpsAlert — 告警送照護者 LINE 群組", () => {
     await sendOpsAlert("D1 故障告警", { ...baseEnv, DB: brokenDb })
 
     expect(lineClient.pushText).toHaveBeenCalledWith(
-      "LINE_GROUP",
+      "SON_LINE",
       expect.stringContaining("D1 故障告警"),
       "line-token"
     )

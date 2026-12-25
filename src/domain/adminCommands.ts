@@ -1,3 +1,7 @@
+// 檔案用途：解析與執行照護者／管理員白名單指令（狀態、暫停、出題、群組綁定與參與統計）。
+// 所在層：src/domain；由 LINE／Telegram webhook 在一般對話分流前呼叫。
+// 主要關聯：src/db/repo.ts、src/domain/dailyFlow.ts 與 src/domain/participationSummary.ts。
+
 import type { Env } from "../config/env"
 import * as repo from "../db/repo"
 import { resendToday } from "./dailyFlow"
@@ -5,7 +9,7 @@ import { daysAgoDateStr, todayDateStr } from "./time"
 import { formatParticipationStatsLine, formatWeeklyDigestMarkdown } from "./participationSummary"
 
 const HELP_TEXT =
-  "可用指令：狀態｜立即出題｜跳過今天｜暫停｜恢復｜出題時間 HH｜最近7天｜最近30天｜週摘要匯出"
+  "可用指令：狀態｜立即出題｜跳過今天｜暫停｜恢復｜綁定此群組｜出題時間 HH｜最近7天｜最近30天｜週摘要匯出"
 
 const parseIdList = (raw: string | undefined): string[] =>
   (raw ?? "")
@@ -36,7 +40,7 @@ export const handleAdminCommand = async (
   channel: "line" | "telegram",
   senderId: string,
   text: string,
-  options: { householdId?: number; canAdmin?: boolean } = {}
+  options: { householdId?: number; canAdmin?: boolean; lineGroupId?: string } = {}
 ): Promise<string | null> => {
   // webhook 已解析 DB 成員時，以該家庭權限為準；舊環境變數白名單只當 fallback。
   if (!options.canAdmin && !isAdmin(env, channel, senderId)) return null
@@ -74,6 +78,15 @@ export const handleAdminCommand = async (
   if (trimmed === "恢復") {
     await repo.setHouseholdPaused(db, householdId, false)
     return "已恢復，明天會照常出題"
+  }
+
+  // 因一般訊息已禁止覆寫已綁定的家庭群組，改提供明確的 admin 指令作為唯一換群入口，防止群組劫持。
+  if (trimmed === "綁定此群組") {
+    if (channel !== "line" || !options.lineGroupId) {
+      return "請在要綁定的 LINE 群組裡輸入「綁定此群組」"
+    }
+    await repo.setLineGroupId(db, options.lineGroupId, householdId)
+    return "已將此群組設為小花田的家庭推送群組 🌼"
   }
 
   const askHour = parseHourCommand(trimmed, "出題時間")

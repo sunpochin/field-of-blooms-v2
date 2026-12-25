@@ -47,10 +47,10 @@ const caregiverLineTargetIds = async (
 ): Promise<string[]> =>
   db
     ? getCaregiverLineTargetIds(db, env, householdId)
-    : env.LINE_GROUP_ID
-      ? [env.LINE_GROUP_ID]
-      : env.SON_LINE_USER_ID
-        ? [env.SON_LINE_USER_ID]
+    : env.SON_LINE_USER_ID
+      ? [env.SON_LINE_USER_ID]
+      : env.LINE_GROUP_ID
+        ? [env.LINE_GROUP_ID]
         : []
 
 // PLAN.md §5 語音轉送流程：抓檔 → 存 R2 → 推給該家庭照護者；
@@ -99,7 +99,8 @@ export const forwardVoiceToSon = async (
   }
 
   const ext = source.channel === "line" ? "m4a" : "ogg"
-  const key = `voice/${todayDateStr()}-${Date.now()}.${ext}`
+  // 加上隨機 UUID 防止僅靠時間戳被枚舉下載，也避免同一毫秒併發寫入互相覆蓋。
+  const key = `voice/${todayDateStr()}-${Date.now()}-${crypto.randomUUID()}.${ext}`
 
   try {
     await env.VOICE_BUCKET.put(key, fetched.bytes, {
@@ -119,19 +120,20 @@ export const forwardVoiceToSon = async (
   }
 
   const publicUrl = `${env.VOICE_PUBLIC_BASE_URL}/${key}`
-  const durationSec = Math.round(source.durationMs / 1000)
+  // LINE Messaging API 要求 duration >= 1 ms；極短語音不能四捨五入成 0。
+  const durationMs = Math.max(1, Math.round(source.durationMs))
 
   const targetIds = await caregiverLineTargetIds(env, db, householdId)
   const results = await Promise.all(
     targetIds.map((targetId) =>
-      linePushAudio(targetId, publicUrl, durationSec * 1000, env.LINE_CHANNEL_ACCESS_TOKEN)
+      linePushAudio(targetId, publicUrl, durationMs, env.LINE_CHANNEL_ACCESS_TOKEN)
     )
   )
 
   if (results.every((ok) => !ok)) {
     safeLog({ type: "voice_forward_push_failed" })
     await fallbackTextNotice(env, db, householdId, source.durationMs)
-    await sendOpsAlert("語音轉送到 LINE 群組失敗", env, householdId)
+    await sendOpsAlert("語音轉送到照護者 LINE 失敗", env, householdId)
     return
   }
 
