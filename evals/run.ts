@@ -3,41 +3,23 @@
 // 主要關聯：evals/cases.ts、evals/graders.ts、evals/judge.ts、evals/report.ts。
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { dirname, isAbsolute, join, resolve } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { callGemini } from "../src/gemini/client"
 import { callOpenAi } from "../src/openai/client"
 import { EVAL_CASES } from "./cases"
+import { parseCliArgs, resolveBaselineChoice, type CliOptions } from "./cli"
 import { runDeterministicGraders } from "./graders"
 import { runLlmJudge, selectJudgeConfig } from "./judge"
-import { buildEvalReport, diffAgainstBaseline, formatConsoleReport } from "./report"
-import type { CaseEvalResult, EvalCategory, EvalCase, EvalProvider, EvalReport } from "./types"
-
-interface CliOptions {
-  dryRun: boolean
-  provider: EvalProvider
-  model: string
-  category?: EvalCategory
-  caseId?: string
-  noJudge: boolean
-  concurrency: number
-  savePath?: string
-  baselinePath?: string
-}
+import {
+  buildEvalReport,
+  diffAgainstBaseline,
+  formatConsoleReport,
+  formatMarkdownReport
+} from "./report"
+import type { CaseEvalResult, EvalCase, EvalReport } from "./types"
 
 // 與 src/domain/chat.ts 的 CHAT_MAX_OUTPUT_TOKENS 對齊，避免動態思考耗盡 token 造成回覆被腰斬
 const TARGET_MAX_OUTPUT_TOKENS = 8192
-
-const DEFAULT_MODEL_BY_PROVIDER: Record<EvalProvider, string> = {
-  gemini: "gemini-2.5-flash",
-  openai: "gpt-5.4-mini"
-}
-
-const VALID_CATEGORIES = new Set<EvalCategory>([
-  "chat",
-  "followup_closing",
-  "scripture",
-  "proactive"
-])
 
 // 本機執行若沒有預先匯出環境變數，自動補讀未進版控的 .dev.vars（不覆蓋已存在環境變數，絕不印出金鑰）
 const loadLocalDevVars = (filePath: string): void => {
@@ -56,73 +38,6 @@ const loadLocalDevVars = (filePath: string): void => {
     if (key && !process.env[key] && val) {
       process.env[key] = val
     }
-  }
-}
-
-const parseArgs = (argv: string[]): CliOptions => {
-  let dryRun = false
-  let provider: EvalProvider = "gemini"
-  let modelOverride: string | undefined
-  let category: EvalCategory | undefined
-  let caseId: string | undefined
-  let noJudge = false
-  let concurrency = 3
-  let savePath: string | undefined
-  let baselinePath: string | undefined
-
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]
-    const next = argv[i + 1]
-    if (arg === "--dry-run") {
-      dryRun = true
-    } else if (arg === "--no-judge") {
-      noJudge = true
-    } else if (arg === "--provider" && next) {
-      if (next !== "gemini" && next !== "openai") {
-        throw new Error(`Invalid --provider: ${next} (expected gemini or openai)`)
-      }
-      provider = next
-      i++
-    } else if (arg === "--model" && next) {
-      modelOverride = next
-      i++
-    } else if (arg === "--category" && next) {
-      if (!VALID_CATEGORIES.has(next as EvalCategory)) {
-        throw new Error(`Invalid --category: ${next}`)
-      }
-      category = next as EvalCategory
-      i++
-    } else if (arg === "--case" && next) {
-      caseId = next
-      i++
-    } else if (arg === "--concurrency" && next) {
-      const parsed = Number.parseInt(next, 10)
-      if (!Number.isFinite(parsed) || parsed < 1) {
-        throw new Error(`Invalid --concurrency: ${next}`)
-      }
-      concurrency = parsed
-      i++
-    } else if (arg === "--save" && next) {
-      savePath = next
-      i++
-    } else if (arg === "--baseline" && next) {
-      baselinePath = next
-      i++
-    } else {
-      throw new Error(`Unknown or incomplete argument: ${arg}`)
-    }
-  }
-
-  return {
-    dryRun,
-    provider,
-    model: modelOverride ?? DEFAULT_MODEL_BY_PROVIDER[provider],
-    category,
-    caseId,
-    noJudge,
-    concurrency,
-    savePath,
-    baselinePath
   }
 }
 
@@ -205,9 +120,24 @@ const evaluateSingleCase = async (
   }
 }
 
+const isWithinDirectory = (targetPath: string, directoryPath: string): boolean => {
+  const rel = relative(resolve(directoryPath), resolve(targetPath))
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))
+}
+
 const main = async (): Promise<void> => {
   loadLocalDevVars(resolve(".dev.vars"))
-  const options = parseArgs(process.argv.slice(2))
+  const options = parseCliArgs(process.argv.slice(2))
+
+  // 保護追蹤版控的正式基準線目錄，避免 dry-run 假範例意外覆寫實機基準
+  if (options.dryRun && options.savePath) {
+    const resolvedSave = resolveSavePath(options.savePath)
+    if (isWithinDirectory(resolvedSave, resolve("evals", "baselines"))) {
+      throw new Error(
+        "dry-run 結果不得寫入正式基準線目錄 evals/baselines/，請改存至 evals/results/ 或以實機執行 npm run eval:baseline"
+      )
+    }
+  }
 
   let selectedCases = EVAL_CASES
   if (options.category) {
@@ -253,14 +183,31 @@ const main = async (): Promise<void> => {
     results
   })
 
+  const defaultBaselineExists = existsSync(resolve("evals", "baselines", "default.json"))
+  const baselineChoice = resolveBaselineChoice(options, defaultBaselineExists)
+  let baselineNote = baselineChoice.notice
   let diff = undefined
-  if (options.baselinePath) {
-    const baselineRaw = readFileSync(resolve(options.baselinePath), "utf8")
+
+  if (baselineChoice.path) {
+    const baselineRaw = readFileSync(resolve(baselineChoice.path), "utf8")
     const baselineReport = JSON.parse(baselineRaw) as EvalReport
-    diff = diffAgainstBaseline(report, baselineReport)
+    // 僅針對自動選用的預設基準線檢查 dryRun 誤存防呆；手動指定 --baseline 則尊重使用者意圖
+    if (!options.baselinePath && baselineReport.dryRun) {
+      baselineNote =
+        "預設基準線為 dry-run 報表，已略過比對；請以 npm run eval:baseline 重新產生實機基準線"
+    } else {
+      diff = diffAgainstBaseline(report, baselineReport)
+    }
   }
 
-  console.log(formatConsoleReport(report, diff))
+  console.log(formatConsoleReport(report, diff, baselineNote))
+
+  if (options.markdownSummaryPath) {
+    const summaryFullPath = resolve(options.markdownSummaryPath)
+    mkdirSync(dirname(summaryFullPath), { recursive: true })
+    writeFileSync(summaryFullPath, `${formatMarkdownReport(report, diff, baselineNote)}\n`, "utf8")
+    console.log(`Saved markdown summary to ${summaryFullPath}`)
+  }
 
   if (options.savePath) {
     const fullPath = resolveSavePath(options.savePath)

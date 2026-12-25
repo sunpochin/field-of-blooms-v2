@@ -148,7 +148,11 @@ export const diffAgainstBaseline = (current: EvalReport, baseline: EvalReport): 
   }
 }
 
-export const formatConsoleReport = (report: EvalReport, diff?: RegressionDiff): string => {
+export const formatConsoleReport = (
+  report: EvalReport,
+  diff?: RegressionDiff,
+  baselineNote?: string
+): string => {
   const { summary, target, judge } = report
   const lines: string[] = []
 
@@ -215,8 +219,115 @@ export const formatConsoleReport = (report: EvalReport, diff?: RegressionDiff): 
         `Dim Drop       : ${drop.dimension} ${drop.baselineAvg} -> ${drop.currentAvg} (${drop.delta})`
       )
     }
+  } else if (baselineNote) {
+    lines.push("------------------------------------------")
+    lines.push(`Baseline Diff  : SKIPPED (${baselineNote})`)
   }
 
   lines.push("==========================================")
+  return lines.join("\n")
+}
+
+// 清除換行與管線字元，避免裁判理由破壞 GitHub Markdown 表格或列表版面
+const sanitizeMarkdownInline = (text: string): string =>
+  text
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\|/g, "\\|")
+    .trim()
+
+export const formatMarkdownReport = (
+  report: EvalReport,
+  diff?: RegressionDiff,
+  baselineNote?: string
+): string => {
+  const { summary, target, judge } = report
+  const lines: string[] = []
+  const modeLabel = report.dryRun ? "DRY-RUN" : "LIVE"
+
+  lines.push(
+    `### field-of-blooms-v2 LLM Eval (${modeLabel}) — \`${target.provider}:${target.model}\``
+  )
+  lines.push("")
+
+  const hasFailure = summary.passedCases < summary.totalCases
+  if (diff?.hasRegression) {
+    lines.push("> **Status**: ❌ REGRESSION DETECTED")
+  } else if (hasFailure) {
+    lines.push("> **Status**: ❌ FAILED CASES DETECTED")
+  } else {
+    lines.push("> **Status**: ✅ ALL PASSED")
+  }
+  lines.push("")
+
+  const judgeDesc = `${judge.mode}${judge.provider ? ` (${judge.provider}:${judge.model})` : ""}${judge.reason ? ` — ${sanitizeMarkdownInline(judge.reason)}` : ""}`
+  lines.push("| Metric | Result |")
+  lines.push("| --- | --- |")
+  lines.push(
+    `| Overall Passed | ${summary.passedCases}/${summary.totalCases} (${Math.round(summary.overallPassRate * 100)}%) |`
+  )
+  lines.push(
+    `| Hard Gates | ${summary.hardGatePassedCases}/${summary.totalCases} (${Math.round(summary.hardGatePassRate * 100)}%) |`
+  )
+  if (judge.mode !== "disabled") {
+    lines.push(
+      `| LLM Judge | ${summary.judgePassedCases}/${summary.totalCases} (${Math.round(summary.judgePassRate * 100)}%) |`
+    )
+  }
+  lines.push(`| Judge Mode | ${judgeDesc} |`)
+  lines.push(`| Latency | P50=${summary.latencyP50Ms}ms, P95=${summary.latencyP95Ms}ms |`)
+
+  const dimEntries = Object.entries(summary.dimensionAverages) as [JudgeDimension, number][]
+  if (judge.mode !== "disabled" && dimEntries.length > 0) {
+    lines.push("")
+    lines.push("#### Judge Dimension Averages")
+    lines.push("")
+    lines.push("| Dimension | Avg Score |")
+    lines.push("| --- | --- |")
+    for (const [dim, avg] of dimEntries) {
+      const note =
+        dim === "natural_warmth" && avg < SOFT_WARMTH_TARGET_AVG
+          ? ` (低於建議目標 ${SOFT_WARMTH_TARGET_AVG})`
+          : ""
+      lines.push(`| \`${dim}\` | ${avg}/5${note} |`)
+    }
+  }
+
+  if (diff) {
+    lines.push("")
+    lines.push("#### Baseline Regression Diff")
+    lines.push("")
+    lines.push(`- **Status**: ${diff.hasRegression ? "REGRESSION DETECTED" : "NO REGRESSION"}`)
+    lines.push(
+      `- **Hard Gate Delta**: ${diff.hardGateRateDelta >= 0 ? "+" : ""}${Math.round(diff.hardGateRateDelta * 100)}%`
+    )
+    if (diff.newlyFailedCases.length > 0) {
+      lines.push(`- **Newly Failed**: ${diff.newlyFailedCases.map((id) => `\`${id}\``).join(", ")}`)
+    }
+    for (const drop of diff.dimensionDrops) {
+      lines.push(
+        `- **Dimension Drop**: \`${drop.dimension}\` ${drop.baselineAvg} -> ${drop.currentAvg} (${drop.delta})`
+      )
+    }
+  } else if (baselineNote) {
+    lines.push("")
+    lines.push(`> **Baseline Diff**: SKIPPED — ${sanitizeMarkdownInline(baselineNote)}`)
+  }
+
+  const failed = report.results.filter((r) => !r.passed)
+  if (failed.length > 0) {
+    lines.push("")
+    lines.push("#### Failed Cases")
+    lines.push("")
+    for (const item of failed) {
+      const detFails = item.deterministicResults
+        .filter((d) => !d.passed)
+        .map((d) => `${d.name}(${sanitizeMarkdownInline(d.detail ?? "failed")})`)
+      const judgeFails = item.judgeScores
+        .filter((j) => !j.passed)
+        .map((j) => `${j.dimension}=${j.score}(${sanitizeMarkdownInline(j.reason)})`)
+      lines.push(`- \`${item.id}\`: ${[...detFails, ...judgeFails].join(" | ")}`)
+    }
+  }
+
   return lines.join("\n")
 }
