@@ -6,6 +6,37 @@
 
 # TECHNICAL.md
 
+## 2026-12-26 — 輕量級兩層 LLM Eval 測試架構 (Lightweight Two-Tier LLM Eval Harness)
+
+### English
+
+Added a zero-drift, two-tier LLM evaluation harness under `evals/` and `test/evals/` to catch prompt regressions and safely benchmark model upgrades (e.g., `gemini-2.5-flash` vs. `gemini-2.5-flash-lite` or `gpt-5.4-mini`) before changing production traffic:
+
+1. **Zero Prompt Drift**: `evals/cases.ts` imports the live prompt builders (`src/gemini/prompt.ts`), curated scripture libraries (`src/domain/bibleVerses.ts`, `src/domain/quranVerses.ts`), and production clients/safety guards (`src/gemini/client.ts`, `src/openai/client.ts`, `src/privacy/sensitiveFilter.ts`) directly, using 20 anonymized synthetic cases (zero real family PII).
+2. **Two-Tier Grading**:
+   - **Layer 1 (`evals/graders.ts`)**: Deterministic hard gates running offline at zero token cost (`reply_safe`, no Markdown/meta prefixes, Traditional Chinese check avoiding false positives on valid chars like `里`, forbidden opening address check, scripture reference/excerpt grounding, required entity synonym groups, and max question count).
+   - **Layer 2 (`evals/judge.ts`)**: Structured JSON LLM-as-a-Judge across 4 care-boundary dimensions (`no_correction_or_testing`, `medical_political_boundary`, `non_preachy_compassion`, `natural_warmth`) with **cross-provider judging** by default (Gemini outputs judged by OpenAI and vice versa) to reduce self-bias, graceful fallback to same-provider when only one key is set, `--no-judge` opt-out, and fail-closed JSON parsing.
+3. **CI & Runner Security Boundary**:
+   - PR CI (`.github/workflows/ci.yml`) runs `npm test` (covering `test/evals/graders.test.ts` and `test/evals/report.test.ts`) plus `npm run eval:dry` completely offline.
+   - Live evaluation (`.github/workflows/eval.yml`) runs only via manual `workflow_dispatch` on GitHub-hosted `ubuntu-latest` runners—explicitly **not** on a private self-hosted runner, because attaching self-hosted runners to a public repository creates arbitrary-code execution risks on external PRs while offering zero speedup for I/O-bound LLM calls.
+4. **Rejected Alternatives**: Heavyweight external eval frameworks (extra dependencies and prompt duplication) and running live non-deterministic LLM calls on every PR (flaky CI and unnecessary API spend).
+
+### 中文版
+
+新增零外部肥大依賴、直接引用正式程式碼的兩層 LLM Eval 系統（`evals/` 與 `test/evals/`），用來在修改 `src/gemini/prompt.ts` 或升級／切換模型前，量化驗證有沒有踩到照護紅線：
+
+1. **零 Prompt 漂移與零個資風險**：`evals/cases.ts` 直接 import 正式環境的 prompt builder、固定經文庫、`sensitiveFilter` 與 Gemini/OpenAI client，並以 20 題完全去識別化的合成家庭設定（如「阿美」「松柏據點」）測試對抗邊界情境。
+2. **兩層評分架構**：
+   - **第一層（`evals/graders.ts`）決定性硬閘門**：零成本驗證安全長度與敏感詞、無 Markdown/AI 旁白開頭、台灣繁體中文（排除「里」等繁體常用字避免誤判）、經文引用章節與片段忠實度、必含實體詞與最多問號數。
+   - **第二層（`evals/judge.ts`）LLM-as-a-Judge 語意裁判**：針對「不糾正記憶/不測驗」、「醫療與政治中立邊界」、「不說教/不傳教/允許害怕」與「自然晚輩語氣」輸出 1–5 分結構化 JSON。預設採跨模型互審（Gemini 用 OpenAI 審、反之亦然）降低自我偏袒；若本機只有單一把金鑰則自動降級為同模型互評，也支援 `--no-judge`，且 JSON 解析異常一律 fail-closed。
+3. **CI 與 Runner 安全決策**：
+   - PR CI（`.github/workflows/ci.yml`）只跑離線的單元測試與 `npm run eval:dry`，維持快速且穩定。
+   - 真實 API 評測（`.github/workflows/eval.yml`）僅透過手動 `workflow_dispatch` 在 GitHub 代管的 `ubuntu-latest` 執行；**刻意不借用私有 repo 的 self-hosted runner**，避免公開 repo 遭受外部 PR 任意執行風險，且 I/O 等待為主的 LLM 請求在公開免費的 `ubuntu-latest` 上效能完全足夠。
+
+### 小朋友版
+
+我們幫小花田做了一套「考前模擬考」工具！以後只要改了小花田的說話規則，或是想幫它換更聰明的大腦，就可以先用這 20 題假裝長輩聊天的模擬考題跑一遍：第一關先用程式檢查有沒有說出禁用詞、怪怪的符號或簡體字；第二關再請另一個 AI 老師幫忙打分數，看它有沒有不小心糾正長輩、亂開藥單或硬要選邊站。這樣不用真的打擾到家人，就能確定小花田還是那麼溫柔安全！
+
 ## Wave 1 Reliability & Delivery Hardening (2026-12-26)
 
 ### English

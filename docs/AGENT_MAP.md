@@ -72,6 +72,7 @@ Cron ─> 排程 dispatcher ─> Cloudflare Queue ─> 出題／自我檢查／�
 - [`src/scheduled/`](../src/scheduled/)：`selfCheck`、VIP 未回答提醒、週摘要、古蘭經解讀等 Queue 工作。
 - [`migrations/`](../migrations/)：D1 migration 與 seed；資料表、權限或健康照護資料變更前必須遵守 `AGENTS.md` 的 migration approval rule。
 - [`src/config/env.ts`](../src/config/env.ts)：Worker bindings 與環境變數型別；新增 binding 時同步檢查 `wrangler.toml`。
+- [`evals/`](../evals/)：兩層式輕量 LLM Eval 測試套件（`cases.ts`、`graders.ts`、`judge.ts`、`report.ts`、`run.ts`），直接驗證線上 prompt 與安全規則。
 
 ## 測試對照表
 
@@ -87,6 +88,7 @@ Cron ─> 排程 dispatcher ─> Cloudflare Queue ─> 出題／自我檢查／�
 | 家人信箱、使用者解析 | [`test/domain/familyMailbox.test.ts`](../test/domain/familyMailbox.test.ts)、[`test/domain/userResolver.test.ts`](../test/domain/userResolver.test.ts) |
 | 隱私與告警 | [`test/privacy/sensitiveFilter.test.ts`](../test/privacy/sensitiveFilter.test.ts)、[`test/ops/alert.test.ts`](../test/ops/alert.test.ts) |
 | 語音與 speaker | [`test/voice/`](../test/voice/)、[`test/routes/speakerTurn.test.ts`](../test/routes/speakerTurn.test.ts) |
+| LLM Eval 評分與報表 | [`test/evals/graders.test.ts`](../test/evals/graders.test.ts)、[`test/evals/report.test.ts`](../test/evals/report.test.ts) |
 
 ## 修改前的最小檢查
 

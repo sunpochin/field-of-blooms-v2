@@ -1,0 +1,73 @@
+# 檔案用途：提供 GitHub Actions 手動觸發的真實 LLM Eval workflow（支援選擇模型與跨模型裁判，不上架至 self-hosted runner）。
+# 所在層：.github/workflows/；僅由 workflow_dispatch 手動啟動，避免 PR 期間無謂消耗 API 額度或因模型波動卡住合併。
+# 主要關聯：evals/run.ts、.github/workflows/ci.yml。
+
+name: LLM Eval (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "Target LLM provider"
+        required: true
+        default: "gemini"
+        type: choice
+        options:
+          - gemini
+          - openai
+      model:
+        description: "Target model override (blank uses provider default)"
+        required: false
+        default: ""
+        type: string
+      category:
+        description: "Optional category filter"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - chat
+          - followup_closing
+          - scripture
+          - proactive
+      enable_judge:
+        description: "Enable Layer 2 LLM-as-a-Judge"
+        required: true
+        default: true
+        type: boolean
+
+jobs:
+  eval:
+    # 公開 repo 一律使用 GitHub 代管 ubuntu-latest，絕不掛載本機 self-hosted runner 以免 fork PR 執行風險
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Run live LLM evaluation
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          ARGS="--provider ${{ inputs.provider }} --save eval-report.json"
+          if [ -n "${{ inputs.model }}" ]; then
+            ARGS="$ARGS --model ${{ inputs.model }}"
+          fi
+          if [ "${{ inputs.category }}" != "all" ]; then
+            ARGS="$ARGS --category ${{ inputs.category }}"
+          fi
+          if [ "${{ inputs.enable_judge }}" != "true" ]; then
+            ARGS="$ARGS --no-judge"
+          fi
+          npm run eval -- $ARGS
+      - name: Upload eval report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: llm-eval-report-${{ inputs.provider }}
+          path: evals/results/eval-report.json
+          if-no-files-found: warn

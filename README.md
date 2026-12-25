@@ -54,6 +54,25 @@ cp .dev.vars.example .dev.vars
 npm install
 npm run typecheck
 npm test
+npm run eval:dry
+```
+
+### LLM Eval（Prompt 回歸與模型升級評測）
+
+本專案內建兩層式輕量 LLM Eval（直接引用線上 `src/gemini/prompt.ts` 與 `src/privacy/sensitiveFilter.ts`，使用去識別化合成家庭資料）：
+
+```bash
+# 離線驗證 20 題案例組裝與第一層決定性規則（PR CI 會自動跑）
+npm run eval:dry
+
+# 本機跑真實 Gemini 評測並存成基準線（需在環境變數或 .dev.vars 設定 API Key）
+npm run eval -- --provider gemini --model gemini-2.5-flash --save baseline.json
+
+# 改動 prompt 或換模型後與基準線比對是否有退化
+npm run eval -- --provider gemini --model gemini-2.5-flash-lite --baseline evals/results/baseline.json
+
+# 只跑經文類別，或只跑免費的第一層檢查（--no-judge）
+npm run eval -- --category scripture --no-judge
 ```
 
 本機 D1 migration：
