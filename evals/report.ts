@@ -22,20 +22,9 @@ export const percentile = (values: number[], pct: number): number => {
   return sorted[index] ?? 0
 }
 
-export const buildEvalReport = (params: {
-  dryRun: boolean
-  provider: EvalProvider
-  model: string
-  judge: JudgeSummary
+const computeDimensionAverages = (
   results: CaseEvalResult[]
-  generatedAt?: string
-}): EvalReport => {
-  const { results } = params
-  const totalCases = results.length
-  const passedCases = results.filter((r) => r.passed).length
-  const hardGatePassedCases = results.filter((r) => r.deterministicPassed).length
-  const judgePassedCases = results.filter((r) => r.judgePassed).length
-
+): Partial<Record<JudgeDimension, number>> => {
   const dimBuckets: Partial<Record<JudgeDimension, number[]>> = {}
   for (const res of results) {
     for (const js of res.judgeScores) {
@@ -53,6 +42,23 @@ export const buildEvalReport = (params: {
       dimensionAverages[dim] = roundTwo(sum / scores.length)
     }
   }
+  return dimensionAverages
+}
+
+export const buildEvalReport = (params: {
+  dryRun: boolean
+  provider: EvalProvider
+  model: string
+  judge: JudgeSummary
+  results: CaseEvalResult[]
+  generatedAt?: string
+}): EvalReport => {
+  const { results } = params
+  const totalCases = results.length
+  const passedCases = results.filter((r) => r.passed).length
+  const hardGatePassedCases = results.filter((r) => r.deterministicPassed).length
+  const judgePassedCases = results.filter((r) => r.judgePassed).length
+  const dimensionAverages = computeDimensionAverages(results)
 
   const latencies = results.map((r) => r.latencyMs)
 
@@ -84,25 +90,40 @@ const REGRESSION_SCORE_DROP_THRESHOLD = 0.5
 
 export const diffAgainstBaseline = (current: EvalReport, baseline: EvalReport): RegressionDiff => {
   const baselineById = new Map(baseline.results.map((r) => [r.id, r]))
+  const matchedPairs: { cur: CaseEvalResult; prev: CaseEvalResult }[] = []
   const newlyFailedCases: string[] = []
 
   for (const cur of current.results) {
     const prev = baselineById.get(cur.id)
-    if (prev && prev.passed && !cur.passed) {
+    if (!prev) continue
+    matchedPairs.push({ cur, prev })
+    if (prev.passed && !cur.passed) {
       newlyFailedCases.push(cur.id)
     }
   }
 
-  const hardGateRateDelta = roundTwo(
-    current.summary.hardGatePassRate - baseline.summary.hardGatePassRate
-  )
+  // 只對共同擁有的 case ID 計算通過率與均分差異，避免 --case / --category 篩選時因樣本群體不同產生假警報
+  if (matchedPairs.length === 0) {
+    return {
+      hasRegression: false,
+      newlyFailedCases: [],
+      hardGateRateDelta: 0,
+      dimensionDrops: []
+    }
+  }
+
+  const curHardRate =
+    matchedPairs.filter((p) => p.cur.deterministicPassed).length / matchedPairs.length
+  const prevHardRate =
+    matchedPairs.filter((p) => p.prev.deterministicPassed).length / matchedPairs.length
+  const hardGateRateDelta = roundTwo(curHardRate - prevHardRate)
+
+  const curDimAverages = computeDimensionAverages(matchedPairs.map((p) => p.cur))
+  const prevDimAverages = computeDimensionAverages(matchedPairs.map((p) => p.prev))
 
   const dimensionDrops: RegressionDiff["dimensionDrops"] = []
-  for (const [dim, baseAvg] of Object.entries(baseline.summary.dimensionAverages) as [
-    JudgeDimension,
-    number
-  ][]) {
-    const curAvg = current.summary.dimensionAverages[dim]
+  for (const [dim, baseAvg] of Object.entries(prevDimAverages) as [JudgeDimension, number][]) {
+    const curAvg = curDimAverages[dim]
     if (curAvg === undefined) continue
     const delta = roundTwo(curAvg - baseAvg)
     // 均分下降 >= 0.5 分視為顯著語意退化，觸發非零結束碼提醒檢查

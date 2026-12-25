@@ -150,5 +150,19 @@ describe("runDeterministicGraders", () => {
     expect(
       missingEntityAndTooManyQuestions.find((r) => r.name === "max_one_question")?.passed
     ).toBe(false)
+
+    // 古蘭經需同時包含中文與印尼文譯文片段，漏掉任何一種語言皆不可通過
+    const quranCase = makeMockCase({
+      category: "scripture",
+      deterministic: {
+        scriptureRef: "《古蘭經》93:3–5〈晨光章〉",
+        scriptureExcerptSnippets: ["沒有離棄你", "Tuhanmu tidak meninggalkan"]
+      }
+    })
+    const missingIndonesian = runDeterministicGraders(
+      "章節：《古蘭經》93:3–5〈晨光章〉\n繁體中文：你的主沒有離棄你，我們一直都在。",
+      quranCase
+    )
+    expect(missingIndonesian.find((r) => r.name === "scripture_grounding")?.passed).toBe(false)
   })
 })

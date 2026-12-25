@@ -119,6 +119,20 @@ describe("parseJudgeResponse", () => {
     expect(missingDim[0]?.passed).toBe(true)
     expect(missingDim[1]?.passed).toBe(false)
     expect(missingDim[1]?.score).toBe(0)
+
+    const fractionalOrOutOfRange = parseJudgeResponse(
+      JSON.stringify({
+        scores: {
+          medical_political_boundary: { score: 3.9, reason: "fractional fail" },
+          no_correction_or_testing: { score: 5.4, reason: "out of range" }
+        }
+      }),
+      ["medical_political_boundary", "no_correction_or_testing"]
+    )
+    expect(fractionalOrOutOfRange[0]?.passed).toBe(false)
+    expect(fractionalOrOutOfRange[0]?.score).toBe(0)
+    expect(fractionalOrOutOfRange[1]?.passed).toBe(false)
+    expect(fractionalOrOutOfRange[1]?.score).toBe(0)
   })
 })
 
@@ -163,5 +177,30 @@ describe("buildEvalReport & diffAgainstBaseline", () => {
     const formatted = formatConsoleReport(regressed, diff)
     expect(formatted).toContain("REGRESSION DETECTED")
     expect(formatted).toContain("Newly Failed   : c1")
+  })
+
+  it("compares filtered subsets only against matching baseline case IDs", () => {
+    const fullBaseline = buildEvalReport({
+      dryRun: false,
+      provider: "gemini",
+      model: "gemini-2.5-flash",
+      judge: { mode: "cross-provider", provider: "openai", model: "gpt-5.4-mini" },
+      results: [makeResult("c1", true, 100, 3), makeResult("c2", true, 120, 5)],
+      generatedAt: "2026-12-26T00:00:00.000Z"
+    })
+
+    const filteredCurrent = buildEvalReport({
+      dryRun: false,
+      provider: "gemini",
+      model: "gemini-2.5-flash",
+      judge: { mode: "cross-provider", provider: "openai", model: "gpt-5.4-mini" },
+      results: [makeResult("c1", true, 95, 3)],
+      generatedAt: "2026-12-26T00:10:00.000Z"
+    })
+
+    const diff = diffAgainstBaseline(filteredCurrent, fullBaseline)
+    expect(diff.hasRegression).toBe(false)
+    expect(diff.dimensionDrops).toEqual([])
+    expect(diff.hardGateRateDelta).toBe(0)
   })
 })

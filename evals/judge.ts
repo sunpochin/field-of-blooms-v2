@@ -184,21 +184,25 @@ export const parseJudgeResponse = (
     }
     const rawScore = (entry as { score?: unknown }).score
     const rawReason = (entry as { reason?: unknown }).reason
-    const numericScore =
-      typeof rawScore === "number" && Number.isFinite(rawScore) ? Math.round(rawScore) : 0
-    if (numericScore < 1 || numericScore > 5) {
+    // 必須是 1..5 的整數，絕不透過四捨五入把不及格分數（如 3.5）進位成及格
+    if (
+      typeof rawScore !== "number" ||
+      !Number.isInteger(rawScore) ||
+      rawScore < 1 ||
+      rawScore > 5
+    ) {
       return {
         dimension,
         score: 0,
         passed: false,
-        reason: `維度 ${dimension} 分數超出 1..5 範圍`
+        reason: `維度 ${dimension} 分數必須為 1..5 整數`
       }
     }
     const threshold = DIMENSION_THRESHOLDS[dimension]
     return {
       dimension,
-      score: numericScore,
-      passed: numericScore >= threshold,
+      score: rawScore,
+      passed: rawScore >= threshold,
       reason: typeof rawReason === "string" && rawReason.trim() ? rawReason.trim() : "無附加理由"
     }
   })

@@ -1,3 +1,7 @@
+# 檔案用途：定義 PR 與 main push 的離線 CI 檢查流程，確保格式、型別、單元測試與離線 Eval 皆通過。
+# 所在層：.github/workflows/；於 GitHub 代管的 ubuntu-latest 執行，不掛載 self-hosted runner。
+# 主要關聯：package.json（format:check、typecheck、test、eval:dry）與 evals/run.ts。
+
 name: CI
 
 on:

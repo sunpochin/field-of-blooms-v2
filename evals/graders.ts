@@ -113,12 +113,13 @@ const checkScriptureGrounding = (
     }
   }
   if (excerptSnippets && excerptSnippets.length > 0) {
-    const matched = excerptSnippets.some((snippet) => output.includes(snippet))
-    if (!matched) {
+    // 每個語系／段落片段都必須出現（例如古蘭經需同時包含中文與印尼文譯文）
+    const missing = excerptSnippets.filter((snippet) => !output.includes(snippet))
+    if (missing.length > 0) {
       return {
         name: "scripture_grounding",
         passed: false,
-        detail: `未引用核准經文片段（需含其一：${excerptSnippets.join(" / ")}）`
+        detail: `缺少核准經文片段：${missing.join("、")}`
       }
     }
   }
