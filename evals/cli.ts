@@ -24,6 +24,7 @@ export interface CliOptions {
   autoBaseline: boolean
   markdownSummaryPath?: string
   lineSummaryPath?: string
+  notifyTelegram: boolean
 }
 
 const VALID_CATEGORIES = new Set<EvalCategory>([
@@ -54,6 +55,7 @@ export const parseCliArgs = (argv: string[]): CliOptions => {
   let autoBaseline = false
   let markdownSummaryPath: string | undefined
   let lineSummaryPath: string | undefined
+  let notifyTelegram = false
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -64,6 +66,8 @@ export const parseCliArgs = (argv: string[]): CliOptions => {
       noJudge = true
     } else if (arg === "--auto-baseline") {
       autoBaseline = true
+    } else if (arg === "--notify-telegram") {
+      notifyTelegram = true
     } else if (arg === "--provider") {
       const value = requireFlagValue(arg, next)
       if (value !== "gemini" && value !== "openai") {
@@ -121,7 +125,8 @@ export const parseCliArgs = (argv: string[]): CliOptions => {
     baselinePath,
     autoBaseline,
     markdownSummaryPath,
-    lineSummaryPath
+    lineSummaryPath,
+    notifyTelegram
   }
 }
 

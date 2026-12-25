@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { callGemini } from "../src/gemini/client"
 import { callOpenAi } from "../src/openai/client"
+import { sendMessage as sendTelegramMessage } from "../src/telegram/client"
 import { EVAL_CASES } from "./cases"
 import { parseCliArgs, resolveBaselineChoice, type CliOptions } from "./cli"
 import { runDeterministicGraders } from "./graders"
@@ -162,6 +163,15 @@ const main = async (): Promise<void> => {
     )
   }
 
+  const telegramBotToken = process.env.TELEGRAM_BOT_TOKEN?.trim() ?? ""
+  const telegramChatId = process.env.SON_TELEGRAM_CHAT_ID?.trim() ?? ""
+  // 跑昂貴實機推論前先檢查通知設定，缺少時立即失敗避免白花 API 額度
+  if (options.notifyTelegram && (!telegramBotToken || !telegramChatId)) {
+    throw new Error(
+      "啟用 --notify-telegram 需要設定 TELEGRAM_BOT_TOKEN 與 SON_TELEGRAM_CHAT_ID（可寫在 .dev.vars 或環境變數）"
+    )
+  }
+
   const judgeSelection = options.dryRun
     ? { enabled: false, summary: { mode: "disabled" as const, reason: "dry-run 離線模式" } }
     : selectJudgeConfig({
@@ -222,6 +232,25 @@ const main = async (): Promise<void> => {
     mkdirSync(dirname(fullPath), { recursive: true })
     writeFileSync(fullPath, `${JSON.stringify(report, null, 2)}\n`, "utf8")
     console.log(`Saved report to ${fullPath}`)
+  }
+
+  if (options.notifyTelegram) {
+    const telegramText = formatLineNotification(report, diff, baselineNote)
+    let sent = false
+    try {
+      sent = await sendTelegramMessage(telegramChatId, telegramText, telegramBotToken)
+    } catch {
+      // Telegram API URL 本身包含 bot token，網路錯誤不可印出 error 或 URL
+      sent = false
+    }
+    if (sent) {
+      console.log("Sent Telegram eval summary to SON_TELEGRAM_CHAT_ID")
+    } else {
+      console.error(
+        "Failed to send Telegram eval summary (check TELEGRAM_BOT_TOKEN / SON_TELEGRAM_CHAT_ID)"
+      )
+      process.exitCode = 1
+    }
   }
 
   if (report.summary.passedCases < report.summary.totalCases || diff?.hasRegression) {

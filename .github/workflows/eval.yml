@@ -249,6 +249,66 @@ jobs:
               });
           '
 
+      - name: Notify caregiver on Telegram
+        if: always() && steps.keys.outputs.can_run == 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          SON_TELEGRAM_CHAT_ID: ${{ secrets.SON_TELEGRAM_CHAT_ID }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVAL_OUTCOME: ${{ steps.run_eval.outcome }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const token = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
+            const chatId = (process.env.SON_TELEGRAM_CHAT_ID || "").trim();
+            const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+
+            if (!token || !chatId) {
+              if (summaryPath) {
+                fs.appendFileSync(
+                  summaryPath,
+                  "\n> 尚未設定 `TELEGRAM_BOT_TOKEN` 或 `SON_TELEGRAM_CHAT_ID`，本次略過 Telegram 通知；可執行 `gh secret set TELEGRAM_BOT_TOKEN` 與 `gh secret set SON_TELEGRAM_CHAT_ID` 啟用。\n"
+                );
+              }
+              process.exit(0);
+            }
+
+            const lineFile = "evals/results/eval-line.txt";
+            let body = "";
+            if (fs.existsSync(lineFile)) {
+              body = fs.readFileSync(lineFile, "utf8").trim();
+            } else {
+              const outcome = process.env.EVAL_OUTCOME || "unknown";
+              body = `❌ 小花田 LLM Eval 執行異常（${outcome}），未產出摘要報表，請點擊下方連結查看執行紀錄。`;
+            }
+
+            const link = (process.env.PR_URL || process.env.RUN_URL || "").trim();
+            let text = link ? `${body}\n詳情：${link}` : body;
+            // Telegram sendMessage 上限 4096 字，安全保留餘裕避免拒收
+            if (text.length > 4050) {
+              text = `${text.slice(0, 4035)}\n…（請見連結）`;
+            }
+
+            // 僅私訊照護者個人 Telegram（SON_TELEGRAM_CHAT_ID），且不可在任何錯誤 log 印出包含 token 的 URL
+            fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                chat_id: chatId,
+                text
+              })
+            })
+              .then((res) => {
+                if (!res.ok) {
+                  console.log(`::warning::Telegram notification failed (status ${res.status})`);
+                }
+              })
+              .catch(() => {
+                console.log("::warning::Telegram notification failed (network error)");
+              });
+          '
+
       - name: Upload eval report artifact
         if: always() && steps.keys.outputs.can_run == 'true'
         uses: actions/upload-artifact@v4
