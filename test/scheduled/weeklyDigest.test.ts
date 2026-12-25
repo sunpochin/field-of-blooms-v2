@@ -60,7 +60,11 @@ describe("sendWeeklyDigest — 只呈現參與率，不做認知推論（PLAN.md
     await expect(sendWeeklyDigest(baseEnv, asD1(fake), 1, "2026-07-12T20:00")).rejects.toThrow(
       "weeklyDigest push failed"
     )
-    expect(await repo.getLastSentSlot(asD1(fake), "weekly_digest", 1)).toBe("2026-07-05T20:00")
+    expect(await repo.getLastSentSlot(asD1(fake), "weekly_digest", 1)).toBeNull()
+
+    // 失敗釋放 slot 後可重試成功
+    await sendWeeklyDigest(baseEnv, asD1(fake), 1, "2026-07-12T20:00")
+    expect(await repo.getLastSentSlot(asD1(fake), "weekly_digest", 1)).toBe("2026-07-12T20:00")
   })
 })
 

@@ -108,7 +108,19 @@ describe("sendDaytimeCheckIn", () => {
     expect(dailyFlow.pushToMom).toHaveBeenCalledOnce()
   })
 
-  it("throws and preserves cursors/memory when pushToMom fails", async () => {
+  it("claims slot atomically under concurrent calls so only one push is sent", async () => {
+    const fake = new FakeD1()
+    await repo.setLineGroupId(asD1(fake), "GROUP_1")
+
+    await Promise.all([
+      sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13, "2026-07-06T13:00"),
+      sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13, "2026-07-06T13:00")
+    ])
+
+    expect(dailyFlow.pushToMom).toHaveBeenCalledOnce()
+  })
+
+  it("throws, releases slot claim, and preserves cursors/memory when pushToMom fails", async () => {
     const fake = new FakeD1()
     await repo.setLineGroupId(asD1(fake), "GROUP_1")
     vi.mocked(dailyFlow.pushToMom).mockResolvedValueOnce([false])
@@ -119,6 +131,11 @@ describe("sendDaytimeCheckIn", () => {
     expect(await repo.getLastDaytimeReminder(asD1(fake), 1)).toBeNull()
     expect(await repo.getLastSentSlot(asD1(fake), "daytime_checkin", 1)).toBeNull()
     expect(fake.chatTurns).toHaveLength(0)
+
+    // 失敗釋放 slot 後，同一時段重試應該可以成功發送
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13, "2026-07-06T13:00")
+    expect(dailyFlow.pushToMom).toHaveBeenCalledTimes(2)
+    expect(await repo.getLastSentSlot(asD1(fake), "daytime_checkin", 1)).toBe("2026-07-06T13:00")
   })
 
   it("does nothing when no LINE group is remembered or household is paused", async () => {

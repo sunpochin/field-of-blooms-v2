@@ -21,24 +21,32 @@ export const sendReheGatheringReminder = async (
   if (await repo.isPaused(db, householdId)) return
   if (!(await repo.getLineGroupId(db, householdId))) return
 
-  if (slotKey && (await repo.getLastSentSlot(db, "rehe_gathering", householdId)) === slotKey) {
-    safeLog({ type: "rehe_gathering_skipped_duplicate_slot", detail: slotKey })
-    return
+  if (slotKey) {
+    const claimed = await repo.tryClaimSlot(db, "rehe_gathering", slotKey, householdId)
+    if (!claimed) {
+      safeLog({ type: "rehe_gathering_skipped_duplicate_slot", detail: slotKey })
+      return
+    }
   }
 
   const weekdayLabel: "週三" | "週四" = weekday === 4 ? "週四" : "週三"
-  const message = await generateReheGatheringReminder(env, db, weekdayLabel, householdId)
-  // 第四個參數為 true，保留訊息下方的經文與聊天快速回覆按鈕。
-  const results = await pushToMom(env, db, message, true, undefined, householdId)
-  if (!results.some(Boolean)) {
-    safeLog({ type: "rehe_gathering_push_failed", detail: weekdayLabel })
-    throw new Error(`reheGathering push failed: ${weekdayLabel}`)
+  let message: string
+  try {
+    message = await generateReheGatheringReminder(env, db, weekdayLabel, householdId)
+    // 第四個參數為 true，保留訊息下方的經文與聊天快速回覆按鈕。
+    const results = await pushToMom(env, db, message, true, undefined, householdId)
+    if (!results.some(Boolean)) {
+      safeLog({ type: "rehe_gathering_push_failed", detail: weekdayLabel })
+      throw new Error(`reheGathering push failed: ${weekdayLabel}`)
+    }
+  } catch (error) {
+    if (slotKey) {
+      await repo.releaseClaimedSlot(db, "rehe_gathering", slotKey, householdId)
+    }
+    throw error
   }
 
   try {
-    if (slotKey) {
-      await repo.setLastSentSlot(db, "rehe_gathering", slotKey, householdId)
-    }
     await repo.addChatTurn(db, "bot", message, householdId)
   } catch {
     safeLog({ type: "rehe_gathering_post_write_failed", detail: weekdayLabel })

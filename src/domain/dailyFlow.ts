@@ -68,7 +68,8 @@ export const pushToMom = async (
   text: string,
   withQuickReply: boolean,
   lineReplyToken?: string,
-  householdId = repo.DEFAULT_HOUSEHOLD_ID
+  householdId = repo.DEFAULT_HOUSEHOLD_ID,
+  lineFallbackTargetId?: string
 ): Promise<boolean[]> => {
   const voice = await synthesizeToR2(env, text)
   const quickReply = withQuickReply ? lineQuickReply : undefined
@@ -87,9 +88,25 @@ export const pushToMom = async (
 
     if (replyOk) return [true]
 
-    // 語音轉錄＋思考＋TTS 三段串聯偶爾會超過一次性 replyToken 效期；失敗時退回 push，避免靜默已讀不回。
-    if (!elder.lineTargetId) return [false]
+    // 語音轉錄＋思考＋TTS 三段串聯偶爾會超過一次性 replyToken 效期；失敗時退回原聊天室 push，避免靜默或把私聊外洩進群組。
+    const fallbackTargetId = lineFallbackTargetId ?? elder.lineTargetId
+    if (!fallbackTargetId) return [false]
     safeLog({ type: "line_reply_fallback_to_push" })
+
+    if (voice) {
+      const pushAudioOk = await linePushWithAudio(
+        fallbackTargetId,
+        text,
+        voice,
+        env.LINE_CHANNEL_ACCESS_TOKEN,
+        quickReply
+      )
+      if (pushAudioOk) return [true]
+      safeLog({ type: "line_push_audio_fallback_to_text" })
+    }
+
+    const pushOk = await linePush(fallbackTargetId, text, env.LINE_CHANNEL_ACCESS_TOKEN, quickReply)
+    return [pushOk]
   }
 
   if (!elder.lineTargetId) return [true]
@@ -120,9 +137,18 @@ const pushToMomWithAlert = async (
   withQuickReply: boolean,
   lineReplyToken: string | undefined,
   householdId: number,
-  context: string
+  context: string,
+  lineFallbackTargetId?: string
 ): Promise<boolean> => {
-  const results = await pushToMom(env, db, text, withQuickReply, lineReplyToken, householdId)
+  const results = await pushToMom(
+    env,
+    db,
+    text,
+    withQuickReply,
+    lineReplyToken,
+    householdId,
+    lineFallbackTargetId
+  )
   const delivered = results.some(Boolean)
   if (!delivered) {
     safeLog({ type: "mom_delivery_failed", detail: context })
@@ -250,6 +276,8 @@ export interface IncomingMomMessage {
   voiceRefId?: string
   durationMs?: number
   lineReplyToken?: string
+  // 來自 LINE webhook 的原始對話目的地（群組 ID 或私聊 userId），供 replyToken 過期時精準 fallback。
+  lineReplyTargetId?: string
 }
 
 export const isMomSender = (env: Env, channel: "line" | "telegram", senderId: string): boolean =>
@@ -330,7 +358,8 @@ const freeChat = async (
   msg: IncomingMomMessage,
   content: ResolvedContent,
   replyToken: string | undefined,
-  householdId: number
+  householdId: number,
+  replyTargetId: string | undefined
 ): Promise<void> => {
   const reply =
     (await generateMomReply(env, db, {
@@ -341,7 +370,16 @@ const freeChat = async (
 
   await recordExchange(db, content.momText, reply, householdId)
   // 群組看不到 LINE rich menu，所以一般聊天回覆也補 quick reply，讓媽媽隨時能再按聽經/點歌。
-  await pushToMomWithAlert(env, db, reply, true, replyToken, householdId, "free_chat")
+  await pushToMomWithAlert(
+    env,
+    db,
+    reply,
+    true,
+    replyToken,
+    householdId,
+    "free_chat",
+    replyTargetId
+  )
 
   if (msg.kind === "voice" && msg.voiceRefId && typeof msg.durationMs === "number") {
     await forwardAnswerToSon(env, db, householdId, msg, content)
@@ -361,6 +399,7 @@ export const handleMomMessage = async (
   if (!identityVerified && !isFromMom(env, msg, senderId)) return
 
   const replyToken = msg.channel === "line" ? msg.lineReplyToken : undefined
+  const replyTargetId = msg.channel === "line" ? msg.lineReplyTargetId : undefined
   const intent = classifyIntent(msg.kind === "text" ? msg.text : undefined)
 
   // 「暫停」只停自動出題，不停聊天——她主動開口時小花田永遠在。
@@ -373,7 +412,16 @@ export const handleMomMessage = async (
     if (!newPrompt) return
     await repo.reassignSessionPrompt(db, session.id, newPrompt.id)
     await repo.markPromptSent(db, newPrompt.id, today)
-    await pushToMomWithAlert(env, db, newPrompt.text_zh, true, replyToken, householdId, "skip")
+    await pushToMomWithAlert(
+      env,
+      db,
+      newPrompt.text_zh,
+      true,
+      replyToken,
+      householdId,
+      "skip",
+      replyTargetId
+    )
     safeLog({ type: "mom_skip_requested" })
     return
   }
@@ -387,7 +435,8 @@ export const handleMomMessage = async (
       false,
       replyToken,
       householdId,
-      "decline"
+      "decline",
+      replyTargetId
     )
     safeLog({ type: "mom_declined" })
     return
@@ -404,7 +453,16 @@ export const handleMomMessage = async (
     const prompt = await repo.pickRandomPromptByCategory(db, "music")
     if (prompt) {
       // Quick Reply 只會跟著最後一則 bot 訊息，不會像 Rich Menu 常駐；群組需要每次重新掛上。
-      await pushToMomWithAlert(env, db, prompt.text_zh, true, replyToken, householdId, "music")
+      await pushToMomWithAlert(
+        env,
+        db,
+        prompt.text_zh,
+        true,
+        replyToken,
+        householdId,
+        "music",
+        replyTargetId
+      )
       safeLog({ type: "mom_music_requested", detail: String(prompt.id) })
     } else {
       await pushToMomWithAlert(
@@ -414,7 +472,8 @@ export const handleMomMessage = async (
         true,
         replyToken,
         householdId,
-        "music_empty"
+        "music_empty",
+        replyTargetId
       )
     }
     return
@@ -430,7 +489,16 @@ export const handleMomMessage = async (
       safeLog({ type: "session_declined_by_chat", detail: String(session.id) })
     }
     const greeting = "好呀，想和我聊些什麼呢？用說的也可以喔！🌼"
-    await pushToMomWithAlert(env, db, greeting, true, replyToken, householdId, "chat")
+    await pushToMomWithAlert(
+      env,
+      db,
+      greeting,
+      true,
+      replyToken,
+      householdId,
+      "chat",
+      replyTargetId
+    )
     safeLog({ type: "mom_chat_requested" })
     return
   }
@@ -448,7 +516,7 @@ export const handleMomMessage = async (
     const reply = await generateSutraReply(env, db, sutraName, householdId)
     await recordExchange(db, SUTRA_LABEL, reply, householdId)
     // 聽經常是媽媽需要安定時連續使用；群組沒有 rich menu，所以回覆後也保留 quick reply。
-    await pushToMomWithAlert(env, db, reply, true, replyToken, householdId, "sutra")
+    await pushToMomWithAlert(env, db, reply, true, replyToken, householdId, "sutra", replyTargetId)
     safeLog({ type: "mom_sutra_requested", detail: sutraName })
     return
   }
@@ -463,7 +531,7 @@ export const handleMomMessage = async (
     const verse = pickRandomQuranVerse()
     const reply = await generateQuranReply(env, db, verse, householdId)
     await recordExchange(db, QURAN_LABEL, reply, householdId)
-    await pushToMomWithAlert(env, db, reply, true, replyToken, householdId, "quran")
+    await pushToMomWithAlert(env, db, reply, true, replyToken, householdId, "quran", replyTargetId)
     safeLog({ type: "mom_quran_requested", detail: verse.id })
     return
   }
@@ -477,7 +545,7 @@ export const handleMomMessage = async (
     const verse = pickRandomBibleVerse()
     const reply = await generateBibleReply(env, db, verse, householdId)
     await recordExchange(db, BIBLE_LABEL, reply, householdId)
-    await pushToMomWithAlert(env, db, reply, true, replyToken, householdId, "bible")
+    await pushToMomWithAlert(env, db, reply, true, replyToken, householdId, "bible", replyTargetId)
     safeLog({ type: "mom_bible_requested", detail: verse.id })
     return
   }
@@ -505,7 +573,16 @@ export const handleMomMessage = async (
         CANNED_CHAT_REPLY
 
       await recordExchange(db, content.momText, reply, householdId)
-      await pushToMomWithAlert(env, db, reply, false, replyToken, householdId, "follow_up")
+      await pushToMomWithAlert(
+        env,
+        db,
+        reply,
+        false,
+        replyToken,
+        householdId,
+        "follow_up",
+        replyTargetId
+      )
       await forwardAnswerToSon(env, db, householdId, msg, content)
       return
     }
@@ -521,12 +598,21 @@ export const handleMomMessage = async (
         })) ?? CANNED_THANKS
 
       await recordExchange(db, content.momText, reply, householdId)
-      await pushToMomWithAlert(env, db, reply, false, replyToken, householdId, "closing")
+      await pushToMomWithAlert(
+        env,
+        db,
+        reply,
+        false,
+        replyToken,
+        householdId,
+        "closing",
+        replyTargetId
+      )
       await forwardAnswerToSon(env, db, householdId, msg, content)
       return
     }
   }
 
   // 沒有進行中的題目（尚未出題、已完成、已婉拒、暫停中）→ 自由聊天
-  await freeChat(env, db, msg, content, replyToken, householdId)
+  await freeChat(env, db, msg, content, replyToken, householdId, replyTargetId)
 }

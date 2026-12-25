@@ -67,7 +67,11 @@ describe("sendReheGatheringReminder", () => {
     await expect(
       sendReheGatheringReminder(baseEnv, asD1(fake), 1, 4, "2026-07-09T08:30")
     ).rejects.toThrow("reheGathering push failed")
-    expect(await repo.getLastSentSlot(asD1(fake), "rehe_gathering", 1)).toBe("2026-07-08T08:30")
+    expect(await repo.getLastSentSlot(asD1(fake), "rehe_gathering", 1)).toBeNull()
+
+    // 釋放失敗的 slot 後重試可重新搶佔並成功發送
+    await sendReheGatheringReminder(baseEnv, asD1(fake), 1, 4, "2026-07-09T08:30")
+    expect(await repo.getLastSentSlot(asD1(fake), "rehe_gathering", 1)).toBe("2026-07-09T08:30")
   })
 
   it("does nothing when no LINE group has been remembered or paused", async () => {

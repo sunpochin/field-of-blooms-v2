@@ -50,49 +50,59 @@ export const sendDaytimeCheckIn = async (
   if (await repo.isPaused(db, householdId)) return
   if (!(await repo.getLineGroupId(db, householdId))) return
 
-  if (slotKey && (await repo.getLastSentSlot(db, "daytime_checkin", householdId)) === slotKey) {
-    safeLog({ type: "daytime_checkin_skipped_duplicate_slot", detail: slotKey })
-    return
+  if (slotKey) {
+    // 必須在生成與推送前先以原子 UPSERT 搶佔 slot，避免同一個時段兩個併發任務同時發送。
+    const claimed = await repo.tryClaimSlot(db, "daytime_checkin", slotKey, householdId)
+    if (!claimed) {
+      safeLog({ type: "daytime_checkin_skipped_duplicate_slot", detail: slotKey })
+      return
+    }
   }
-
-  const lastType = await repo.getLastDaytimeReminder(db, householdId)
-  const reminderType = pickNextDaytimeReminderType(lastType)
 
   let message: string
-  let detail: string = reminderType
+  let detail: string = "duolingo"
+  let reminderType: DaytimeReminderType
   let selectedTradition: WisdomTradition | null = null
 
-  if (reminderType === "duolingo") {
-    message = await generateDuolingoCheckIn(env, db, householdId)
-  } else if (reminderType === "wisdom") {
-    const lastTradition = await repo.getLastWisdomTradition(db, householdId)
-    const tradition = pickNextWisdomTradition(lastTradition)
-    selectedTradition = tradition
-    if (tradition === "quran") {
-      message = await generateQuranReply(env, db, pickRandomQuranVerse(), householdId)
-    } else if (tradition === "bible") {
-      message = await generateBibleReply(env, db, pickRandomBibleVerse(), householdId)
-    } else {
-      message = await generateSutraReply(env, db, pickRandomSutra(), householdId)
-    }
-    detail = `wisdom:${tradition}`
-  } else {
-    message = await generateMealCheckIn(env, db, hour, householdId)
-  }
-
-  // 第四個參數為 true，保留訊息下方的各種經文與聊天快速回覆按鈕。
-  const results = await pushToMom(env, db, message, true, undefined, householdId)
-  if (!results.some(Boolean)) {
-    // 推送失敗不可推進輪替游標或標記已送出，直接丟錯交由 Queue 重試。
-    safeLog({ type: "daytime_checkin_push_failed", detail })
-    throw new Error(`daytimeCheckIn push failed: ${detail}`)
-  }
-
-  // 已成功送到 LINE 後才寫入輪替狀態、slot 標記與 bot 記憶；寫庫偶發失敗只記 log，不重送避免洗版。
   try {
-    if (slotKey) {
-      await repo.setLastSentSlot(db, "daytime_checkin", slotKey, householdId)
+    const lastType = await repo.getLastDaytimeReminder(db, householdId)
+    reminderType = pickNextDaytimeReminderType(lastType)
+    detail = reminderType
+
+    if (reminderType === "duolingo") {
+      message = await generateDuolingoCheckIn(env, db, householdId)
+    } else if (reminderType === "wisdom") {
+      const lastTradition = await repo.getLastWisdomTradition(db, householdId)
+      const tradition = pickNextWisdomTradition(lastTradition)
+      selectedTradition = tradition
+      if (tradition === "quran") {
+        message = await generateQuranReply(env, db, pickRandomQuranVerse(), householdId)
+      } else if (tradition === "bible") {
+        message = await generateBibleReply(env, db, pickRandomBibleVerse(), householdId)
+      } else {
+        message = await generateSutraReply(env, db, pickRandomSutra(), householdId)
+      }
+      detail = `wisdom:${tradition}`
+    } else {
+      message = await generateMealCheckIn(env, db, hour, householdId)
     }
+
+    // 第四個參數為 true，保留訊息下方的各種經文與聊天快速回覆按鈕。
+    const results = await pushToMom(env, db, message, true, undefined, householdId)
+    if (!results.some(Boolean)) {
+      // 推送失敗不可推進輪替游標或保留 slot 佔用，先釋放 slot 再丟錯交由 Queue 重試。
+      safeLog({ type: "daytime_checkin_push_failed", detail })
+      throw new Error(`daytimeCheckIn push failed: ${detail}`)
+    }
+  } catch (error) {
+    if (slotKey) {
+      await repo.releaseClaimedSlot(db, "daytime_checkin", slotKey, householdId)
+    }
+    throw error
+  }
+
+  // 已成功送到 LINE 後才寫入輪替狀態與 bot 記憶；寫庫偶發失敗只記 log，不重送避免洗版。
+  try {
     await repo.setLastDaytimeReminder(db, reminderType, householdId)
     if (selectedTradition) {
       await repo.setLastWisdomTradition(db, selectedTradition, householdId)

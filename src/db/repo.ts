@@ -3,6 +3,7 @@
 // 主要關聯：migrations/、src/domain/dailyFlow.ts、src/domain/chat.ts 與 src/scheduled/。
 
 import { daysAgoDateStr } from "../domain/time"
+import { safeLog } from "../privacy/logGuard"
 
 export type SessionState = "ASKED" | "ANSWERED" | "FOLLOWED_UP" | "DONE" | "DECLINED"
 export type AnswerChannel = "line" | "telegram"
@@ -126,6 +127,42 @@ export const setLastSentSlot = async (
   householdId = DEFAULT_HOUSEHOLD_ID
 ): Promise<void> => {
   await setConfig(db, lastSentSlotConfigKey(jobKey, householdId), slotKey)
+}
+
+// 用單一 SQLite UPSERT 原子搶佔排程 slot（只有原本值不同時才算搶佔成功），
+// 防止同一個時段的兩個併發 Queue 任務同時通過檢查造成重複推播。
+export const tryClaimSlot = async (
+  db: D1Database,
+  jobKey: string,
+  slotKey: string,
+  householdId = DEFAULT_HOUSEHOLD_ID
+): Promise<boolean> => {
+  const key = lastSentSlotConfigKey(jobKey, householdId)
+  const result = await db
+    .prepare(
+      `INSERT INTO config (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value
+       WHERE config.value != excluded.value`
+    )
+    .bind(key, slotKey)
+    .run()
+  return (result.meta?.changes ?? 0) > 0
+}
+
+// 若推播前或推播過程中失敗，釋放剛剛搶佔的 slot 讓後續 Queue 重試能重新接手。
+export const releaseClaimedSlot = async (
+  db: D1Database,
+  jobKey: string,
+  slotKey: string,
+  householdId = DEFAULT_HOUSEHOLD_ID
+): Promise<void> => {
+  const key = lastSentSlotConfigKey(jobKey, householdId)
+  try {
+    await db.prepare("DELETE FROM config WHERE key = ? AND value = ?").bind(key, slotKey).run()
+  } catch {
+    // 釋放失敗只記錄日誌，不覆蓋原本的推送失敗例外。
+    safeLog({ type: "slot_release_failed", detail: `${jobKey}:${slotKey}` })
+  }
 }
 
 const isMissingHouseholdsTable = (error: unknown): boolean =>

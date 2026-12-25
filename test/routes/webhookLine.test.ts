@@ -1,3 +1,7 @@
+// 檔案用途：測試 LINE Webhook 簽章驗證、管理指令分流、私聊與群組來源目標傳遞。
+// 所在層：test/routes；以 mock domain handler 驗證 webhook 路由與事件欄位解析。
+// 主要關聯：src/routes/webhookLine.ts、src/domain/dailyFlow.ts 與 src/domain/familyMailbox.ts。
+
 import { describe, it, expect, vi, afterEach } from "vitest"
 import type { Env } from "../../src/config/env"
 
@@ -106,7 +110,8 @@ describe("POST /webhook/line", () => {
         channel: "line",
         kind: "text",
         text: "蛋餅",
-        lineReplyToken: "r1"
+        lineReplyToken: "r1",
+        lineReplyTargetId: "U1"
       },
       1,
       true
@@ -173,7 +178,8 @@ describe("POST /webhook/line", () => {
         kind: "voice",
         voiceRefId: "m1",
         durationMs: 8000,
-        lineReplyToken: "r2"
+        lineReplyToken: "r2",
+        lineReplyTargetId: "U1"
       },
       1,
       true
@@ -303,7 +309,8 @@ describe("POST /webhook/line", () => {
         channel: "line",
         kind: "text",
         text: "🌿 東方智慧",
-        lineReplyToken: "group-reply"
+        lineReplyToken: "group-reply",
+        lineReplyTargetId: "G1"
       },
       9,
       true

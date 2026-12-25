@@ -675,4 +675,29 @@ describe("pushToMom — LINE reply fallback 與失敗告警", () => {
       1
     )
   })
+
+  it("falls back to the originating DM userId instead of leaking to the household LINE group", async () => {
+    vi.mocked(lineClient.replyText).mockResolvedValueOnce(false)
+
+    await handleMomMessage(baseEnv, asD1(fake), "MOM_LINE", {
+      channel: "line",
+      kind: "text",
+      text: "私聊測試",
+      lineReplyToken: "expired-dm-token",
+      lineReplyTargetId: "MOM_LINE"
+    })
+
+    expect(lineClient.pushText).toHaveBeenCalledWith(
+      "MOM_LINE",
+      expect.any(String),
+      "line-token",
+      expect.any(Array)
+    )
+    expect(lineClient.pushText).not.toHaveBeenCalledWith(
+      "LINE_GROUP",
+      expect.anything(),
+      expect.anything(),
+      expect.anything()
+    )
+  })
 })
