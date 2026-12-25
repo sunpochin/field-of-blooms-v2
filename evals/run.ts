@@ -24,6 +24,9 @@ interface CliOptions {
   baselinePath?: string
 }
 
+// 與 src/domain/chat.ts 的 CHAT_MAX_OUTPUT_TOKENS 對齊，避免動態思考耗盡 token 造成回覆被腰斬
+const TARGET_MAX_OUTPUT_TOKENS = 8192
+
 const DEFAULT_MODEL_BY_PROVIDER: Record<EvalProvider, string> = {
   gemini: "gemini-2.5-flash",
   openai: "gpt-5.4-mini"
@@ -167,12 +170,12 @@ const evaluateSingleCase = async (
     output = evalCase.dryRunSampleOutput
   } else if (options.provider === "gemini") {
     output = await callGemini(evalCase.prompt, targetApiKey, options.model, undefined, {
-      maxOutputTokens: evalCase.maxOutputTokens ?? 1024,
+      maxOutputTokens: evalCase.maxOutputTokens ?? TARGET_MAX_OUTPUT_TOKENS,
       logLabel: `eval_target_${evalCase.id}`
     })
   } else {
     output = await callOpenAi(evalCase.prompt, targetApiKey, options.model, {
-      maxOutputTokens: evalCase.maxOutputTokens ?? 1024,
+      maxOutputTokens: evalCase.maxOutputTokens ?? TARGET_MAX_OUTPUT_TOKENS,
       logLabel: `eval_target_${evalCase.id}`
     })
   }
