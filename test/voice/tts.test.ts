@@ -1,3 +1,7 @@
+// 檔案用途：驗證 TTS 語音前處理、WAV 標頭封裝與 R2 上傳邏輯。
+// 所在層：test/voice；覆蓋字數上限、印尼文略讀與極短音訊長度保護。
+// 主要關聯：src/voice/tts.ts 與 src/gemini/client.ts。
+
 import { describe, expect, it, vi, beforeEach } from "vitest"
 import type { Env } from "../../src/config/env"
 
@@ -18,7 +22,25 @@ describe("stripForSpeech — 唸出來會怪的東西要先拿掉", () => {
   })
 
   it("caps the length", () => {
-    expect(stripForSpeech("長".repeat(500)).length).toBeLessThanOrEqual(300)
+    expect(stripForSpeech("長".repeat(800)).length).toBeLessThanOrEqual(600)
+  })
+
+  it("strips Indonesian translation lines and long Latin paragraphs while keeping short English phrases", () => {
+    const quranText = [
+      "《古蘭經》93:3–5〈晨光章〉",
+      "繁體中文譯文：你的主沒有離棄你，也沒有厭棄你。",
+      "印尼文正式譯文：Tuhanmu tidak meninggalkan engkau dan tidak pula membencimu.",
+      "Dan sungguh, kelak Tuhanmu pasti memberikan karunia-Nya kepadamu.",
+      "這段經文想告訴您，身邊一直有人陪著您，先喝口茶慢慢休息。"
+    ].join("\n")
+
+    const out = stripForSpeech(quranText)
+    expect(out).toContain("你的主沒有離棄你")
+    expect(out).toContain("身邊一直有人陪著您")
+    expect(out).not.toContain("Tuhanmu")
+    expect(out).not.toContain("kelak")
+    expect(stripForSpeech("今天用 Duolingo 聽 Moon River 這首歌")).toContain("Duolingo")
+    expect(stripForSpeech("今天用 Duolingo 聽 Moon River 這首歌")).toContain("Moon River")
   })
 
   it("removes URLs so links never get read aloud, keeps normal spaces (English songs)", () => {
@@ -82,5 +104,15 @@ describe("synthesizeToR2", () => {
     expect(key).toMatch(/^tts\//)
     expect((body as Uint8Array).length).toBe(44 + 4800)
     expect(opts).toEqual({ httpMetadata: { contentType: "audio/wav" } })
+  })
+
+  it("clamps ultra-short audio durationMs to at least 1 ms so LINE never rejects with 400", async () => {
+    const tinyPcm = new Uint8Array(10)
+    vi.mocked(gemini.callGeminiTts).mockResolvedValue(btoa(String.fromCharCode(...tinyPcm)))
+
+    const result = await synthesizeToR2(baseEnv, "好")
+
+    expect(result).not.toBeNull()
+    expect(result!.durationMs).toBe(1)
   })
 })

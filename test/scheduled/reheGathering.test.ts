@@ -52,6 +52,28 @@ describe("sendReheGatheringReminder", () => {
     expect(chat.generateReheGatheringReminder).toHaveBeenCalledWith(baseEnv, asD1(fake), "週四", 1)
   })
 
+  it("records bot turn, skips duplicate slotKey, and throws when pushToMom fails", async () => {
+    const fake = new FakeD1()
+    await repo.setLineGroupId(asD1(fake), "GROUP_1")
+
+    await sendReheGatheringReminder(baseEnv, asD1(fake), 1, 3, "2026-07-08T08:30")
+    expect(fake.chatTurns).toHaveLength(1)
+    expect(fake.chatTurns[0]).toMatchObject({ role: "bot" })
+
+    await sendReheGatheringReminder(baseEnv, asD1(fake), 1, 3, "2026-07-08T08:30")
+    expect(dailyFlow.pushToMom).toHaveBeenCalledOnce()
+
+    vi.mocked(dailyFlow.pushToMom).mockResolvedValueOnce([false])
+    await expect(
+      sendReheGatheringReminder(baseEnv, asD1(fake), 1, 4, "2026-07-09T08:30")
+    ).rejects.toThrow("reheGathering push failed")
+    expect(await repo.getLastSentSlot(asD1(fake), "rehe_gathering", 1)).toBeNull()
+
+    // 釋放失敗的 slot 後重試可重新搶佔並成功發送
+    await sendReheGatheringReminder(baseEnv, asD1(fake), 1, 4, "2026-07-09T08:30")
+    expect(await repo.getLastSentSlot(asD1(fake), "rehe_gathering", 1)).toBe("2026-07-09T08:30")
+  })
+
   it("does nothing when no LINE group has been remembered or paused", async () => {
     await sendReheGatheringReminder(baseEnv, asD1(new FakeD1()), 1, 3)
     expect(chat.generateReheGatheringReminder).not.toHaveBeenCalled()

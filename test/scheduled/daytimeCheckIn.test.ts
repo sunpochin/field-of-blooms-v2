@@ -90,6 +90,54 @@ describe("sendDaytimeCheckIn", () => {
     )
   })
 
+  it("records bot turn in chat_turns and skips duplicate slotKey", async () => {
+    const fake = new FakeD1()
+    await repo.setLineGroupId(asD1(fake), "GROUP_1")
+
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13, "2026-07-06T13:00")
+
+    expect(fake.chatTurns).toHaveLength(1)
+    expect(fake.chatTurns[0]).toMatchObject({
+      household_id: 1,
+      role: "bot",
+      content: "Duolingo 關心 🌼"
+    })
+
+    // 同一時段重複派送時應略過，不重複推播
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13, "2026-07-06T13:00")
+    expect(dailyFlow.pushToMom).toHaveBeenCalledOnce()
+  })
+
+  it("claims slot atomically under concurrent calls so only one push is sent", async () => {
+    const fake = new FakeD1()
+    await repo.setLineGroupId(asD1(fake), "GROUP_1")
+
+    await Promise.all([
+      sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13, "2026-07-06T13:00"),
+      sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13, "2026-07-06T13:00")
+    ])
+
+    expect(dailyFlow.pushToMom).toHaveBeenCalledOnce()
+  })
+
+  it("throws, releases slot claim, and preserves cursors/memory when pushToMom fails", async () => {
+    const fake = new FakeD1()
+    await repo.setLineGroupId(asD1(fake), "GROUP_1")
+    vi.mocked(dailyFlow.pushToMom).mockResolvedValueOnce([false])
+
+    await expect(
+      sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13, "2026-07-06T13:00")
+    ).rejects.toThrow("daytimeCheckIn push failed")
+    expect(await repo.getLastDaytimeReminder(asD1(fake), 1)).toBeNull()
+    expect(await repo.getLastSentSlot(asD1(fake), "daytime_checkin", 1)).toBeNull()
+    expect(fake.chatTurns).toHaveLength(0)
+
+    // 失敗釋放 slot 後，同一時段重試應該可以成功發送
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13, "2026-07-06T13:00")
+    expect(dailyFlow.pushToMom).toHaveBeenCalledTimes(2)
+    expect(await repo.getLastSentSlot(asD1(fake), "daytime_checkin", 1)).toBe("2026-07-06T13:00")
+  })
+
   it("does nothing when no LINE group is remembered or household is paused", async () => {
     await sendDaytimeCheckIn(baseEnv, asD1(new FakeD1()), 1, 13)
     expect(dailyFlow.pushToMom).not.toHaveBeenCalled()

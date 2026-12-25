@@ -75,6 +75,14 @@ describe("generateMomReply", () => {
     expect(reply).toBeNull()
   })
 
+  it("rejects replies that become empty after removing the opening address", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue("老師，  ")
+
+    const reply = await generateMomReply(baseEnv, asD1(fake), { mode: "chat", momText: "你好" })
+
+    expect(reply).toBeNull()
+  })
+
   it("returns null when the LLM call fails", async () => {
     vi.mocked(gemini.callGemini).mockResolvedValue(null)
 
@@ -265,6 +273,19 @@ describe("generateQuranReply", () => {
 
     const reply = await generateQuranReply(baseEnv, asD1(fake), verse)
     expect(reply).toBe("今天想跟您分享《古蘭經》裡的一句話……")
+  })
+
+  it("allows 2x bilingual Quran replies over 500 chars without falling back", async () => {
+    const longReply =
+      `《古蘭經》93:3–5〈晨光章〉\n${"中文經文與溫暖白話安慰".repeat(25)}\n印尼文：Tuhanmu tidak meninggalkan engkau.`.slice(
+        0,
+        620
+      )
+    vi.mocked(gemini.callGemini).mockResolvedValue(longReply)
+
+    const reply = await generateQuranReply(baseEnv, asD1(fake), verse)
+
+    expect(reply).toBe(longReply)
   })
 
   it("injects family facts and the selected verse into the prompt", async () => {

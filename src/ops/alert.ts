@@ -8,6 +8,9 @@ import { safeLog } from "../privacy/logGuard"
 import * as repo from "../db/repo"
 import { getCaregiverLineTargetIds } from "../domain/memberDelivery"
 
+const getFallbackTargetIds = (env: Env): string[] =>
+  env.LINE_GROUP_ID ? [env.LINE_GROUP_ID] : env.SON_LINE_USER_ID ? [env.SON_LINE_USER_ID] : []
+
 // Fail loudly（鐵律 4）：告警一律推給該家庭照護者 LINE 群組；
 // 失敗本身也要被記錄，不能悄悄吞掉。
 export const sendOpsAlert = async (
@@ -16,13 +19,18 @@ export const sendOpsAlert = async (
   householdId = repo.DEFAULT_HOUSEHOLD_ID
 ): Promise<void> => {
   const text = `⚠️ 小乖告警\n${summary}`
-  const targetIds = env.DB
-    ? await getCaregiverLineTargetIds(env.DB, env, householdId)
-    : env.LINE_GROUP_ID
-      ? [env.LINE_GROUP_ID]
-      : env.SON_LINE_USER_ID
-        ? [env.SON_LINE_USER_ID]
-        : []
+  let targetIds: string[] = []
+  if (env.DB) {
+    try {
+      targetIds = await getCaregiverLineTargetIds(env.DB, env, householdId)
+    } catch {
+      // D1 故障本身就是最需要告警的情境，查目標失敗時立刻退回 env 目標，避免告警自己先炸掉。
+      safeLog({ type: "ops_alert_target_lookup_failed" })
+      targetIds = getFallbackTargetIds(env)
+    }
+  } else {
+    targetIds = getFallbackTargetIds(env)
+  }
 
   // 暫停 Telegram 主動通知期間，告警不能跟著消失，改送 LINE 群組。
   for (const targetId of targetIds) {

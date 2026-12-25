@@ -1,3 +1,7 @@
+// 檔案用途：接收並驗證 LINE Webhook 事件，分流至管理指令、長輩對話流程或家人語音信箱。
+// 所在層：src/routes；Worker HTTP 入口路由之一。
+// 主要關聯：src/domain/dailyFlow.ts、src/domain/familyMailbox.ts 與 src/domain/adminCommands.ts。
+
 import { Hono } from "hono"
 import type { Env } from "../config/env"
 import { verifyLineSignature } from "../line/signature"
@@ -79,7 +83,9 @@ webhookLineRoute.post("/webhook/line", async (c) => {
                 channel: "line",
                 kind: "text",
                 text: event.text,
-                lineReplyToken: event.replyToken
+                lineReplyToken: event.replyToken,
+                // 保留原始來源聊天室（群組優先，否則為私聊 userId），避免 replyToken 過期退回 push 時誤發到別處
+                lineReplyTargetId: event.groupId ?? event.userId
               },
               identity.householdId,
               true
@@ -138,7 +144,8 @@ webhookLineRoute.post("/webhook/line", async (c) => {
                 kind: "voice",
                 voiceRefId: event.messageId,
                 durationMs: event.durationMs ?? 0,
-                lineReplyToken: event.replyToken
+                lineReplyToken: event.replyToken,
+                lineReplyTargetId: event.groupId ?? event.userId
               },
               identity.householdId,
               true

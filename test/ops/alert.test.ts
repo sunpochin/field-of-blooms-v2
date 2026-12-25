@@ -53,4 +53,20 @@ describe("sendOpsAlert — 告警送照護者 LINE 群組", () => {
 
     expect(lineClient.pushText).not.toHaveBeenCalled()
   })
+
+  it("falls back to env targets and still delivers alert when D1 throws", async () => {
+    const brokenDb = {
+      prepare: () => {
+        throw new Error("D1 unavailable")
+      }
+    } as unknown as D1Database
+
+    await sendOpsAlert("D1 故障告警", { ...baseEnv, DB: brokenDb })
+
+    expect(lineClient.pushText).toHaveBeenCalledWith(
+      "LINE_GROUP",
+      expect.stringContaining("D1 故障告警"),
+      "line-token"
+    )
+  })
 })

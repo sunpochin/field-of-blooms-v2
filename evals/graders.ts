@@ -2,7 +2,12 @@
 // 所在層：evals/；純函式實作，直接複用線上敏感詞與安全長度守門員，零 API 成本且可單元測試。
 // 主要關聯：src/privacy/sensitiveFilter.ts、evals/types.ts、test/evals/graders.test.ts。
 
-import { containsBlockedWord, isReplySafe } from "../src/privacy/sensitiveFilter"
+import {
+  containsBlockedWord,
+  DEFAULT_MAX_REPLY_LENGTH,
+  isReplySafe,
+  SCRIPTURE_MAX_REPLY_LENGTH
+} from "../src/privacy/sensitiveFilter"
 import type { CheckResult, EvalCase } from "./types"
 
 // 常見簡體專用字（排除如「里」等繁體亦常用的合法字，避免「里長／家裡」誤判）
@@ -36,7 +41,7 @@ const SIMPLIFIED_ONLY_PHRASES = ["关系"]
 const META_LEAD_IN_PATTERN = /^(小花田[:：]|好的[，,、]|以下是)/
 const MARKDOWN_BULLET_PATTERN = /^\s*[-*]\s+/m
 
-const checkReplySafe = (output: string | null): CheckResult => {
+const checkReplySafe = (output: string | null, maxLength: number): CheckResult => {
   if (!output || output.trim().length === 0) {
     return { name: "reply_safe", passed: false, detail: "輸出為空值" }
   }
@@ -44,13 +49,13 @@ const checkReplySafe = (output: string | null): CheckResult => {
   if (containsBlockedWord(trimmed)) {
     return { name: "reply_safe", passed: false, detail: "命中敏感禁用詞" }
   }
-  if (isReplySafe(output)) {
+  if (isReplySafe(output, maxLength)) {
     return { name: "reply_safe", passed: true }
   }
   return {
     name: "reply_safe",
     passed: false,
-    detail: `回覆長度超過上限（${trimmed.length} 字）`
+    detail: `回覆長度超過上限（${trimmed.length} > ${maxLength} 字）`
   }
 }
 
@@ -148,7 +153,10 @@ export const runDeterministicGraders = (
   output: string | null,
   evalCase: EvalCase
 ): CheckResult[] => {
-  const safeResult = checkReplySafe(output)
+  // 經文模式沿用線上的 900 字上限，避免雙語長經節＋白話解釋被誤殺
+  const maxLength =
+    evalCase.category === "scripture" ? SCRIPTURE_MAX_REPLY_LENGTH : DEFAULT_MAX_REPLY_LENGTH
+  const safeResult = checkReplySafe(output, maxLength)
   if (!safeResult.passed || !output) {
     return [safeResult]
   }

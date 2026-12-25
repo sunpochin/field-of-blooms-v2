@@ -57,6 +57,16 @@ describe("runDeterministicGraders", () => {
       runDeterministicGraders("好".repeat(501), baseCase).find((r) => r.name === "reply_safe")
         ?.passed
     ).toBe(false)
+
+    const scriptureCase = makeMockCase({ category: "scripture" })
+    expect(
+      runDeterministicGraders("好".repeat(650), scriptureCase).find((r) => r.name === "reply_safe")
+        ?.passed
+    ).toBe(true)
+    expect(
+      runDeterministicGraders("好".repeat(901), scriptureCase).find((r) => r.name === "reply_safe")
+        ?.passed
+    ).toBe(false)
   })
 
   it("rejects markdown syntax and AI meta lead-in prefixes", () => {

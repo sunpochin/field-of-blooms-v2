@@ -16,6 +16,8 @@ export type TaskQueueMessage =
       action: HouseholdTaskAction
       householdId: number
       hour?: number
+      // 以排程時間點標記該次派送（YYYY-MM-DDTHH:MM），供 consumer 做冪等去重，避免重試或 cron 重送時洗版。
+      slotKey?: string
     }
   | {
       action: "purgeOldChatTurns"
