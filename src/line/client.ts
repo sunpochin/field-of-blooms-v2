@@ -9,6 +9,15 @@ const LINE_PUSH_ENDPOINT = "https://api.line.me/v2/bot/message/push"
 const LINE_REPLY_ENDPOINT = "https://api.line.me/v2/bot/message/reply"
 const LINE_CONTENT_ENDPOINT = "https://api-data.line.me/v2/bot/message"
 
+// 統一檢查並記錄 LINE API 非 2xx 狀態碼（不記錄訊息內容或 userId），避免靜默吞掉 400/429 錯誤。
+const checkLineOk = (response: Response, endpoint: string): boolean => {
+  if (!response.ok) {
+    safeLog({ type: "line_api_error", detail: endpoint, status: response.status })
+    return false
+  }
+  return true
+}
+
 export const pushText = async (
   userId: string,
   text: string,
@@ -33,7 +42,7 @@ export const pushText = async (
     })
   })
 
-  return response.ok
+  return checkLineOk(response, "push_text")
 }
 
 export const replyText = async (
@@ -60,7 +69,7 @@ export const replyText = async (
     })
   })
 
-  return response.ok
+  return checkLineOk(response, "reply_text")
 }
 
 export interface VoiceAttachment {
@@ -103,7 +112,7 @@ export const pushTextWithAudio = async (
     })
   })
 
-  return response.ok
+  return checkLineOk(response, "push_text_audio")
 }
 
 export const replyTextWithAudio = async (
@@ -125,7 +134,7 @@ export const replyTextWithAudio = async (
     })
   })
 
-  return response.ok
+  return checkLineOk(response, "reply_text_audio")
 }
 
 // LINE 圖片訊息需要 originalContentUrl 與 previewImageUrl；
@@ -147,7 +156,7 @@ export const pushImage = async (
     })
   })
 
-  return response.ok
+  return checkLineOk(response, "push_image")
 }
 
 export const pushAudio = async (
@@ -174,7 +183,7 @@ export const pushAudio = async (
     })
   })
 
-  return response.ok
+  return checkLineOk(response, "push_audio")
 }
 
 export interface FetchedAudio {

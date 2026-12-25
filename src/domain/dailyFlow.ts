@@ -74,24 +74,65 @@ export const pushToMom = async (
   const quickReply = withQuickReply ? lineQuickReply : undefined
   const elder = await getElderDeliveryTarget(db, env, householdId)
 
-  const linePromise = lineReplyToken
-    ? voice
-      ? lineReplyWithAudio(lineReplyToken, text, voice, env.LINE_CHANNEL_ACCESS_TOKEN, quickReply)
-      : lineReply(lineReplyToken, text, env.LINE_CHANNEL_ACCESS_TOKEN, quickReply)
-    : elder.lineTargetId && voice
-      ? linePushWithAudio(
-          elder.lineTargetId,
+  if (lineReplyToken) {
+    const replyOk = voice
+      ? await lineReplyWithAudio(
+          lineReplyToken,
           text,
           voice,
           env.LINE_CHANNEL_ACCESS_TOKEN,
           quickReply
         )
-      : elder.lineTargetId
-        ? linePush(elder.lineTargetId, text, env.LINE_CHANNEL_ACCESS_TOKEN, quickReply)
-        : Promise.resolve(true)
+      : await lineReply(lineReplyToken, text, env.LINE_CHANNEL_ACCESS_TOKEN, quickReply)
 
-  // 暫停 Telegram 主動通知，先驗證 LINE 群組能完整收到題目、語音與快速回覆。
-  return Promise.all([linePromise])
+    if (replyOk) return [true]
+
+    // 語音轉錄＋思考＋TTS 三段串聯偶爾會超過一次性 replyToken 效期；失敗時退回 push，避免靜默已讀不回。
+    if (!elder.lineTargetId) return [false]
+    safeLog({ type: "line_reply_fallback_to_push" })
+  }
+
+  if (!elder.lineTargetId) return [true]
+
+  if (voice) {
+    const pushAudioOk = await linePushWithAudio(
+      elder.lineTargetId,
+      text,
+      voice,
+      env.LINE_CHANNEL_ACCESS_TOKEN,
+      quickReply
+    )
+    if (pushAudioOk) return [true]
+
+    // 若音訊檔被 LINE 拒收，立刻退回純文字推送，確保長輩仍看得到內容。
+    safeLog({ type: "line_push_audio_fallback_to_text" })
+  }
+
+  const pushOk = await linePush(elder.lineTargetId, text, env.LINE_CHANNEL_ACCESS_TOKEN, quickReply)
+  return [pushOk]
+}
+
+// 送達長輩失敗時不靜默吞掉，立即發 ops alert 讓照護者知道可能撞到 LINE 額度或 API 異常。
+const pushToMomWithAlert = async (
+  env: Env,
+  db: D1Database,
+  text: string,
+  withQuickReply: boolean,
+  lineReplyToken: string | undefined,
+  householdId: number,
+  context: string
+): Promise<boolean> => {
+  const results = await pushToMom(env, db, text, withQuickReply, lineReplyToken, householdId)
+  const delivered = results.some(Boolean)
+  if (!delivered) {
+    safeLog({ type: "mom_delivery_failed", detail: context })
+    await sendOpsAlert(
+      `LINE 訊息送達長輩失敗（${context}），請檢查 LINE 額度或 Worker logs`,
+      env,
+      householdId
+    )
+  }
+  return delivered
 }
 
 // 照片懷舊題：先送圖再送文字＋語音，媽媽先看到照片本身，題目接在後面問。
@@ -198,7 +239,7 @@ export const resendToday = async (
   const prompt = await repo.getPromptById(db, session.prompt_id)
   if (prompt) {
     await pushPhotoIfAny(env, db, prompt.image_url, householdId)
-    await pushToMom(env, db, prompt.text_zh, true, undefined, householdId)
+    await pushToMomWithAlert(env, db, prompt.text_zh, true, undefined, householdId, "resend_today")
   }
 }
 
@@ -300,7 +341,7 @@ const freeChat = async (
 
   await recordExchange(db, content.momText, reply, householdId)
   // 群組看不到 LINE rich menu，所以一般聊天回覆也補 quick reply，讓媽媽隨時能再按聽經/點歌。
-  await pushToMom(env, db, reply, true, replyToken, householdId)
+  await pushToMomWithAlert(env, db, reply, true, replyToken, householdId, "free_chat")
 
   if (msg.kind === "voice" && msg.voiceRefId && typeof msg.durationMs === "number") {
     await forwardAnswerToSon(env, db, householdId, msg, content)
@@ -332,20 +373,21 @@ export const handleMomMessage = async (
     if (!newPrompt) return
     await repo.reassignSessionPrompt(db, session.id, newPrompt.id)
     await repo.markPromptSent(db, newPrompt.id, today)
-    await pushToMom(env, db, newPrompt.text_zh, true, replyToken, householdId)
+    await pushToMomWithAlert(env, db, newPrompt.text_zh, true, replyToken, householdId, "skip")
     safeLog({ type: "mom_skip_requested" })
     return
   }
 
   if (session && intent === "DECLINE" && session.state === "ASKED") {
     await repo.updateSessionState(db, session.id, "DECLINED")
-    await pushToMom(
+    await pushToMomWithAlert(
       env,
       db,
       "沒關係，今天不想說也可以，早點休息 🌙 明天見喔",
       false,
       replyToken,
-      householdId
+      householdId,
+      "decline"
     )
     safeLog({ type: "mom_declined" })
     return
@@ -362,10 +404,18 @@ export const handleMomMessage = async (
     const prompt = await repo.pickRandomPromptByCategory(db, "music")
     if (prompt) {
       // Quick Reply 只會跟著最後一則 bot 訊息，不會像 Rich Menu 常駐；群組需要每次重新掛上。
-      await pushToMom(env, db, prompt.text_zh, true, replyToken, householdId)
+      await pushToMomWithAlert(env, db, prompt.text_zh, true, replyToken, householdId, "music")
       safeLog({ type: "mom_music_requested", detail: String(prompt.id) })
     } else {
-      await pushToMom(env, db, "抱歉，目前找不到可用的老歌 🎵", true, replyToken, householdId)
+      await pushToMomWithAlert(
+        env,
+        db,
+        "抱歉，目前找不到可用的老歌 🎵",
+        true,
+        replyToken,
+        householdId,
+        "music_empty"
+      )
     }
     return
   }
@@ -380,7 +430,7 @@ export const handleMomMessage = async (
       safeLog({ type: "session_declined_by_chat", detail: String(session.id) })
     }
     const greeting = "好呀，想和我聊些什麼呢？用說的也可以喔！🌼"
-    await pushToMom(env, db, greeting, true, replyToken, householdId)
+    await pushToMomWithAlert(env, db, greeting, true, replyToken, householdId, "chat")
     safeLog({ type: "mom_chat_requested" })
     return
   }
@@ -398,7 +448,7 @@ export const handleMomMessage = async (
     const reply = await generateSutraReply(env, db, sutraName, householdId)
     await recordExchange(db, SUTRA_LABEL, reply, householdId)
     // 聽經常是媽媽需要安定時連續使用；群組沒有 rich menu，所以回覆後也保留 quick reply。
-    await pushToMom(env, db, reply, true, replyToken, householdId)
+    await pushToMomWithAlert(env, db, reply, true, replyToken, householdId, "sutra")
     safeLog({ type: "mom_sutra_requested", detail: sutraName })
     return
   }
@@ -413,7 +463,7 @@ export const handleMomMessage = async (
     const verse = pickRandomQuranVerse()
     const reply = await generateQuranReply(env, db, verse, householdId)
     await recordExchange(db, QURAN_LABEL, reply, householdId)
-    await pushToMom(env, db, reply, true, replyToken, householdId)
+    await pushToMomWithAlert(env, db, reply, true, replyToken, householdId, "quran")
     safeLog({ type: "mom_quran_requested", detail: verse.id })
     return
   }
@@ -427,7 +477,7 @@ export const handleMomMessage = async (
     const verse = pickRandomBibleVerse()
     const reply = await generateBibleReply(env, db, verse, householdId)
     await recordExchange(db, BIBLE_LABEL, reply, householdId)
-    await pushToMom(env, db, reply, true, replyToken, householdId)
+    await pushToMomWithAlert(env, db, reply, true, replyToken, householdId, "bible")
     safeLog({ type: "mom_bible_requested", detail: verse.id })
     return
   }
@@ -455,7 +505,7 @@ export const handleMomMessage = async (
         CANNED_CHAT_REPLY
 
       await recordExchange(db, content.momText, reply, householdId)
-      await pushToMom(env, db, reply, false, replyToken, householdId)
+      await pushToMomWithAlert(env, db, reply, false, replyToken, householdId, "follow_up")
       await forwardAnswerToSon(env, db, householdId, msg, content)
       return
     }
@@ -471,7 +521,7 @@ export const handleMomMessage = async (
         })) ?? CANNED_THANKS
 
       await recordExchange(db, content.momText, reply, householdId)
-      await pushToMom(env, db, reply, false, replyToken, householdId)
+      await pushToMomWithAlert(env, db, reply, false, replyToken, householdId, "closing")
       await forwardAnswerToSon(env, db, householdId, msg, content)
       return
     }

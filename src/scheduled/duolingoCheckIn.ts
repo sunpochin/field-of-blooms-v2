@@ -20,6 +20,15 @@ export const sendDuolingoCheckIn = async (
 
   const message = await generateDuolingoCheckIn(env, db, householdId)
   // 第四個參數為 true，保留訊息下方的經文與聊天快速回覆按鈕，讓媽媽隨時可點選聽經。
-  await pushToMom(env, db, message, true, undefined, householdId)
+  const results = await pushToMom(env, db, message, true, undefined, householdId)
+  if (!results.some(Boolean)) {
+    safeLog({ type: "duolingo_checkin_push_failed" })
+    throw new Error("duolingoCheckIn push failed")
+  }
+  try {
+    await repo.addChatTurn(db, "bot", message, householdId)
+  } catch {
+    safeLog({ type: "duolingo_checkin_post_write_failed" })
+  }
   safeLog({ type: "duolingo_checkin_sent" })
 }

@@ -44,22 +44,30 @@ export const sendDaytimeCheckIn = async (
   env: Env,
   db: D1Database,
   householdId = repo.DEFAULT_HOUSEHOLD_ID,
-  hour = currentHourTaipei()
+  hour = currentHourTaipei(),
+  slotKey?: string
 ): Promise<void> => {
   if (await repo.isPaused(db, householdId)) return
   if (!(await repo.getLineGroupId(db, householdId))) return
+
+  if (slotKey && (await repo.getLastSentSlot(db, "daytime_checkin", householdId)) === slotKey) {
+    safeLog({ type: "daytime_checkin_skipped_duplicate_slot", detail: slotKey })
+    return
+  }
 
   const lastType = await repo.getLastDaytimeReminder(db, householdId)
   const reminderType = pickNextDaytimeReminderType(lastType)
 
   let message: string
   let detail: string = reminderType
+  let selectedTradition: WisdomTradition | null = null
 
   if (reminderType === "duolingo") {
     message = await generateDuolingoCheckIn(env, db, householdId)
   } else if (reminderType === "wisdom") {
     const lastTradition = await repo.getLastWisdomTradition(db, householdId)
     const tradition = pickNextWisdomTradition(lastTradition)
+    selectedTradition = tradition
     if (tradition === "quran") {
       message = await generateQuranReply(env, db, pickRandomQuranVerse(), householdId)
     } else if (tradition === "bible") {
@@ -67,14 +75,32 @@ export const sendDaytimeCheckIn = async (
     } else {
       message = await generateSutraReply(env, db, pickRandomSutra(), householdId)
     }
-    await repo.setLastWisdomTradition(db, tradition, householdId)
     detail = `wisdom:${tradition}`
   } else {
     message = await generateMealCheckIn(env, db, hour, householdId)
   }
 
   // 第四個參數為 true，保留訊息下方的各種經文與聊天快速回覆按鈕。
-  await pushToMom(env, db, message, true, undefined, householdId)
-  await repo.setLastDaytimeReminder(db, reminderType, householdId)
+  const results = await pushToMom(env, db, message, true, undefined, householdId)
+  if (!results.some(Boolean)) {
+    // 推送失敗不可推進輪替游標或標記已送出，直接丟錯交由 Queue 重試。
+    safeLog({ type: "daytime_checkin_push_failed", detail })
+    throw new Error(`daytimeCheckIn push failed: ${detail}`)
+  }
+
+  // 已成功送到 LINE 後才寫入輪替狀態、slot 標記與 bot 記憶；寫庫偶發失敗只記 log，不重送避免洗版。
+  try {
+    if (slotKey) {
+      await repo.setLastSentSlot(db, "daytime_checkin", slotKey, householdId)
+    }
+    await repo.setLastDaytimeReminder(db, reminderType, householdId)
+    if (selectedTradition) {
+      await repo.setLastWisdomTradition(db, selectedTradition, householdId)
+    }
+    await repo.addChatTurn(db, "bot", message, householdId)
+  } catch {
+    safeLog({ type: "daytime_checkin_post_write_failed", detail })
+  }
+
   safeLog({ type: "daytime_checkin_sent", detail })
 }

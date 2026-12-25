@@ -18,6 +18,15 @@ export const sendBibleWisdom = async (
   if (!(await repo.getLineGroupId(db, householdId))) return
 
   const reply = await generateBibleReply(env, db, pickRandomBibleVerse(), householdId)
-  await pushToMom(env, db, reply, true, undefined, householdId)
+  const results = await pushToMom(env, db, reply, true, undefined, householdId)
+  if (!results.some(Boolean)) {
+    safeLog({ type: "bible_wisdom_push_failed" })
+    throw new Error("bibleWisdom push failed")
+  }
+  try {
+    await repo.addChatTurn(db, "bot", reply, householdId)
+  } catch {
+    safeLog({ type: "bible_wisdom_post_write_failed" })
+  }
   safeLog({ type: "bible_wisdom_sent" })
 }

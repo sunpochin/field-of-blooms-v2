@@ -1,3 +1,7 @@
+// 檔案用途：集中封裝 Cloudflare D1 的讀取與寫入操作，並兼容舊單戶 config 與多租戶表結構。
+// 所在層：src/db；為 domain、scheduled、routes 提供一致的資料存取介面。
+// 主要關聯：migrations/、src/domain/dailyFlow.ts、src/domain/chat.ts 與 src/scheduled/。
+
 import { daysAgoDateStr } from "../domain/time"
 
 export type SessionState = "ASKED" | "ANSWERED" | "FOLLOWED_UP" | "DONE" | "DECLINED"
@@ -103,6 +107,25 @@ export const setLastWisdomTradition = async (
   householdId = DEFAULT_HOUSEHOLD_ID
 ): Promise<void> => {
   await setConfig(db, lastWisdomTraditionConfigKey(householdId), tradition)
+}
+
+const lastSentSlotConfigKey = (jobKey: string, householdId: number): string =>
+  `last_sent_slot:${jobKey}:${householdId}`
+
+// 沿用 config 表記錄最後成功送出的排程時段（slotKey），免建新表即可防止 at-least-once cron／Queue 重試重複推播。
+export const getLastSentSlot = async (
+  db: D1Database,
+  jobKey: string,
+  householdId = DEFAULT_HOUSEHOLD_ID
+): Promise<string | null> => getConfig(db, lastSentSlotConfigKey(jobKey, householdId))
+
+export const setLastSentSlot = async (
+  db: D1Database,
+  jobKey: string,
+  slotKey: string,
+  householdId = DEFAULT_HOUSEHOLD_ID
+): Promise<void> => {
+  await setConfig(db, lastSentSlotConfigKey(jobKey, householdId), slotKey)
 }
 
 const isMissingHouseholdsTable = (error: unknown): boolean =>

@@ -14,16 +14,34 @@ import { getCaregiverLineTargetIds } from "../domain/memberDelivery"
 export const sendWeeklyDigest = async (
   env: Env,
   db: D1Database,
-  householdId = repo.DEFAULT_HOUSEHOLD_ID
+  householdId = repo.DEFAULT_HOUSEHOLD_ID,
+  slotKey?: string
 ): Promise<void> => {
+  if (slotKey && (await repo.getLastSentSlot(db, "weekly_digest", householdId)) === slotKey) {
+    safeLog({ type: "weekly_digest_skipped_duplicate_slot", detail: slotKey })
+    return
+  }
+
   const stats = await repo.getParticipationStats(db, daysAgoDateStr(7), householdId)
   const text = formatWeeklyDigestMessage(stats)
   const targetIds = await getCaregiverLineTargetIds(db, env, householdId)
 
   // 暫停 Telegram 主動通知，週摘要先送到 LINE 群組讓家人共同確認。
-  await Promise.all(
+  const results = await Promise.all(
     targetIds.map((targetId) => linePush(targetId, text, env.LINE_CHANNEL_ACCESS_TOKEN))
   )
+  if (targetIds.length > 0 && results.every((ok) => !ok)) {
+    safeLog({ type: "weekly_digest_push_failed" })
+    throw new Error("weeklyDigest push failed")
+  }
+
+  if (slotKey) {
+    try {
+      await repo.setLastSentSlot(db, "weekly_digest", slotKey, householdId)
+    } catch {
+      safeLog({ type: "weekly_digest_post_write_failed" })
+    }
+  }
 
   safeLog({ type: "weekly_digest_sent" })
 }

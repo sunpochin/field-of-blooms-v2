@@ -22,7 +22,7 @@ import {
   type ChatTurn,
   type PromptPersonaOptions
 } from "../gemini/prompt"
-import { isReplySafe } from "../privacy/sensitiveFilter"
+import { isReplySafe, SCRIPTURE_MAX_REPLY_LENGTH } from "../privacy/sensitiveFilter"
 import { safeLog } from "../privacy/logGuard"
 import { pickRandomQuranVerse, type QuranVerse } from "./quranVerses"
 import { pickRandomBibleVerse, type BibleVerse } from "./bibleVerses"
@@ -129,12 +129,14 @@ export const generateMomReply = async (
     logLabel: `chat_${request.mode}`
   })
 
-  if (!isReplySafe(reply)) {
+  // 必須先移除開頭稱呼再驗證安全性，避免模型只輸出「老師，」時清除後變成空字串送進 LINE 400
+  const cleaned = reply ? removeOpeningAddress(reply) : null
+  if (!isReplySafe(cleaned)) {
     if (reply) safeLog({ type: "chat_reply_blocked" })
     return null
   }
 
-  return removeOpeningAddress(reply)
+  return cleaned
 }
 
 // 把媽媽這句話與 bot 的回覆記進短期記憶（罐頭回覆也記，對話脈絡才連得起來）。
@@ -228,14 +230,16 @@ export const generateSutraReply = async (
 
   const reply = await callExplanationModel(env, prompt, "sutra_explanation")
 
+  // 先清除開頭稱呼再以經文專用字數上限檢查，避免 2 倍長經文與雙語譯文超過 500 字遭誤殺
+  const cleaned = reply ? removeOpeningAddress(reply) : null
   // 如果 Gemini 回傳空值，或是內容被敏感詞過濾器擋下來，則提供保底的暖心安慰話語
-  if (!reply || !isReplySafe(reply)) {
+  if (!isReplySafe(cleaned, SCRIPTURE_MAX_REPLY_LENGTH)) {
     if (reply) safeLog({ type: "sutra_reply_blocked" })
     // 為避免保底回覆也帶回被移除的開頭稱呼，直接從安慰內容開始。
     return `生命就像四季的變化，春生夏長，秋收冬藏，每一階段都有它的美好與平靜。今天我們放輕鬆，喝口水休息一下喔 🌼`
   }
 
-  return removeOpeningAddress(reply)
+  return cleaned
 }
 
 // 調用 Gemini Flash，用固定經文庫中選出的《古蘭經》經文陪伴媽媽。
@@ -264,14 +268,16 @@ export const generateQuranReply = async (
 
   const reply = await callExplanationModel(env, prompt, "quran_explanation")
 
+  // 先清除開頭稱呼再以經文專用字數上限檢查，避免章節＋中印譯文＋解釋超過 500 字遭誤殺
+  const cleaned = reply ? removeOpeningAddress(reply) : null
   // 如果 Gemini 回傳空值，或是內容被敏感詞過濾器擋下來，則提供保底的暖心安慰話語
-  if (!reply || !isReplySafe(reply)) {
+  if (!isReplySafe(cleaned, SCRIPTURE_MAX_REPLY_LENGTH)) {
     if (reply) safeLog({ type: "quran_reply_blocked" })
     // 為避免保底回覆也帶回被移除的開頭稱呼，直接從陪伴內容開始。
     return `不論今天心裡有什麼擔心，您都不是一個人在承受，身邊一直有人陪著您、聽您說話。我們慢慢來，喝口水休息一下喔 🌼`
   }
 
-  return removeOpeningAddress(reply)
+  return cleaned
 }
 
 // 結構與其他經文按鈕一致，讓額度、防敏感詞與故障時的照顧品質不因信仰來源而不同。
@@ -304,13 +310,15 @@ export const generateBibleReply = async (
     "bible_explanation"
   )
 
-  if (!reply || !isReplySafe(reply)) {
+  // 先清除開頭稱呼再以經文專用字數上限檢查，避免 2 倍長聖經經文與解釋超過 500 字遭誤殺
+  const cleaned = reply ? removeOpeningAddress(reply) : null
+  if (!isReplySafe(cleaned, SCRIPTURE_MAX_REPLY_LENGTH)) {
     if (reply) safeLog({ type: "bible_reply_blocked" })
     // 為避免保底回覆也帶回被移除的開頭稱呼，直接從安慰內容開始。
     return "累了、害怕了都可以說出來，您不需要一個人撐著。今天先慢慢休息，身邊一直有人陪著您 🌼"
   }
 
-  return removeOpeningAddress(reply)
+  return cleaned
 }
 
 // 定時主動關心長輩 Duolingo 學英文與印尼文進度；刻意輪換具體的「回答鉤子」，降低回答門檻並提醒可請看護幫忙英文介面。
@@ -363,12 +371,13 @@ export const generateDuolingoCheckIn = async (
     "duolingo_checkin"
   )
 
-  if (!reply || !isReplySafe(reply)) {
+  const cleaned = reply ? removeOpeningAddress(reply) : null
+  if (!isReplySafe(cleaned)) {
     if (reply) safeLog({ type: "duolingo_checkin_blocked" })
     return pickRandomItem(fallbackReplies)
   }
 
-  return removeOpeningAddress(reply)
+  return cleaned
 }
 
 // 週三、週四早上 8:30 提醒前往社區據點聚會；刻意輪換語氣與保底句，避免每次都像同一句鬧鐘。
@@ -423,12 +432,13 @@ export const generateReheGatheringReminder = async (
     "rehe_gathering_reminder"
   )
 
-  if (!reply || !isReplySafe(reply)) {
+  const cleaned = reply ? removeOpeningAddress(reply) : null
+  if (!isReplySafe(cleaned)) {
     if (reply) safeLog({ type: "rehe_gathering_blocked" })
     return pickRandomItem(fallbackReplies)
   }
 
-  return removeOpeningAddress(reply)
+  return cleaned
 }
 
 // 單純問候今天長輩與看護吃什麼；依時段自動調整問法（早餐／午餐／下午點心／晚餐）。
@@ -487,10 +497,11 @@ export const generateMealCheckIn = async (
     "meal_checkin"
   )
 
-  if (!reply || !isReplySafe(reply)) {
+  const cleaned = reply ? removeOpeningAddress(reply) : null
+  if (!isReplySafe(cleaned)) {
     if (reply) safeLog({ type: "meal_checkin_blocked" })
     return mealFallbackForHour(hour, caregiverName)
   }
 
-  return removeOpeningAddress(reply)
+  return cleaned
 }

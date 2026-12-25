@@ -14,7 +14,12 @@ import { sendQuranWisdom } from "./scheduled/quranWisdom"
 import { sendDuolingoCheckIn } from "./scheduled/duolingoCheckIn"
 import { sendReheGatheringReminder } from "./scheduled/reheGathering"
 import { sendDaytimeCheckIn } from "./scheduled/daytimeCheckIn"
-import { currentHourTaipei, currentMinuteTaipei, currentWeekdayTaipei } from "./domain/time"
+import {
+  currentHourTaipei,
+  currentMinuteTaipei,
+  currentWeekdayTaipei,
+  todayDateStr
+} from "./domain/time"
 import { listActiveHouseholdIds, purgeOldChatTurns, DEFAULT_HOUSEHOLD_ID } from "./db/repo"
 import { safeLog } from "./privacy/logGuard"
 import { sendOpsAlert } from "./ops/alert"
@@ -27,7 +32,10 @@ app.route("/", speakerTurnRoute)
 
 const WEEKLY_DIGEST_HOUR = 20
 const WEEKLY_DIGEST_WEEKDAY = 0 // Sunday
-const CHAT_TURN_PURGE_OFFSET_MIN = 10
+// 每天台北時間凌晨 03:10 清理一次過期對話即可，避免原本「每小時 :10 分都清理」造成不必要的 D1 掃描與與其他整點衝突。
+const CHAT_TURN_PURGE_HOUR = 3
+const CHAT_TURN_PURGE_MINUTE = 10
+const QUEUE_MAX_ATTEMPTS = 3
 // 早上 8:30 固定提醒（週三、週四提醒社區據點聚會；其餘日子走白天混雜關心），其餘白天時段為 13:00、16:00、19:00
 const MORNING_REMINDER_HOUR = 8
 const MORNING_REMINDER_MINUTE = 30
@@ -51,12 +59,13 @@ const enqueueTasks = async (env: Env, messages: TaskQueueMessage[]): Promise<voi
 const enqueueHouseholdTasks = async (
   env: Env,
   action: TaskQueueMessage["action"],
-  householdIds: number[]
+  householdIds: number[],
+  slotKey?: string
 ): Promise<void> => {
   if (action === "purgeOldChatTurns") return
   await enqueueTasks(
     env,
-    householdIds.map((householdId) => ({ action, householdId }))
+    householdIds.map((householdId) => ({ action, householdId, ...(slotKey ? { slotKey } : {}) }))
   )
   if (householdIds.length > 0) {
     safeLog({ type: `${action}_enqueued`, detail: String(householdIds.length) })
@@ -64,29 +73,36 @@ const enqueueHouseholdTasks = async (
 }
 
 // Cron 只負責判斷時間與 enqueue；真正出題/摘要/提醒由 Queue consumer fan-out，避免單一 cron 卡住多戶。
-export const runScheduled = async (env: Env): Promise<void> => {
-  const hour = currentHourTaipei()
-  const minute = currentMinuteTaipei()
+// 必須以 event.scheduledTime 換算台北時間，避免 Cloudflare 尖峰延遲超過 60 秒時漏掉整點／8:30 提醒。
+export const runScheduled = async (env: Env, scheduledDate: Date = new Date()): Promise<void> => {
+  const hour = currentHourTaipei(scheduledDate)
+  const minute = currentMinuteTaipei(scheduledDate)
+  const slotKey = `${todayDateStr(scheduledDate)}T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`
 
-  if (minute === CHAT_TURN_PURGE_OFFSET_MIN) {
+  if (hour === CHAT_TURN_PURGE_HOUR && minute === CHAT_TURN_PURGE_MINUTE) {
     // 清理排進 Queue，讓 cron 本身不執行可能變慢的 D1 寫入。
     await enqueueTasks(env, [{ action: "purgeOldChatTurns" }])
     return
   }
-  const weekday = currentWeekdayTaipei()
+  const weekday = currentWeekdayTaipei(scheduledDate)
   if (minute === 0 && hour === WEEKLY_DIGEST_HOUR && weekday === WEEKLY_DIGEST_WEEKDAY) {
-    await enqueueHouseholdTasks(env, "sendWeeklyDigest", await listActiveHouseholdIds(env.DB))
+    await enqueueHouseholdTasks(
+      env,
+      "sendWeeklyDigest",
+      await listActiveHouseholdIds(env.DB),
+      slotKey
+    )
   }
   if (hour === MORNING_REMINDER_HOUR && minute === MORNING_REMINDER_MINUTE) {
     if (REHE_GATHERING_WEEKDAYS.has(weekday)) {
       // 週三、週四早上 8:30 提醒今天要去社區據點參加聚會
       await enqueueTasks(env, [
-        { action: "sendReheGatheringReminder", householdId: DEFAULT_HOUSEHOLD_ID }
+        { action: "sendReheGatheringReminder", householdId: DEFAULT_HOUSEHOLD_ID, slotKey }
       ])
       safeLog({ type: "rehe_gathering_enqueued" })
     } else {
       await enqueueTasks(env, [
-        { action: "sendDaytimeCheckIn", householdId: DEFAULT_HOUSEHOLD_ID, hour }
+        { action: "sendDaytimeCheckIn", householdId: DEFAULT_HOUSEHOLD_ID, hour, slotKey }
       ])
       safeLog({ type: "daytime_checkin_enqueued" })
     }
@@ -94,7 +110,7 @@ export const runScheduled = async (env: Env): Promise<void> => {
   if (minute === 0 && OTHER_DAYTIME_HOURS.has(hour)) {
     // 13:00、16:00、19:00 輪替混雜 Duolingo、宗教經典解釋、問候看護與長輩吃什麼
     await enqueueTasks(env, [
-      { action: "sendDaytimeCheckIn", householdId: DEFAULT_HOUSEHOLD_ID, hour }
+      { action: "sendDaytimeCheckIn", householdId: DEFAULT_HOUSEHOLD_ID, hour, slotKey }
     ])
     safeLog({ type: "daytime_checkin_enqueued" })
   }
@@ -104,31 +120,63 @@ export default {
   fetch: app.fetch,
   queue: async (batch: MessageBatch<TaskQueueMessage>, env: Env): Promise<void> => {
     for (const message of batch.messages) {
-      if (message.body.action === "sendWeeklyDigest") {
-        await sendWeeklyDigest(env, env.DB, message.body.householdId)
-      } else if (message.body.action === "sendReheGatheringReminder") {
-        await sendReheGatheringReminder(env, env.DB, message.body.householdId)
-      } else if (message.body.action === "sendDaytimeCheckIn") {
-        await sendDaytimeCheckIn(env, env.DB, message.body.householdId, message.body.hour)
-      } else if (message.body.action === "sendDuolingoCheckIn") {
-        // 保留歷史隊列訊息相容性，若有未處理完的 Duolingo 任務仍可安全消費
-        await sendDuolingoCheckIn(env, env.DB, message.body.householdId)
-      } else if (message.body.action === "sendQuranWisdom") {
-        // 保留歷史隊列訊息相容性，若有未處理完的古蘭經任務仍可安全消費
-        await sendQuranWisdom(env, env.DB, message.body.householdId)
-      } else if (message.body.action === "sendBibleWisdom") {
-        // 保留歷史隊列訊息相容性，若有未處理完的聖經任務仍可安全消費
-        await sendBibleWisdom(env, env.DB, message.body.householdId)
-      } else {
-        // 清理不是家庭任務；放進同一條 Queue，可確保 cron 本身仍維持很薄。
-        await purgeOldChatTurns(env.DB)
+      try {
+        if (message.body.action === "sendWeeklyDigest") {
+          await sendWeeklyDigest(env, env.DB, message.body.householdId, message.body.slotKey)
+        } else if (message.body.action === "sendReheGatheringReminder") {
+          await sendReheGatheringReminder(
+            env,
+            env.DB,
+            message.body.householdId,
+            undefined,
+            message.body.slotKey
+          )
+        } else if (message.body.action === "sendDaytimeCheckIn") {
+          await sendDaytimeCheckIn(
+            env,
+            env.DB,
+            message.body.householdId,
+            message.body.hour,
+            message.body.slotKey
+          )
+        } else if (message.body.action === "sendDuolingoCheckIn") {
+          // 保留歷史隊列訊息相容性，若有未處理完的 Duolingo 任務仍可安全消費
+          await sendDuolingoCheckIn(env, env.DB, message.body.householdId)
+        } else if (message.body.action === "sendQuranWisdom") {
+          // 保留歷史隊列訊息相容性，若有未處理完的古蘭經任務仍可安全消費
+          await sendQuranWisdom(env, env.DB, message.body.householdId)
+        } else if (message.body.action === "sendBibleWisdom") {
+          // 保留歷史隊列訊息相容性，若有未處理完的聖經任務仍可安全消費
+          await sendBibleWisdom(env, env.DB, message.body.householdId)
+        } else {
+          // 清理不是家庭任務；放進同一條 Queue，可確保 cron 本身仍維持很薄。
+          await purgeOldChatTurns(env.DB)
+        }
+        message.ack()
+      } catch {
+        // 單筆失敗只 retry 該筆訊息，不影響同批其他正常家庭訊息；達重試上限時主動告警。
+        const attempts = message.attempts ?? 1
+        safeLog({ type: "queue_message_failed", detail: message.body.action, status: attempts })
+        message.retry?.()
+        if (attempts >= QUEUE_MAX_ATTEMPTS) {
+          const householdId =
+            "householdId" in message.body ? message.body.householdId : DEFAULT_HOUSEHOLD_ID
+          await sendOpsAlert(
+            `排程任務重試後仍失敗（${message.body.action}），請檢查 LINE 額度或 Worker logs`,
+            env,
+            householdId
+          )
+        }
       }
-      message.ack()
     }
   },
-  scheduled: async (_event: ScheduledEvent, env: Env, ctx: ExecutionContext) => {
+  scheduled: async (event: ScheduledEvent, env: Env, ctx: ExecutionContext) => {
+    const scheduledDate =
+      typeof event.scheduledTime === "number" && event.scheduledTime > 0
+        ? new Date(event.scheduledTime)
+        : new Date()
     ctx.waitUntil(
-      runScheduled(env).catch(async () => {
+      runScheduled(env, scheduledDate).catch(async () => {
         // 最外層排程失敗代表 digest/Duolingo 關心都可能沒跑，必須主動告警。
         safeLog({ type: "scheduled_dispatch_failed" })
         await sendOpsAlert("小花田排程總入口執行失敗，請檢查 Worker logs", env)
