@@ -172,8 +172,9 @@ jobs:
           printf '%s\n' "$MARKER" > "$BODY_FILE"
           cat evals/results/eval-summary.md >> "$BODY_FILE"
 
+          # 不可用 `[...] | first // ""` 搭配 --paginate，否則沒命中的頁次會各印一空行造成 EXISTING_ID 含換行；改為僅印出命中 ID 並取第一筆
           EXISTING_ID=$(gh api "repos/${REPO_FULL_NAME}/issues/${PR_NUMBER}/comments" --paginate \
-            --jq "[.[] | select(.body | contains(\"${MARKER}\")) | .id] | first // \"\"")
+            --jq ".[] | select(.body | contains(\"${MARKER}\")) | .id" | sed -n '1p')
 
           if [ -n "$EXISTING_ID" ]; then
             gh api "repos/${REPO_FULL_NAME}/issues/comments/${EXISTING_ID}" \
