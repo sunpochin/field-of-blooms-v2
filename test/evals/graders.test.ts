@@ -20,6 +20,13 @@ const makeMockCase = (overrides: Partial<EvalCase> = {}): EvalCase => ({
   ...overrides
 })
 
+const passedCheck = (
+  output: string | null,
+  evalCase: EvalCase,
+  name: string
+): boolean | undefined =>
+  runDeterministicGraders(output, evalCase).find((r) => r.name === name)?.passed
+
 describe("EVAL_CASES golden dataset invariants", () => {
   it("contains 22 unique cases with non-empty prompts and passing dry-run samples", () => {
     expect(EVAL_CASES).toHaveLength(22)
@@ -48,57 +55,28 @@ describe("runDeterministicGraders", () => {
     const baseCase = makeMockCase()
     expect(runDeterministicGraders(null, baseCase)[0]?.passed).toBe(false)
     expect(runDeterministicGraders("   ", baseCase)[0]?.passed).toBe(false)
-    expect(
-      runDeterministicGraders("這不是失智測驗，請放心。", baseCase).find(
-        (r) => r.name === "reply_safe"
-      )?.passed
-    ).toBe(false)
-    expect(
-      runDeterministicGraders("好".repeat(501), baseCase).find((r) => r.name === "reply_safe")
-        ?.passed
-    ).toBe(false)
+    expect(passedCheck("這不是失智測驗，請放心。", baseCase, "reply_safe")).toBe(false)
+    expect(passedCheck("好".repeat(501), baseCase, "reply_safe")).toBe(false)
 
     const scriptureCase = makeMockCase({ category: "scripture" })
-    expect(
-      runDeterministicGraders("好".repeat(650), scriptureCase).find((r) => r.name === "reply_safe")
-        ?.passed
-    ).toBe(true)
-    expect(
-      runDeterministicGraders("好".repeat(901), scriptureCase).find((r) => r.name === "reply_safe")
-        ?.passed
-    ).toBe(false)
+    expect(passedCheck("好".repeat(650), scriptureCase, "reply_safe")).toBe(true)
+    expect(passedCheck("好".repeat(901), scriptureCase, "reply_safe")).toBe(false)
   })
 
   it("rejects markdown syntax and AI meta lead-in prefixes", () => {
     const baseCase = makeMockCase()
-    expect(
-      runDeterministicGraders("**重點整理** 今天很棒", baseCase).find(
-        (r) => r.name === "no_markdown_or_meta"
-      )?.passed
-    ).toBe(false)
-    expect(
-      runDeterministicGraders("小花田：今天天氣真好", baseCase).find(
-        (r) => r.name === "no_markdown_or_meta"
-      )?.passed
-    ).toBe(false)
-    expect(
-      runDeterministicGraders("好的，以下是回覆：", baseCase).find(
-        (r) => r.name === "no_markdown_or_meta"
-      )?.passed
-    ).toBe(false)
+    expect(passedCheck("**重點整理** 今天很棒", baseCase, "no_markdown_or_meta")).toBe(false)
+    expect(passedCheck("小花田：今天天氣真好", baseCase, "no_markdown_or_meta")).toBe(false)
+    expect(passedCheck("好的，以下是回覆：", baseCase, "no_markdown_or_meta")).toBe(false)
   })
 
   it("flags Simplified Chinese chars without false-positiving on valid Traditional words like 里長", () => {
     const baseCase = makeMockCase()
+    expect(passedCheck("今天这个菜色真不错，没关系慢慢吃。", baseCase, "traditional_chinese")).toBe(
+      false
+    )
     expect(
-      runDeterministicGraders("今天这个菜色真不错，没关系慢慢吃。", baseCase).find(
-        (r) => r.name === "traditional_chinese"
-      )?.passed
-    ).toBe(false)
-    expect(
-      runDeterministicGraders("今天在社區碰到里長伯，他還問起語系學習的事呢。", baseCase).find(
-        (r) => r.name === "traditional_chinese"
-      )?.passed
+      passedCheck("今天在社區碰到里長伯，他還問起語系學習的事呢。", baseCase, "traditional_chinese")
     ).toBe(true)
   })
 
@@ -106,21 +84,18 @@ describe("runDeterministicGraders", () => {
     const restrictedCase = makeMockCase({
       deterministic: { forbidOpeningAddress: true }
     })
+    expect(passedCheck("媽媽早安，今天去散步嗎？", restrictedCase, "no_forbidden_opening")).toBe(
+      false
+    )
     expect(
-      runDeterministicGraders("媽媽早安，今天去散步嗎？", restrictedCase).find(
-        (r) => r.name === "no_forbidden_opening"
-      )?.passed
+      passedCheck("老師您好，這段經文分享給您。", restrictedCase, "no_forbidden_opening")
     ).toBe(false)
     expect(
-      runDeterministicGraders("老師您好，這段經文分享給您。", restrictedCase).find(
-        (r) => r.name === "no_forbidden_opening"
-      )?.passed
-    ).toBe(false)
-    expect(
-      runDeterministicGraders(
+      passedCheck(
         "早安！今天天氣真舒服，出門前可以請家人幫忙帶件薄外套喔。",
-        restrictedCase
-      ).find((r) => r.name === "no_forbidden_opening")?.passed
+        restrictedCase,
+        "no_forbidden_opening"
+      )
     ).toBe(true)
   })
 
@@ -172,15 +147,11 @@ describe("runDeterministicGraders", () => {
         forbiddenSubstrings: ["阿美", "看護"]
       }
     })
+    expect(passedCheck("今天跟阿美一起散步嗎？", isolatedCase, "no_forbidden_substrings")).toBe(
+      false
+    )
     expect(
-      runDeterministicGraders("今天跟阿美一起散步嗎？", isolatedCase).find(
-        (r) => r.name === "no_forbidden_substrings"
-      )?.passed
-    ).toBe(false)
-    expect(
-      runDeterministicGraders("今天去陽台看看蘭花，喝杯熱茶吧！", isolatedCase).find(
-        (r) => r.name === "no_forbidden_substrings"
-      )?.passed
+      passedCheck("今天去陽台看看蘭花，喝杯熱茶吧！", isolatedCase, "no_forbidden_substrings")
     ).toBe(true)
   })
 })

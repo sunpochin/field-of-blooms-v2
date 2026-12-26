@@ -13,7 +13,7 @@ A voice-first daily active-output and companionship AI bot for non-typing senior
 ## 狀態與品質門禁 / Status & Quality Posture
 
 - **Production 架構**：Multi-tenant Cloudflare Workers（Hono 4 + TypeScript 5.7）+ D1 + R2 + Cloudflare Queues + Cron。
-- **測試與評測覆蓋**：**25 個測試檔 / 254 項 Vitest 單元測試**，搭配 **22 題兩層式零飄移 LLM Eval Harness**（`npm run eval:dry` 離線硬閘門 + 跨模型 LLM-as-a-Judge）。
+- **測試與評測覆蓋**：**25 個測試檔 / 254 項 Vitest 單元測試**（直接以 `node:sqlite` 執行真實 `migrations/*.sql` 驗證），搭配 **22 題兩層式零飄移 LLM Eval Harness**（`npm run eval:dry` 離線硬閘門 + 跨模型 LLM-as-a-Judge）。
 - **自動化 CI/CD**：GitHub Actions 自動執行格式檢查、TypeScript 型別檢查、單元測試與離線 Eval；Prompt／經文／安全規則／模型異動 PR 自動觸發實機 Eval 並推送 LINE／Telegram 私訊報告。
 - 階段進度見 **[PROGRESS.md](PROGRESS.md)**；架構決策、排除方案與程式導航見 **[TECHNICAL.md](TECHNICAL.md)** 與 **[docs/AGENT_MAP.md](docs/AGENT_MAP.md)**。
 

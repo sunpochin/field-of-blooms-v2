@@ -45,6 +45,8 @@ describe("handleAdminCommand", () => {
 
   beforeEach(() => {
     fake = new FakeD1()
+    // 對齊正式環境 0007 migration 種子資料，確保預設家庭 id=1 存在於 households 表中。
+    fake.addHousehold({ id: 1 })
     vi.clearAllMocks()
   })
 
@@ -58,7 +60,7 @@ describe("handleAdminCommand", () => {
     expect(result).toContain("尚未出題")
   })
 
-  it("暫停／恢復 round-trip through config", async () => {
+  it("暫停／恢復 round-trip through households", async () => {
     await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "暫停")
     expect(await repo.isPaused(asD1(fake))).toBe(true)
 
@@ -69,7 +71,8 @@ describe("handleAdminCommand", () => {
   it("出題時間 HH updates ask_hour when in range", async () => {
     const reply = await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "出題時間 11")
     expect(reply).toContain("11:00")
-    expect(await repo.getConfig(asD1(fake), "ask_hour")).toBe("11")
+    // 0007 migration 已將 ask_hour 移入 households，改為驗證真實資料表欄位（舊 regex FakeD1 曾假造寫回 config）。
+    expect(fake.households[0]?.ask_hour).toBe(11)
   })
 
   it("出題時間 HH treats an out-of-range hour as a non-command (falls through)", async () => {

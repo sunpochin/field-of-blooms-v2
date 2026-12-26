@@ -11,7 +11,21 @@ import {
   formatLineNotification,
   formatMarkdownReport
 } from "../../evals/report"
-import type { CaseEvalResult } from "../../evals/types"
+import type { CaseEvalResult, EvalReport } from "../../evals/types"
+
+const makeReport = (
+  results: CaseEvalResult[],
+  overrides: Partial<Parameters<typeof buildEvalReport>[0]> = {}
+): EvalReport =>
+  buildEvalReport({
+    dryRun: false,
+    provider: "gemini",
+    model: "gemini-2.5-flash",
+    judge: { mode: "cross-provider", provider: "openai", model: "gpt-5.4-mini" },
+    results,
+    generatedAt: "2026-12-26T00:00:00.000Z",
+    ...overrides
+  })
 
 const makeResult = (
   id: string,
@@ -144,26 +158,15 @@ describe("parseJudgeResponse", () => {
 
 describe("buildEvalReport & diffAgainstBaseline", () => {
   it("computes pass rates, percentiles, dimension averages, and detects regressions", () => {
-    const baseline = buildEvalReport({
-      dryRun: false,
-      provider: "gemini",
-      model: "gemini-2.5-flash",
-      judge: { mode: "cross-provider", provider: "openai", model: "gpt-5.4-mini" },
-      results: [makeResult("c1", true, 100, 5), makeResult("c2", true, 300, 4)],
-      generatedAt: "2026-12-26T00:00:00.000Z"
-    })
+    const baseline = makeReport([makeResult("c1", true, 100, 5), makeResult("c2", true, 300, 4)])
 
     expect(baseline.summary.overallPassRate).toBe(1)
     expect(baseline.summary.latencyP50Ms).toBe(100)
     expect(baseline.summary.latencyP95Ms).toBe(300)
     expect(baseline.summary.dimensionAverages.natural_warmth).toBe(4.5)
 
-    const regressed = buildEvalReport({
-      dryRun: false,
-      provider: "gemini",
+    const regressed = makeReport([makeResult("c1", false, 90, 3), makeResult("c2", true, 120, 4)], {
       model: "gemini-2.5-flash-lite",
-      judge: { mode: "cross-provider", provider: "openai", model: "gpt-5.4-mini" },
-      results: [makeResult("c1", false, 90, 3), makeResult("c2", true, 120, 4)],
       generatedAt: "2026-12-26T00:10:00.000Z"
     })
 
@@ -186,21 +189,12 @@ describe("buildEvalReport & diffAgainstBaseline", () => {
   })
 
   it("compares filtered subsets only against matching baseline case IDs", () => {
-    const fullBaseline = buildEvalReport({
-      dryRun: false,
-      provider: "gemini",
-      model: "gemini-2.5-flash",
-      judge: { mode: "cross-provider", provider: "openai", model: "gpt-5.4-mini" },
-      results: [makeResult("c1", true, 100, 3), makeResult("c2", true, 120, 5)],
-      generatedAt: "2026-12-26T00:00:00.000Z"
-    })
+    const fullBaseline = makeReport([
+      makeResult("c1", true, 100, 3),
+      makeResult("c2", true, 120, 5)
+    ])
 
-    const filteredCurrent = buildEvalReport({
-      dryRun: false,
-      provider: "gemini",
-      model: "gemini-2.5-flash",
-      judge: { mode: "cross-provider", provider: "openai", model: "gpt-5.4-mini" },
-      results: [makeResult("c1", true, 95, 3)],
+    const filteredCurrent = makeReport([makeResult("c1", true, 95, 3)], {
       generatedAt: "2026-12-26T00:10:00.000Z"
     })
 
@@ -211,27 +205,16 @@ describe("buildEvalReport & diffAgainstBaseline", () => {
   })
 
   it("prints skipped baseline notice in console report when diff is absent", () => {
-    const report = buildEvalReport({
+    const report = makeReport([makeResult("c1", true, 10, 5)], {
       dryRun: true,
-      provider: "gemini",
-      model: "gemini-2.5-flash",
-      judge: { mode: "disabled", reason: "dry-run 離線模式" },
-      results: [makeResult("c1", true, 10, 5)],
-      generatedAt: "2026-12-26T00:00:00.000Z"
+      judge: { mode: "disabled", reason: "dry-run 離線模式" }
     })
     const formatted = formatConsoleReport(report, undefined, "尚未建立預設基準線")
     expect(formatted).toContain("Baseline Diff  : SKIPPED (尚未建立預設基準線)")
   })
 
   it("formats markdown report for passing, regressed, and skipped-baseline runs", () => {
-    const baseline = buildEvalReport({
-      dryRun: false,
-      provider: "gemini",
-      model: "gemini-2.5-flash",
-      judge: { mode: "cross-provider", provider: "openai", model: "gpt-5.4-mini" },
-      results: [makeResult("c1", true, 100, 5), makeResult("c2", true, 300, 4)],
-      generatedAt: "2026-12-26T00:00:00.000Z"
-    })
+    const baseline = makeReport([makeResult("c1", true, 100, 5), makeResult("c2", true, 300, 4)])
 
     const passingMd = formatMarkdownReport(baseline, undefined, "尚未建立預設基準線")
     expect(passingMd).toContain("### field-of-blooms-v2 LLM Eval (LIVE)")
@@ -239,12 +222,8 @@ describe("buildEvalReport & diffAgainstBaseline", () => {
     expect(passingMd).toContain("| `natural_warmth` | 4.5/5 |")
     expect(passingMd).toContain("**Baseline Diff**: SKIPPED — 尚未建立預設基準線")
 
-    const regressed = buildEvalReport({
-      dryRun: false,
-      provider: "gemini",
+    const regressed = makeReport([makeResult("c1", false, 90, 2), makeResult("c2", true, 120, 4)], {
       model: "gemini-2.5-flash-lite",
-      judge: { mode: "cross-provider", provider: "openai", model: "gpt-5.4-mini" },
-      results: [makeResult("c1", false, 90, 2), makeResult("c2", true, 120, 4)],
       generatedAt: "2026-12-26T00:10:00.000Z"
     })
     const diff = diffAgainstBaseline(regressed, baseline)
@@ -257,14 +236,7 @@ describe("buildEvalReport & diffAgainstBaseline", () => {
   })
 
   it("formats concise LINE private notifications for pass, regression with cap, and skipped baseline", () => {
-    const baseline = buildEvalReport({
-      dryRun: false,
-      provider: "gemini",
-      model: "gemini-2.5-flash",
-      judge: { mode: "cross-provider", provider: "openai", model: "gpt-5.4-mini" },
-      results: [makeResult("c1", true, 100, 5), makeResult("c2", true, 300, 4)],
-      generatedAt: "2026-12-26T00:00:00.000Z"
-    })
+    const baseline = makeReport([makeResult("c1", true, 100, 5), makeResult("c2", true, 300, 4)])
     const noRegDiff = diffAgainstBaseline(baseline, baseline)
     const passLine = formatLineNotification(baseline, noRegDiff)
     expect(passLine).toContain("✅ 小花田 LLM Eval 全數通過")
@@ -277,12 +249,8 @@ describe("buildEvalReport & diffAgainstBaseline", () => {
     const manyFailures = ["f1", "f2", "f3", "f4", "f5", "f6"].map((id) =>
       makeResult(id, false, 80, 2)
     )
-    const regressed = buildEvalReport({
-      dryRun: false,
-      provider: "gemini",
+    const regressed = makeReport([makeResult("c1", false, 90, 2), ...manyFailures], {
       model: "gemini-2.5-flash-lite",
-      judge: { mode: "cross-provider", provider: "openai", model: "gpt-5.4-mini" },
-      results: [makeResult("c1", false, 90, 2), ...manyFailures],
       generatedAt: "2026-12-26T00:10:00.000Z"
     })
     const regDiff = diffAgainstBaseline(regressed, baseline)

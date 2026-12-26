@@ -70,3 +70,42 @@ Executed Phase 1 of the Plan 1 codebase simplification to eliminate dead code, p
 ### 小朋友版
 
 我們幫小花田做了一次大掃除！把以前實驗做完就收起來的「音箱測試」、早就關掉不用的舊鬧鐘和重複通道，還有厚厚一大疊已經過時的舊日記，全部安心收進 Git 歷史檔案室裡。現在小花田的背包輕了好多，但它每天在 LINE 陪長輩聊天、唸經文、轉傳語音和考模擬考的本領全都還在，一點也沒有少！
+
+## 2026-12-26 — Plan 1 Phase 2 結構瘦身（真實 SQLite 測試替身、精簡開發依賴與 Eval 壓縮）
+
+### English
+
+Executed Phase 2 of Plan 1 to eliminate the fragile regex SQL simulator, trim heavyweight dev-only dependencies, and compact `evals/` & `test/evals/` without touching any `src/` production logic, `migrations/*.sql`, or `wrangler.toml*`:
+
+1. **Real `node:sqlite` Test Double (`test/testUtils/fakeD1.ts`)**:
+   - Replaced the 509-line regex `FakeD1` simulator with Node 22's built-in `DatabaseSync(":memory:")` executing all real `migrations/*.sql` sequentially and resetting seed rows before each test.
+   - Loaded `node:sqlite` via `createRequire(import.meta.url)("node:sqlite")` because Vitest 2 / Vite 5's static builtin list does not yet resolve `node:sqlite` directly.
+   - Added minimal ambient declarations in `test/testUtils/node-builtins.d.ts` (37 lines) instead of adding `@types/node` to `package.json`, keeping `tsconfig.json` and `package-lock.json` lean.
+   - Updated `test/domain/adminCommands.test.ts` to seed `households` row `id=1` and assert `households[0].ask_hour === 11`, as real SQLite exposed that the old regex `FakeD1` silently wrote to `config` when row `1` did not exist.
+2. **Trimmed Overweight `devDependencies` & Unused Hook Tooling**:
+   - Removed `@vitest/coverage-v8`, `sharp`, `husky`, and `lint-staged` from `package.json` (plus `test:coverage`, `prepare`, `lint-staged` config, `.husky/pre-commit`, and `vitest.config.ts` coverage settings), reducing `package-lock.json` from 5,341 to 3,482 lines (-95 packages).
+   - Switched `scripts/generate-richmenu-image.ts` to dynamic `import("sharp")` with an actionable on-demand hint (`npx --package=sharp tsx scripts/generate-richmenu-image.ts`), because `assets/richmenu-default.png` is pre-committed and rarely regenerated.
+3. **Behavior-Preserving Compaction of `evals/` & `test/evals/`**:
+   - Extracted shared helpers in `evals/graders.ts`, `evals/judge.ts`, `evals/report.ts`, `evals/run.ts`, `evals/cases.ts`, and `test/evals/{cli,graders,report}.test.ts` while preserving all 22 `EVAL_CASES`, Layer 1/2 grading rules, CLI flags, and `.github/workflows/eval.yml` contracts.
+4. **Footprint**:
+   - Tracked repository footprint went from **101 files / 19,101 lines** (`main` @ `eea498d`) to **101 files / 17,127 lines**, with all **25 test files / 254 tests** passing on real SQLite.
+
+### 中文版
+
+執行「方案 1 第二階段」結構瘦身，在不修改任何 `src/` 線上程式、`migrations/*.sql` 或 `wrangler.toml*` 的前提下，移除手寫 SQL 模擬器、精簡過重開發依賴並壓縮 `evals/` 重複樣板：
+
+1. **改用 Node 內建 `node:sqlite` 執行真實 Migration（取代 509 行 Regex 假資料庫）**：
+   - `test/testUtils/fakeD1.ts` 改用 Node 22 內建 `DatabaseSync(":memory:")` 依序載入真實 `migrations/*.sql`；因 Vitest 2 / Vite 5 靜態內建模組解析尚未收錄 `node:sqlite`，採 `createRequire(import.meta.url)("node:sqlite")` 動態載入。
+   - 新增 37 行的 `test/testUtils/node-builtins.d.ts` 最小型別宣告，**排除引入 `@types/node`** 以免再度膨脹 `package-lock.json`。
+   - 真實 SQLite 暴露出舊版 regex `FakeD1` 在缺少 `households` row `1` 時會誤寫 `config` 的假行為，已於 `test/domain/adminCommands.test.ts` 補齊 `fake.addHousehold({ id: 1 })` 並改為驗證 `households[0].ask_hour === 11`。
+2. **移除過重 `devDependencies` 與 Git Hook 樣板**：
+   - 自 `package.json` 移除 `@vitest/coverage-v8`、`sharp`、`husky`、`lint-staged`（含 `test:coverage`、`prepare`、`.husky/pre-commit` 與 `vitest.config.ts` coverage 設定），`package-lock.json` 由 5,341 行降至 3,482 行（移除 95 個套件）。
+   - `scripts/generate-richmenu-image.ts` 改為動態 `import("sharp")` 並在缺少套件時提示以 `npx --package=sharp tsx scripts/generate-richmenu-image.ts` 隨用隨跑。
+3. **無損壓縮 `evals/` 與 `test/evals/`**：
+   - 抽出共用格式化、驗證與測試輔助函式，完整保留全部 22 題 `EVAL_CASES`、Layer 1/2 評分規則、所有 CLI 參數與 `.github/workflows/eval.yml` 介面。
+4. **檔案規模變化**：
+   - 追蹤檔案總量自 `101 檔 / 19,101 行` 降為 `101 檔 / 17,127 行`，全數 **25 個測試檔 / 254 項單元測試** 皆在真實 SQLite 上通過。
+
+### 小朋友版
+
+這次我們幫小花田的「模擬考場」跟「工具箱」做瘦身！以前測試用的假資料庫是用文字規則硬拼出來的，現在直接換成電腦內建的真 SQLite 資料庫，連真實的建表說明書一起測試，更準也少了幾百行；工具箱裡平常根本用不到的圖片轉檔與自動檢查外掛也先清掉，讓專案安裝變得更輕巧，而且原本的 254 個小測驗和 22 題模擬考一題都沒少，全部綠燈通過！

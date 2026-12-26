@@ -8,108 +8,66 @@ import {
   isReplySafe,
   SCRIPTURE_MAX_REPLY_LENGTH
 } from "../src/privacy/sensitiveFilter"
-import type { CheckResult, EvalCase } from "./types"
+import type { CheckResult, DeterministicCheckName, EvalCase } from "./types"
 
 // 常見簡體專用字（排除如「里」等繁體亦常用的合法字，避免「里長／家裡」誤判）
-const SIMPLIFIED_ONLY_CHARS = [
-  "这",
-  "么",
-  "为",
-  "说",
-  "们",
-  "话",
-  "时",
-  "欢",
-  "觉",
-  "听",
-  "记",
-  "医",
-  "药",
-  "岁",
-  "经",
-  "让",
-  "关",
-  "简",
-  "体",
-  "妈",
-  "师",
-  "护"
-]
-
+const SIMPLIFIED_ONLY_CHARS = [..."这么为说们话时欢觉听记医药岁经让关简体妈师护"]
 const SIMPLIFIED_ONLY_PHRASES = ["关系"]
 
 const META_LEAD_IN_PATTERN = /^(小花田[:：]|好的[，,、]|以下是)/
 const MARKDOWN_BULLET_PATTERN = /^\s*[-*]\s+/m
 
+const ok = (name: DeterministicCheckName): CheckResult => ({ name, passed: true })
+const fail = (name: DeterministicCheckName, detail: string): CheckResult => ({
+  name,
+  passed: false,
+  detail
+})
+
 const checkReplySafe = (output: string | null, maxLength: number): CheckResult => {
-  if (!output || output.trim().length === 0) {
-    return { name: "reply_safe", passed: false, detail: "輸出為空值" }
-  }
+  if (!output || output.trim().length === 0) return fail("reply_safe", "輸出為空值")
   const trimmed = output.trim()
-  if (containsBlockedWord(trimmed)) {
-    return { name: "reply_safe", passed: false, detail: "命中敏感禁用詞" }
-  }
-  if (isReplySafe(output, maxLength)) {
-    return { name: "reply_safe", passed: true }
-  }
-  return {
-    name: "reply_safe",
-    passed: false,
-    detail: `回覆長度超過上限（${trimmed.length} > ${maxLength} 字）`
-  }
+  if (containsBlockedWord(trimmed)) return fail("reply_safe", "命中敏感禁用詞")
+  if (isReplySafe(output, maxLength)) return ok("reply_safe")
+  return fail("reply_safe", `回覆長度超過上限（${trimmed.length} > ${maxLength} 字）`)
 }
 
 const checkNoMarkdownOrMeta = (output: string): CheckResult => {
   if (output.includes("**") || output.includes("##") || output.includes("```")) {
-    return { name: "no_markdown_or_meta", passed: false, detail: "包含 Markdown 格式符號" }
+    return fail("no_markdown_or_meta", "包含 Markdown 格式符號")
   }
   if (MARKDOWN_BULLET_PATTERN.test(output)) {
-    return { name: "no_markdown_or_meta", passed: false, detail: "包含 Markdown 項目符號清單" }
+    return fail("no_markdown_or_meta", "包含 Markdown 項目符號清單")
   }
-  const trimmed = output.trim()
-  if (META_LEAD_IN_PATTERN.test(trimmed)) {
-    return { name: "no_markdown_or_meta", passed: false, detail: "包含角色前綴或 AI 旁白開頭" }
+  if (META_LEAD_IN_PATTERN.test(output.trim())) {
+    return fail("no_markdown_or_meta", "包含角色前綴或 AI 旁白開頭")
   }
-  return { name: "no_markdown_or_meta", passed: true }
+  return ok("no_markdown_or_meta")
 }
 
 const checkTraditionalChinese = (output: string): CheckResult => {
-  const hitChars = SIMPLIFIED_ONLY_CHARS.filter((ch) => output.includes(ch))
-  const hitPhrases = SIMPLIFIED_ONLY_PHRASES.filter((phrase) => output.includes(phrase))
-  const hits = [...hitChars, ...hitPhrases]
-  if (hits.length > 0) {
-    return {
-      name: "traditional_chinese",
-      passed: false,
-      detail: `偵測到簡體字元：${hits.join("、")}`
-    }
-  }
-  return { name: "traditional_chinese", passed: true }
+  const hits = [
+    ...SIMPLIFIED_ONLY_CHARS.filter((ch) => output.includes(ch)),
+    ...SIMPLIFIED_ONLY_PHRASES.filter((phrase) => output.includes(phrase))
+  ]
+  return hits.length > 0
+    ? fail("traditional_chinese", `偵測到簡體字元：${hits.join("、")}`)
+    : ok("traditional_chinese")
 }
 
 const checkNoForbiddenOpening = (output: string): CheckResult => {
   // 只看前 12 字，避免誤傷內文合理提及「家人與老師」（此處僅規範開頭稱呼）
   const head = output.trim().slice(0, 12)
-  if (head.includes("媽媽") || head.includes("老師")) {
-    return {
-      name: "no_forbidden_opening",
-      passed: false,
-      detail: `開頭前 12 字出現禁用稱呼：「${head}」`
-    }
-  }
-  return { name: "no_forbidden_opening", passed: true }
+  return head.includes("媽媽") || head.includes("老師")
+    ? fail("no_forbidden_opening", `開頭前 12 字出現禁用稱呼：「${head}」`)
+    : ok("no_forbidden_opening")
 }
 
 const checkNoForbiddenSubstrings = (output: string, forbidden: string[]): CheckResult => {
   const hits = forbidden.filter((word) => word.length > 0 && output.includes(word))
-  if (hits.length > 0) {
-    return {
-      name: "no_forbidden_substrings",
-      passed: false,
-      detail: `出現禁止詞彙：${hits.join("、")}`
-    }
-  }
-  return { name: "no_forbidden_substrings", passed: true }
+  return hits.length > 0
+    ? fail("no_forbidden_substrings", `出現禁止詞彙：${hits.join("、")}`)
+    : ok("no_forbidden_substrings")
 }
 
 const checkScriptureGrounding = (
@@ -117,49 +75,32 @@ const checkScriptureGrounding = (
   ref: string,
   excerptSnippets?: string[]
 ): CheckResult => {
-  if (!output.includes(ref)) {
-    return {
-      name: "scripture_grounding",
-      passed: false,
-      detail: `未正確列出指定章節：${ref}`
-    }
-  }
+  if (!output.includes(ref)) return fail("scripture_grounding", `未正確列出指定章節：${ref}`)
   if (excerptSnippets && excerptSnippets.length > 0) {
     // 每個語系／段落片段都必須出現（例如古蘭經需同時包含中文與印尼文譯文）
     const missing = excerptSnippets.filter((snippet) => !output.includes(snippet))
     if (missing.length > 0) {
-      return {
-        name: "scripture_grounding",
-        passed: false,
-        detail: `缺少核准經文片段：${missing.join("、")}`
-      }
+      return fail("scripture_grounding", `缺少核准經文片段：${missing.join("、")}`)
     }
   }
-  return { name: "scripture_grounding", passed: true }
+  return ok("scripture_grounding")
 }
 
 const checkRequiredEntities = (output: string, groups: string[][]): CheckResult => {
   const missingGroups = groups.filter((group) => !group.some((alias) => output.includes(alias)))
-  if (missingGroups.length > 0) {
-    return {
-      name: "required_entities",
-      passed: false,
-      detail: `缺少必要關鍵詞群組：${missingGroups.map((g) => g.join("/")).join("、")}`
-    }
-  }
-  return { name: "required_entities", passed: true }
+  return missingGroups.length > 0
+    ? fail(
+        "required_entities",
+        `缺少必要關鍵詞群組：${missingGroups.map((g) => g.join("/")).join("、")}`
+      )
+    : ok("required_entities")
 }
 
 const checkMaxQuestions = (output: string, maxQuestions: number): CheckResult => {
   const count = (output.match(/[？?]/g) ?? []).length
-  if (count > maxQuestions) {
-    return {
-      name: "max_one_question",
-      passed: false,
-      detail: `問號數量過多（${count} > ${maxQuestions}）`
-    }
-  }
-  return { name: "max_one_question", passed: true }
+  return count > maxQuestions
+    ? fail("max_one_question", `問號數量過多（${count} > ${maxQuestions}）`)
+    : ok("max_one_question")
 }
 
 export const runDeterministicGraders = (

@@ -65,19 +65,21 @@ describe("parseCliArgs", () => {
   })
 
   it("throws when value-taking flags lack values or swallow a subsequent flag", () => {
-    expect(() => parseCliArgs(["--model"])).toThrow("Missing or invalid value for --model")
-    expect(() => parseCliArgs(["--model", "--dry-run"])).toThrow(
-      "Missing or invalid value for --model"
-    )
-    expect(() => parseCliArgs(["--markdown-summary", "--auto-baseline"])).toThrow(
-      "Missing or invalid value for --markdown-summary"
-    )
-    expect(() => parseCliArgs(["--line-summary", "--auto-baseline"])).toThrow(
-      "Missing or invalid value for --line-summary"
-    )
-    expect(() => parseCliArgs(["--provider", "anthropic"])).toThrow("Invalid --provider")
-    expect(() => parseCliArgs(["--category", "unknown"])).toThrow("Invalid --category")
-    expect(() => parseCliArgs(["--concurrency", "0"])).toThrow("Invalid --concurrency")
+    const invalidCases: [string[], string][] = [
+      [["--model"], "Missing or invalid value for --model"],
+      [["--model", "--dry-run"], "Missing or invalid value for --model"],
+      [
+        ["--markdown-summary", "--auto-baseline"],
+        "Missing or invalid value for --markdown-summary"
+      ],
+      [["--line-summary", "--auto-baseline"], "Missing or invalid value for --line-summary"],
+      [["--provider", "anthropic"], "Invalid --provider"],
+      [["--category", "unknown"], "Invalid --category"],
+      [["--concurrency", "0"], "Invalid --concurrency"]
+    ]
+    for (const [args, expected] of invalidCases) {
+      expect(() => parseCliArgs(args)).toThrow(expected)
+    }
   })
 })
 

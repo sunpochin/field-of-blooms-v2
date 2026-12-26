@@ -42,92 +42,77 @@ const requireFlagValue = (flag: string, next: string | undefined): string => {
   return next
 }
 
+const VALUE_FLAGS = new Set([
+  "--provider",
+  "--model",
+  "--category",
+  "--case",
+  "--concurrency",
+  "--save",
+  "--baseline",
+  "--markdown-summary",
+  "--line-summary"
+])
+
 export const parseCliArgs = (argv: string[]): CliOptions => {
-  let dryRun = false
-  let provider: EvalProvider = "gemini"
+  const opts: CliOptions = {
+    dryRun: false,
+    provider: "gemini",
+    model: DEFAULT_MODEL_BY_PROVIDER.gemini,
+    noJudge: false,
+    concurrency: 3,
+    autoBaseline: false,
+    notifyTelegram: false
+  }
   let modelOverride: string | undefined
-  let category: EvalCategory | undefined
-  let caseId: string | undefined
-  let noJudge = false
-  let concurrency = 3
-  let savePath: string | undefined
-  let baselinePath: string | undefined
-  let autoBaseline = false
-  let markdownSummaryPath: string | undefined
-  let lineSummaryPath: string | undefined
-  let notifyTelegram = false
 
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]
-    const next = argv[i + 1]
+    const arg = argv[i]!
     if (arg === "--dry-run") {
-      dryRun = true
+      opts.dryRun = true
     } else if (arg === "--no-judge") {
-      noJudge = true
+      opts.noJudge = true
     } else if (arg === "--auto-baseline") {
-      autoBaseline = true
+      opts.autoBaseline = true
     } else if (arg === "--notify-telegram") {
-      notifyTelegram = true
-    } else if (arg === "--provider") {
-      const value = requireFlagValue(arg, next)
-      if (value !== "gemini" && value !== "openai") {
-        throw new Error(`Invalid --provider: ${value} (expected gemini or openai)`)
+      opts.notifyTelegram = true
+    } else if (VALUE_FLAGS.has(arg)) {
+      const value = requireFlagValue(arg, argv[++i])
+      if (arg === "--provider") {
+        if (value !== "gemini" && value !== "openai") {
+          throw new Error(`Invalid --provider: ${value} (expected gemini or openai)`)
+        }
+        opts.provider = value
+      } else if (arg === "--model") {
+        modelOverride = value
+      } else if (arg === "--category") {
+        if (!VALID_CATEGORIES.has(value as EvalCategory)) {
+          throw new Error(`Invalid --category: ${value}`)
+        }
+        opts.category = value as EvalCategory
+      } else if (arg === "--case") {
+        opts.caseId = value
+      } else if (arg === "--concurrency") {
+        const parsed = Number.parseInt(value, 10)
+        if (!Number.isFinite(parsed) || parsed < 1) {
+          throw new Error(`Invalid --concurrency: ${value}`)
+        }
+        opts.concurrency = parsed
+      } else if (arg === "--save") {
+        opts.savePath = value
+      } else if (arg === "--baseline") {
+        opts.baselinePath = value
+      } else if (arg === "--markdown-summary") {
+        opts.markdownSummaryPath = value
+      } else if (arg === "--line-summary") {
+        opts.lineSummaryPath = value
       }
-      provider = value
-      i++
-    } else if (arg === "--model") {
-      modelOverride = requireFlagValue(arg, next)
-      i++
-    } else if (arg === "--category") {
-      const value = requireFlagValue(arg, next)
-      if (!VALID_CATEGORIES.has(value as EvalCategory)) {
-        throw new Error(`Invalid --category: ${value}`)
-      }
-      category = value as EvalCategory
-      i++
-    } else if (arg === "--case") {
-      caseId = requireFlagValue(arg, next)
-      i++
-    } else if (arg === "--concurrency") {
-      const value = requireFlagValue(arg, next)
-      const parsed = Number.parseInt(value, 10)
-      if (!Number.isFinite(parsed) || parsed < 1) {
-        throw new Error(`Invalid --concurrency: ${value}`)
-      }
-      concurrency = parsed
-      i++
-    } else if (arg === "--save") {
-      savePath = requireFlagValue(arg, next)
-      i++
-    } else if (arg === "--baseline") {
-      baselinePath = requireFlagValue(arg, next)
-      i++
-    } else if (arg === "--markdown-summary") {
-      markdownSummaryPath = requireFlagValue(arg, next)
-      i++
-    } else if (arg === "--line-summary") {
-      lineSummaryPath = requireFlagValue(arg, next)
-      i++
     } else {
       throw new Error(`Unknown or incomplete argument: ${arg}`)
     }
   }
 
-  return {
-    dryRun,
-    provider,
-    model: modelOverride ?? DEFAULT_MODEL_BY_PROVIDER[provider],
-    category,
-    caseId,
-    noJudge,
-    concurrency,
-    savePath,
-    baselinePath,
-    autoBaseline,
-    markdownSummaryPath,
-    lineSummaryPath,
-    notifyTelegram
-  }
+  return { ...opts, model: modelOverride ?? DEFAULT_MODEL_BY_PROVIDER[opts.provider] }
 }
 
 export const resolveBaselineChoice = (

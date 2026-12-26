@@ -140,6 +140,13 @@ const isWithinDirectory = (targetPath: string, directoryPath: string): boolean =
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))
 }
 
+const writeTextFile = (rawPath: string, content: string, label: string): void => {
+  const fullPath = resolve(rawPath)
+  mkdirSync(dirname(fullPath), { recursive: true })
+  writeFileSync(fullPath, content, "utf8")
+  console.log(`Saved ${label} to ${fullPath}`)
+}
+
 const main = async (): Promise<void> => {
   loadLocalDevVars(resolve(".dev.vars"))
   const options = parseCliArgs(process.argv.slice(2))
@@ -227,24 +234,27 @@ const main = async (): Promise<void> => {
   console.log(formatConsoleReport(report, diff, baselineNote))
 
   if (options.markdownSummaryPath) {
-    const summaryFullPath = resolve(options.markdownSummaryPath)
-    mkdirSync(dirname(summaryFullPath), { recursive: true })
-    writeFileSync(summaryFullPath, `${formatMarkdownReport(report, diff, baselineNote)}\n`, "utf8")
-    console.log(`Saved markdown summary to ${summaryFullPath}`)
+    writeTextFile(
+      options.markdownSummaryPath,
+      `${formatMarkdownReport(report, diff, baselineNote)}\n`,
+      "markdown summary"
+    )
   }
 
   if (options.lineSummaryPath) {
-    const lineFullPath = resolve(options.lineSummaryPath)
-    mkdirSync(dirname(lineFullPath), { recursive: true })
-    writeFileSync(lineFullPath, `${formatLineNotification(report, diff, baselineNote)}\n`, "utf8")
-    console.log(`Saved LINE summary to ${lineFullPath}`)
+    writeTextFile(
+      options.lineSummaryPath,
+      `${formatLineNotification(report, diff, baselineNote)}\n`,
+      "LINE summary"
+    )
   }
 
   if (options.savePath) {
-    const fullPath = resolveSavePath(options.savePath)
-    mkdirSync(dirname(fullPath), { recursive: true })
-    writeFileSync(fullPath, `${JSON.stringify(report, null, 2)}\n`, "utf8")
-    console.log(`Saved report to ${fullPath}`)
+    writeTextFile(
+      resolveSavePath(options.savePath),
+      `${JSON.stringify(report, null, 2)}\n`,
+      "report"
+    )
   }
 
   if (options.notifyTelegram) {
