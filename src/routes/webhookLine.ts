@@ -68,7 +68,7 @@ webhookLineRoute.post("/webhook/line", async (c) => {
 
   const body = JSON.parse(rawBody) as LineWebhookBody
   const env = c.env
-  const waitUntil = c.executionCtx.waitUntil.bind(c.executionCtx)
+  const waitUntil = (p: Promise<unknown>) => c.executionCtx.waitUntil(p)
 
   for (const event of parseTextEvents(body)) {
     dispatchUserEvent(

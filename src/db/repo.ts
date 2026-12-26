@@ -275,8 +275,8 @@ export const resolveHouseholdSettings = (
           daytimeCheckInHours: [13, 19]
         }
   if (!raw) return defaults
-  const defined = Object.fromEntries(Object.entries(raw).filter(([, v]) => v !== undefined))
-  return { ...defaults, ...defined }
+  const sanitized = sanitizeHouseholdSettingsObject(raw as Record<string, unknown>)
+  return { ...defaults, ...sanitized }
 }
 
 const selectHousehold = <T>(db: D1Database, cols: string, householdId: number) =>
