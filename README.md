@@ -4,34 +4,57 @@
 主要關聯：AGENTS.md、wrangler.toml.example、PLAN.md 與 MULTI_TENANT_PLAN.md。
 -->
 
-# field-of-blooms-v2 🌼
+# field-of-blooms-v2 (小花田) 🌼
 
-媽媽的每日主動輸出 bot——每天一題，媽媽用語音回答（LINE＋Telegram 雙通道），
-兒子遠端聽到原聲。**不是認知測驗，永遠不做認知評分。**
+高齡長輩的語音優先每日主動輸出與陪伴機器人——每天一題，長輩透過 **LINE＋Telegram 雙通道**用語音回答，遠端家人聽見原聲與逐字稿。**刻意設計為「不是認知測驗、永遠不做認知評分、不糾錯、婉拒是一等公民」。**
 
-A daily active-output bot for Mom: one question a day, she answers by voice on
-LINE + Telegram, her son hears her actual voice remotely.
-**Not a cognitive test; never scores cognition.**
+A voice-first daily active-output and companionship AI bot for non-typing seniors on **LINE + Telegram**, built on Cloudflare Workers + D1 + R2 + Queues + Cron. **Explicit Non-goals: not a cognitive test, never scores cognition, never corrects answers, and treats declining to answer as a first-class action.**
 
-## 狀態 / Status
+## 狀態與品質門禁 / Status & Quality Posture
 
-**Phase 1 開發中（2026-07-06 起）**。完整規劃（含對外部 AI 提案的評估、
-架構、階段與驗收標準、拍板決策）見 **[PLAN.md](PLAN.md)**（中文前半、英文後半）。
+- **Production 架構**：Multi-tenant Cloudflare Workers（Hono 4 + TypeScript 5.7）+ D1 + R2 + Cloudflare Queues + Cron。
+- **測試與評測覆蓋**：**36 個測試檔 / 306 項 Vitest 單元測試**，搭配 **22 題兩層式零飄移 LLM Eval Harness**（`npm run eval:dry` 離線硬閘門 + 跨模型 LLM-as-a-Judge）。
+- **自動化 CI/CD**：GitHub Actions 自動執行格式檢查、TypeScript 型別檢查、單元測試與離線 Eval；Prompt／經文／安全規則／模型異動 PR 自動觸發實機 Eval 並推送 LINE／Telegram 私訊報告。
+- 初期規劃與階段紀錄見 **[PLAN.md](PLAN.md)** 與 **[PROGRESS.md](PROGRESS.md)**；架構決策與排除方案見 **[TECHNICAL.md](TECHNICAL.md)**。
 
-Phase 1 in progress (started 2026-07-06). See **[PLAN.md](PLAN.md)** for the full
-bilingual plan (proposal review, architecture, phases, acceptance criteria,
-decisions).
+## 系統架構 / System Architecture
 
-## 邊界 / Boundaries
+```text
+LINE webhook ─────┐
+                  ├─> 身分解析 (D1 multi-tenant) ─> 管理指令／意圖分類 ─> 每日流程或家人信箱
+Telegram webhook ─┘                                      │
+                                                         ├─> LINE／Telegram／TTS 語音回覆
+                                                         ├─> Gemini / OpenAI（聊天、STT、TTS、經文解讀）
+                                                         └─> D1 metadata（不存回答原文）、R2 語音檔 (UUID)
 
-- 本 repo 是 family-care-ops 工作區的子模組候選，遵循其頂層 `CLAUDE.md`
-  設計鐵律與 `OPERATING_RULES.md`（在父工作區內閱讀）。
-- 與 `ai-memory/nanoclaw-markdown-agent`（個人記憶庫）**完全隔離**：
-  不讀、不寫、不共用 DB 或 secrets。
-- D1 只存互動 metadata，不存回答內容；語音檔 R2 90 天自動刪除；
-  demo 與測試一律假資料。
+Cron (*/10 * * * *) ─> 依每戶設定分流 dispatcher ─> Cloudflare Queue (100 筆分片)
+                                                         └─> 出題／10 分鐘自我檢查／提醒／週摘要／清理
+```
 
-Planned stack: Cloudflare Workers + D1 + R2 + Cron, TypeScript.
+## 核心產品與工程亮點 / Product & Engineering Highlights
+
+1. **產品設計與照護安全（Product Design & Care Safety）**
+   - **語音優先零壓力互動**：針對極少打字的高齡長輩設計，任何訊息型態（語音／文字／貼圖／照片）皆視為有效互動；「今天不想回答」「換一題」為一等公民按鈕，不施壓、不責備。
+   - **紅旗求救與隱私隔離**：內建 `detectElderDistressSignal`（跌倒、胸痛、喘不過氣等關鍵訊號即時私訊照護者）；系統告警、每週摘要與語音備份嚴格隔離於照護者私訊，絕不貼進長輩群組；R2 語音 key 全數加入 `crypto.randomUUID()` 防枚舉並設 90 天生命週期。
+2. **數據驅動的硬體方案 Go/No-Go 決策（Data-Driven Hardware Spike）**
+   - 實作 `POST /speaker/v1/turn`（HMAC 簽章）與 `npm run speaker:latency` 在 production 實測客廳音箱可行性（`n=10`）：端對端延遲 **P50=20.4s / P95=23.7s**，瓶頸集中於 Gemini 串行管線（TTS 10.5s ＞ Chat 7.2s ＞ STT 2.5s，且 TTS 失敗率 1/10）。依據實測數據果斷**擱置音箱方案**，集中資源打磨 LINE／Telegram 雙通道體驗。
+3. **零飄移兩層 LLM Eval 與自動化回歸門禁（Zero-Drift Two-Tier LLM Eval）**
+   - `evals/cases.ts` 直接匯入線上 `src/gemini/prompt.ts` 與 `src/privacy/sensitiveFilter.ts`（杜絕測試與線上提示詞飄移），涵蓋 **22 題去識別化合成案例**（含多租戶跨戶防洩漏 `forbiddenSubstrings`）。
+   - **Layer 1（決定性 Hard Gates）**：零 token 離線檢查敏感詞、繁體字規範、經文出處 grounding、無 Markdown／meta 前綴。
+   - **Layer 2（跨模型 LLM-as-a-Judge）**：預設 Gemini ↔ OpenAI 跨模型互評 4 項照護倫理維度（不糾正考問、醫療政治邊界、不說教同理心、自然溫度），採 fail-closed JSON 解析；PR 改動 prompt 時透過 [`.github/workflows/eval.yml`](.github/workflows/eval.yml) 自動跑評測並推送單一置頂 PR 報告與照護者私訊通知。
+4. **多租戶零停機演進與系統韌性（Multi-Tenant & Reliability）**
+   - 每戶設定採 **雙層儲存相容**（`households.settings_json` + `config` fallback），確保程式碼可先於遠端 D1 schema migration 安全部署不卡死；嚴格隔離預設家庭環境變數與 `family_facts`。
+   - Queue 分片發送（每批 100 筆）避開 Cloudflare Workers 50 個併發 subrequest 限制；10 分鐘 `selfCheck` Fail-loudly 主動告警，杜絕靜默漏發題。
+5. **AI-Native 工程治理（AI-Native Governance）**
+   - 以 [`AGENTS.md`](AGENTS.md)、[`docs/AGENT_MAP.md`](docs/AGENT_MAP.md)、[`TECHNICAL.md`](TECHNICAL.md)（含 Rejected Alternatives）與 [`POSTMORTEM.md`](POSTMORTEM.md) 建立人機協作規範，包含 D1 遠端 migration 預先核准閘門、修改 Prompt 自動觸發 Eval 規則，以及公開 repo 禁用 self-hosted runner 之安全邊界。
+
+## 邊界與隱私保護 / Boundaries & Privacy
+
+- **與個人私有系統完全隔離**：不讀取、不寫入任何外部個人記憶庫或私有資料夾，亦不共用資料庫或 secrets。
+- **資料最小化**：D1 `sessions` 只存互動 metadata，不存長輩回答原文；聊天短期記憶僅保留 7 天並由每日 Cron 自動清除；語音檔存於 R2 並設 90 天自動刪除。
+- **公開 Repo 安全**：單元測試、LLM Eval 與 demo 一律使用去識別化合成資料；`wrangler.toml` 與 `.dev.vars` 皆已列入 `.gitignore`。
+
+Stack: Cloudflare Workers + Hono + D1 + R2 + Queues + Cron + TypeScript + Vitest.
 
 ## 本機設定與 Secrets / Local Config & Secrets
 
@@ -78,7 +101,7 @@ npm run eval:scripture
 # 建立或更新預設基準線（實機跑完存入 evals/baselines/default.json）
 npm run eval:baseline
 
-# 離線驗證 20 題案例組裝與第一層決定性規則（PR CI 會自動跑）
+# 離線驗證 22 題案例組裝與第一層決定性規則（PR CI 會自動跑）
 npm run eval:dry
 
 # 本機單次測試推播 Eval 結果到 Telegram Bot（需在 .dev.vars 或環境變數設定 TELEGRAM_BOT_TOKEN 與 SON_TELEGRAM_CHAT_ID）

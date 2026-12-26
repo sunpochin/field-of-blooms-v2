@@ -1,13 +1,19 @@
-# PLAN.md — field-of-blooms 整合規劃（媽媽的每日主動輸出 LINE Bot）
+<!--
+檔案用途：記錄 field-of-blooms 的初期產品規劃、反假設檢視、階段驗收與關鍵拍板決策（含中英文對照）。
+所在層：repository root；反映 Phase 0–1 規劃與後續多租戶／Eval 演進前的原始產品脈絡。
+主要關聯：README.md、PROGRESS.md、TECHNICAL.md。
+-->
+
+# PLAN.md — field-of-blooms 整合規劃（長輩每日主動輸出機器人）
 
 > 撰寫日期：2026-07-06。本文件整合了外部 AI（ChatGPT）三段提案的評估意見，
-> 並依 family-care-ops 的設計鐵律、DECISIONS.md 與實際家庭狀況修正成可執行版本。
+> 並依家庭照護作業設計原則與實際照護情境修正成可執行版本。
 > 格式依專案慣例：**中文在前半、英文在後半**。
 >
-> 關鍵前提（2026-07-06 與使用者確認）：
-> 1. 媽媽會用 LINE 但**幾乎不打字** → 語音優先。
-> 2. 腦動脈瘤手術**還沒開刀、等待中** → 術前只做輕量試跑。
-> 3. 本次產出為規劃文件，尚未動工寫程式。
+> 關鍵前提（2026-07-06 確認）：
+> 1. 長輩會用 LINE 但**幾乎不打字** → 語音優先。
+> 2. 長輩重大醫療排程／體力調整期間，初期先做輕量試跑（零壓力）。
+> 3. 本次產出為規劃文件，後續依階段逐步落地。
 
 ---
 
@@ -17,8 +23,8 @@
 看護 遞手機、媽媽用語音回答、兒子遠端聽到她的原聲。
 **這不是認知測驗，也永遠不做認知評分。**
 
-在 family-care-ops 產品地圖中的位置：屬 Track B（全人照護）精神——長期、
-質性、不做即時警報——但以獨立 repo 實作（理由見 §3）。
+在整體產品地圖中的位置：屬全人照護（Track B）精神——長期、
+質性、不做即時警報——並以獨立 repo 實作（理由見 §3）。
 
 **與北極星的誠實對帳**：這個模組不省看護時間，反而每天用掉 看護 約 1–2 分鐘、
 兒子每週約 20–30 分鐘。它服務的是另一個目標：延緩媽媽的認知退化、
@@ -33,12 +39,12 @@
 ChatGPT 的核心哲學是對的，而且與 FINGER 多領域介入等研究方向一致：
 改造生活而非出考題、給「老師」角色而非「病人」角色、看護 是每日執行者、
 你是系統設計者不是遠端教官、兩選一決策、電視後摘要、回憶照片重連結不糾錯、
-單一遺忘事件不等於退化（看趨勢與生活功能）、羞恥是頭號敵人（媽媽同時有
-憂鬱症，這點加倍成立）。第二篇「遠端可行性」的自我修正也對：
+單一遺忘事件不等於退化（看趨勢與生活功能）、羞恥是頭號敵人（長輩情緒較敏感、
+易因挫折產生羞恥感，這點加倍成立）。第二篇「遠端可行性」的自我修正也對：
 沒有在地觸發者，任何遠端方案都會變成「你一直提醒、媽媽一直說好、實際沒發生」。
 
 技術選型也大致合理：LINE（媽媽已在用）、Cloudflare Workers + TypeScript
-（與 `bahasa-tw-bot` production 同 stack，可沿用已驗證的簽章驗證／safeLog／
+（與既有 Cloudflare Workers LINE Bot 範式同 stack，可沿用已驗證的簽章驗證／safeLog／
 sendAlert／vitest 模式）、v1 不接 AI API（費用零、內容不外流、不會出現
 AI 擅自判定「疑似失智」——這條與本專案「不做 AI 健康建議／診斷」的
 不做清單完全一致）。費用主張已查證屬實：台灣 LINE OA 輕用量 0 元/月
@@ -58,30 +64,30 @@ bot 的追問與致謝不依賴理解內容（見 §4.3 盲追問設計）；媽
 **≤15 秒的固定動作**（遞手機＋一句話＋幫按語音鍵），配一頁印尼文 SOP
 （鐵律 1、2）。bot 在出題時同步通知 看護 的手機。
 
-**c. 時機沒有考慮手術。**
-術前等待期不適合推新習慣（媽媽焦慮、你的注意力在手術與血壓警報鏈上）。
-修正：術前只做 Phase 0–1 輕量試跑（每天一題、完全零壓力、不想答就算了），
-正式節奏與新功能等術後恢復穩定——與 D1「術後重新確認」的精神一致。
+**c. 時機沒有考慮長輩身體狀況與照護節奏。**
+敏感醫療或體力調整期間不適合強推新習慣（避免長輩焦慮、家人注意力也在優先照護事項上）。
+修正：初期只做 Phase 0–1 輕量試跑（每天一題、完全零壓力、不想答就算了），
+正式節奏與新功能等狀態恢復穩定後再逐步展開。
 
 **d. Fail loudly 完全缺席（違反鐵律 4）。**
 cron 沒發題是 silent failure：媽媽的習慣斷裂、你卻以為系統在跑。
 修正：出題後寫入 D1，10 分鐘後第二個 cron 自我檢查，未發送即向兒子
 推播固定分類的系統告警（沿用 `sendOpsAlert` 模式，不夾原始錯誤細節）。
 
-**e. 隱私設計太粗（違反 OPERATING_RULES §3 精神）。**
+**e. 隱私設計太粗（違反資料最小化精神）。**
 媽媽的語音與回答是敏感內容。修正：D1 只存 metadata（日期、題目類別、
 回答型態、時長、是否婉拒），**不存回答內容本身**；語音檔存 R2 並設
-90 天自動刪除；log 走 safeLog 模式不記內容；demo／截圖一律假資料（鐵律 6）。
+90 天自動刪除；log 走 safeLog 模式不記內容；demo／截圖一律假資料。
 
 **f. 「最近 7/30 天」統計要防止變成失智儀表板。**
 修正：統計只呈現**參與率**（完成幾天、婉拒幾次、語音平均時長），
 不做任何「認知表現」推論。參與率下降屬觀察級：進每週摘要，
-**不即時推播**（鐵律 3；Track B 不做即時警報是已定案決策 D6 的延伸）。
+**不即時推播**（延伸全人照護不做即時警報的原則）。
 
 **g. 它給的 ZIP 專案不沿用。**
-內容無法審查驗證（OPERATING_RULES §0 的精神：不裝沒讀過的外部程式碼），
-且其互動模型（打字問答）在前提 a 之下整個要改。按 `bahasa-tw-bot`
-的既有模式重寫，成本不高、可測試、與家裡 production 慣例一致。
+內容無法審查驗證（不裝沒讀過的外部程式碼），
+且其互動模型（打字問答）在前提 a 之下整個要改。按既有 Cloudflare Workers LINE Bot 範式
+重寫，成本不高、可測試、與現有線上慣例一致。
 
 **h. 小錯：媽媽端不需要印尼文。**
 鐵律 2 是「看護看到的一切」印尼文優先。媽媽端一律中文、短句、大字友善
@@ -89,32 +95,24 @@ cron 沒發題是 silent failure：媽媽的習慣斷裂、你卻以為系統在
 
 ---
 
-## 3. 與 ai-memory/nanoclaw 的關係：不要動它，獨立做在 field-of-blooms
+## 3. 與個人私有記憶庫的關係：完全隔離、獨立維護
 
-**結論：完全隔離。這個 bot 不讀、不寫 `ai-memory/nanoclaw-markdown-agent`。**
+**結論：完全隔離。這個 bot 不讀、不寫任何個人私有記憶庫（外部獨立系統）。**
 
 理由：
 
-1. **nanoclaw 是你的個人生活記憶庫**（CONTEXT.md 明載：混著你自己的
-   看診紀錄、工作筆記）。把它接進媽媽的 bot，等於把你的個資帶進
+1. **個人記憶庫包含照顧者自己的私密生活與醫療筆記**。把它接進媽媽的 bot，等於把照顧者個資帶進
    一條對外部署鏈（Cloudflare、LINE webhook），沒有任何功能上的必要——
-   bot 出題需要的是題庫，不是你的醫藥紀錄。
-2. **D9 已定案物理隔離原則**：媽媽相關資料獨立 vault／repo，
-   不與個人筆記混用，不靠過濾邏輯。同一邏輯反向也成立：
-   媽媽的互動系統也不該掛在你的個人記憶庫上。
-3. **單一職責**：nanoclaw 是「記憶／檢索」，field-of-blooms 是
+   bot 出題需要的是題庫，不是私密筆記。
+2. **物理隔離原則**：長輩互動系統與個人私有筆記各自獨立、不混用，
+   不靠事後過濾邏輯補救。
+3. **單一職責**：外部記憶庫負責個人記憶檢索，field-of-blooms 專注於
    「每日互動／介入」。耦合只會讓兩邊都難改。
 4. **部署自包含**：CF Workers 專案一個 repo 就能 deploy、測試、rollback。
 
 **未來可選的單向整合**（v1 不做）：每週參與摘要以 Markdown 匯出，
-若你想留長期紀錄，手動或用腳本放進 `care-records-vault`（Track B 媽媽
-專屬 vault）。只有檔案匯出，不共用資料庫、不共用 secrets。
-媽媽「參與意願的長期趨勢」本身就是 B1.2（憂鬱症質性觀察）想要的訊號之一。
-
-**對 family-care-ops 頂層文件的影響**（等你核可本規劃後才動）：
-CONTEXT.md 產品地圖加一列、ROADMAP 現況體檢補一條、
-若你確認「獨立 repo＋語音優先＋術後才正式上線」這三個方向，值得進 DECISIONS.md。
-之後再把 field-of-blooms 登記進 `.gitmodules`。
+若家屬想留長期紀錄，手動匯出留存於外部照護紀錄（Markdown 匯出）。只有檔案匯出，不共用資料庫、不共用 secrets。
+「參與意願的長期趨勢」本身就是非診斷性的質性觀察訊號之一。
 
 ---
 
@@ -128,7 +126,7 @@ CONTEXT.md 產品地圖加一列、ROADMAP 現況體檢補一條、
 | 兒子 | 中文 | **LINE＋Telegram 雙通道**收出題通知（人工備援觸發用）／媽媽語音轉送／admin 指令 | 看通知判斷是否致電提醒 30 秒＋聽語音 1–3 分鐘 |
 
 > 看護 不再是流程的一部分：她不需要看懂通知，也不負責任何觸發動作。
-> 媽媽端 Telegram 要到下週四（回診神經外科裝機）才會實際生效，之前僅
+> 媽媽端 Telegram 待協助長輩於手機完成安裝後實際生效，之前僅
 > LINE 可用真實環境測試。
 
 ### 4.2 每日流程
@@ -171,40 +169,40 @@ CONTEXT.md 產品地圖加一列、ROADMAP 現況體檢補一條、
 
 規則：同題 45 天內不重複；起始題庫 ≥60 題進 D1 seed；
 **刻意不出**定向測驗題（今天星期幾、妳記不記得、豆漿有什麼營養）。
-Phase 2 可加「家庭事實」靜態設定檔（孫子名字、她教過的科目）做輕度個人化——
-是 repo 裡的一個 YAML，不是接 nanoclaw。
+Phase 2 可加「家庭事實」靜態設定檔（依各戶需求設定）做輕度個人化——
+存於 repo 外部或隔離資料表，不接個人私有記憶庫。
 
 ### 4.5 Admin 指令（兒子專用，userId 白名單）
 
-`狀態`｜`立即出題`｜`跳過今天`（回診日用）｜`暫停`／`恢復`｜
+`狀態`｜`立即出題`｜`跳過今天`（外出或就醫日跳過）｜`暫停`／`恢復`｜
 `出題時間 HH`／`提醒時間 HH`｜`最近7天`／`最近30天`（只有參與統計）
 
 ### 4.6 本 repo 的不做清單
 
 - 不做認知評分、答對率、AI 判讀「疑似退化」。
 - 不做即時「媽媽今天沒回答」推播——觀察級只進週摘要。
-- 不接你的個人記憶庫（nanoclaw）。
+- 不接任何個人私有記憶庫（外部獨立系統）。
 - 不在 v1 接任何 AI API。
 - 不做 web app／native app——媽媽在 LINE，就去 LINE。
-- 不拿媽媽真實語音／對話做 demo 或測試 fixture（鐵律 6）。
+- 不拿媽媽真實語音／對話做 demo 或測試 fixture。
 
 ---
 
 ## 5. 技術架構
 
-**Stack**：Cloudflare Workers + D1 + R2 + Cron Triggers，全 TypeScript（D11），
+**Stack**：Cloudflare Workers + D1 + R2 + Cron Triggers，全 TypeScript，
 webhook 簽章驗證（`x-line-signature`）、safeLog、sendOpsAlert、vitest
-全部沿用 `bahasa-tw-bot` 已驗證的模式。
+全部沿用既有 Cloudflare Workers LINE Bot 範式已驗證的模式。
 
-**LINE channel**：**新開一個 OA**（輕用量 0 元），不與血壓 bot 或翻譯 bot
-共用——警報通道和聊天通道混在一起違反鐵律 3 的精神，而且各自的
+**LINE channel**：**新開一個 OA**（輕用量 0 元），不與其他系統共用——
+警報通道和聊天通道混在一起容易互相干擾，而且各自的
 配額與 secrets 分開比較乾淨。
 
 **Telegram bot**：與媽媽端、兒子端都同時上線（2026-07-06 拍板，見 §7.3），
-沿用 `blood-pressure-tracker/worker` 的 `TELEGRAM_BOT_TOKEN` push 前例，
+參考既有的 Telegram push 模式，
 但本專案需要**雙向**（媽媽用語音回答），故另建 webhook（`X-Telegram-Bot-Api-Secret-Token`
-驗證）＋ `getFile` 下載語音，而非血壓 bot 那種單向 push-only 用法。
-媽媽的 Telegram 要下週四才會裝機，故 Phase 1 開發期間 Telegram 端只能
+驗證）＋ `getFile` 下載語音，而非單向 push-only 用法。
+媽媽的 Telegram 需待協助長輩於手機完成安裝後啟用，故 Phase 1 開發期間 Telegram 端只能
 用開發者自己的 chat id 測試，正式對媽媽生效需等裝機後再次確認。
 
 **語音轉送流程**（本專案唯一比較特殊的工程點）：
@@ -262,9 +260,9 @@ Telegram 免費無上限不計入）：出題 30＋提醒 ~10＋語音轉送 ~30
   「我做了一個小幫手『小花田』，想請妳每天陪它聊聊天、教教中文。」
   ——角色是老師，不是病人。
 - 掃描 15–20 張老照片備用（Phase 2 照片題）。
-- 下週四回診神經外科時，順手在媽媽手機裝上 Telegram（§7.3 的前置條件）。
+- 待協助長輩於手機完成安裝 Telegram（§7.3 的前置條件）。
 
-### Phase 1 — MVP bot（術前輕量試跑；估 2–3 個工作 session）
+### Phase 1 — MVP bot（敏感健康調整期先做輕量試跑；估 2–3 個工作 session）
 範圍：每日一題（LINE＋Telegram 雙通道同時發送）＋語音優先回答＋盲追問＋
 轉送兒子（雙通道）＋19:00 單次提醒＋「今天不想回答」＋admin 基本指令＋
 fail-loudly self-check。出題通知同時發給兒子，取代原本 看護 的觸發角色
@@ -272,18 +270,17 @@ fail-loudly self-check。出題通知同時發給兒子，取代原本 看護 �
 **驗收**：(a) 用你自己的 LINE 與 Telegram id 完整走過假資料流程（比照警報鏈
 驗證慣例，不打擾媽媽）；(b) 拔掉出題 cron 模擬故障，告警確實送達你的
 LINE 與 Telegram 兩邊；(c) 語音轉送在 60 秒內到你手機（兩個通道都要到）；
-(d) tsc + vitest 全綠。媽媽端 Telegram 因下週四才裝機，正式對她本人生效
-需裝機後再驗一次。
+(d) tsc + vitest 全綠。媽媽端 Telegram 需待完成實機安裝後再驗一次。
 
-### Phase 2 — 術後恢復穩定才開（由你判斷時機）
+### Phase 2 — 節奏穩定後展開（由照護者判斷時機）
 照片題（R2 存照片，「這張是在哪裡？誰在旁邊？」）、教學題與 看護 閉環
 （隔天由 看護 說給媽媽聽）、週摘要、家庭事實 YAML 個人化、題庫擴充指令。
 
 ### Phase 3 — 跑滿 6–8 週且參與率及格才考慮
-語音轉文字摘要（可選，隱私要再議——bahasa-tw-bot 已有 Gemini 音訊前例
-可參考，但媽媽的內容是否送第三方模型由你拍板）、週摘要匯出
-`care-records-vault`、樂齡課程行事曆提醒（高醫共照中心轉介等在地資源
-屬營運面，先由你電話確認，不寫進程式）。
+語音轉文字摘要（可選，隱私要再議——既有 Cloudflare Workers LINE Bot 範式已有 Gemini 音訊前例
+可參考，但媽媽的內容是否送第三方模型由照護者拍板）、週摘要匯出至
+外部照護紀錄（Markdown 匯出）、樂齡課程行事曆提醒（在地長照與社區共照資源
+屬營運面，先由照護者電話確認，不寫進程式）。
 
 ### 成功指標（8 週試跑）
 - 參與 ≥4/7 天（含婉拒後隔天回來，婉拒不算失敗）。
@@ -314,8 +311,8 @@ LINE 與 Telegram 兩邊；(c) 語音轉送在 60 秒內到你手機（兩個通
    - §2.2(b)、§4 的 看護 相關敘述維持作為歷史分析紀錄，不刪除，
      但目前實作以本節為準。
 3. **媽媽端與兒子端都採 LINE＋Telegram 雙通道，一次到位**（不是先做一邊）。
-   背景：媽媽的 Telegram 預計**下週四**（使用者帶她回診神經外科時）才會
-   實際裝上手機；在那之前，媽媽端 Telegram 只能用假資料／自己的帳號測試，
+   背景：媽媽的 Telegram 需待協助長輩於手機完成安裝後才會
+   實際啟用；在那之前，媽媽端 Telegram 只能用假資料／自己的帳號測試，
    無法用媽媽本人實測。兒子端的告警、出題通知、語音轉送，兩個通道都要收到。
 4. **Phase 0 開場說法**：使用者本人親自跟媽媽講，不假手他人。
 5. **接入 Gemini 成為聊天夥伴（B＋C 方案，2026-07-06 晚間拍板，推翻 §2.1／§4.6
@@ -343,9 +340,9 @@ LINE 與 Telegram 兩邊；(c) 語音轉送在 60 秒內到你手機（兩個通
 # PLAN.md — field-of-blooms Integrated Plan (English)
 
 > Written 2026-07-06. Reviews an external AI's (ChatGPT) three-part proposal and
-> reshapes it into an executable plan per family-care-ops iron rules and DECISIONS.md.
+> reshapes it into an executable plan aligned with family caregiving iron rules.
 > Confirmed premises: Mom uses LINE but **rarely types** (voice-first);
-> aneurysm surgery is **pending** (pre-op = light pilot only); deliverable = plan doc only.
+> during sensitive health/recovery periods, start with a low-pressure light pilot; deliverable = plan doc only.
 
 ## 1. One-line positioning
 
@@ -353,7 +350,7 @@ Give Mom one small daily moment of active output — recall, choose, express —
 the bot asks, 看護 hands over the phone, Mom answers by voice, and her son hears her
 actual voice remotely. **Not a cognitive test; never scores cognition.**
 
-Fits Track B in spirit (long-term, qualitative, no real-time alerts) but lives in its
+Fits holistic care in spirit (long-term, qualitative, no real-time alerts) but lives in its
 own repo. Honest north-star accounting: this module *costs* ~1–2 min/day of the caregiver's
 time and ~30 min/week of the son's; it serves a different goal (slowing cognitive
 decline, meaningful connection), and that trade-off is accepted deliberately.
@@ -363,10 +360,10 @@ decline, meaningful connection), and that trade-off is accepted deliberately.
 **Adopted as-is (into the ops playbook, not code)**: redesign daily life instead of
 quizzing; "teacher" role, not "patient"; 看護 as daily executor, son as system
 designer; two-option decisions; TV-summary prompts; reminiscence for connection, not
-accuracy; judge trends not single lapses; shame is the enemy (doubly so given her
-depression). Its remote-feasibility self-correction is also right: without an on-site
+accuracy; judge trends not single lapses; shame is the enemy (doubly so when a senior
+is emotionally sensitive to frustration). Its remote-feasibility self-correction is also right: without an on-site
 trigger, remote plans decay into nagging. Tech direction is sound: LINE,
-Cloudflare Workers + TypeScript (same stack as production `bahasa-tw-bot`),
+Cloudflare Workers + TypeScript (same stack as our proven Cloudflare Workers LINE Bot pattern),
 rule-based with no AI API in v1. Cost claim verified 2026-07-06: Taiwan LINE OA
 light plan = NT$0/month with 200 free push messages; Reply API is free.
 
@@ -378,35 +375,32 @@ light plan = NT$0/month with 200 free push messages; Reply API is free.
 - **(b) "看護 needs zero involvement" is fantasy** and contradicts the proposal's own
   remote analysis. 看護 is the trigger: a ≤15-second fixed action (hand phone, one
   invitation sentence, help press record) with a one-page Bahasa Indonesia SOP.
-- **(c) Timing ignores the surgery.** Pre-op: Phases 0–1 only, zero pressure.
-  Full cadence and new features wait for stable post-op recovery (mirrors D1).
-- **(d) No fail-loudly (violates iron rule 4).** Add a self-check cron 10 minutes
+- **(c) Timing ignores health/recovery periods.** Sensitive health/recovery periods: Phases 0–1 only, zero pressure.
+  Full cadence and new features wait for stable recovery.
+- **(d) No fail-loudly.** Add a self-check cron 10 minutes
   after send time; missing send → categorized ops alert to the son (sendOpsAlert
   pattern, no raw error details).
 - **(e) Privacy too loose.** D1 stores metadata only (date, category, answer type,
   duration, declined) — never content. Voice files in R2 with 90-day auto-delete.
-  safeLog everywhere. Fake data for demos/fixtures (iron rule 6).
+  safeLog everywhere. Fake data for demos/fixtures.
 - **(f) Stats must not become a dementia dashboard.** Only participation metrics;
   declining participation is observation-grade → weekly digest, never a real-time
-  push (iron rule 3; extends the frozen "Track B does no real-time alerts" decision).
-- **(g) Discard the shipped ZIP.** Unauditable third-party code (OPERATING_RULES §0
-  spirit) and its typing-based interaction model is invalidated by (a). Rewrite on
-  the proven `bahasa-tw-bot` patterns.
-- **(h) Minor: Mom's UI is Chinese**, short lines (≤3), keywords first (right-eye
-  blindness). Bahasa-first applies to caregiver-facing surfaces only.
+  push (holistic care does no real-time alerts).
+- **(g) Discard the shipped ZIP.** Unauditable third-party code
+  and its typing-based interaction model is invalidated by (a). Rewrite on
+  our proven Cloudflare Workers LINE Bot patterns.
+- **(h) Minor: Mom's UI is Chinese**, short lines (≤3), keywords first (visual accessibility for seniors). Bahasa-first applies to caregiver-facing surfaces only.
 
-## 3. Relationship to ai-memory/nanoclaw: full isolation
+## 3. Relationship to personal memory vault: full isolation
 
-**This bot never reads or writes `ai-memory/nanoclaw-markdown-agent`.** That vault is
-the son's personal life memory (his own medical notes included — per CONTEXT.md);
-wiring it into Mom's bot would drag his personal data into an externally-deployed
-chain for zero functional gain. D9 already established physical isolation for Mom's
-data; the same logic applies in reverse. Single responsibility: nanoclaw = memory and
+**This bot never reads or writes any personal memory vault (external private system).** That vault is
+the caregiver's private life memory (personal medical notes included);
+wiring it into Mom's bot would drag private data into an externally-deployed
+chain for zero functional gain. Physical isolation applies in both directions.
+Single responsibility: personal vault = memory and
 retrieval; field-of-blooms = daily interaction. Optional future one-way integration
-only: weekly participation digest exported as Markdown into `care-records-vault`
-(a natural qualitative signal for B1.2) — file export only, no shared DB or secrets.
-Top-level docs (CONTEXT product map, ROADMAP, DECISIONS entry, `.gitmodules`
-registration) get updated only after the user approves this plan.
+only: weekly participation digest exported as Markdown into external care notes
+(qualitative engagement observation, non-diagnostic) — file export only, no shared DB or secrets.
 
 ## 4. Product design (v1)
 
@@ -427,25 +421,25 @@ Politics are never debated — everything is forwarded verbatim.
 
 Question bank: 5 categories (choose / recall / express / reminisce / teach-caregiver),
 two-option questions dominant, ≥60 seed prompts, 45-day no-repeat, zero orientation
-test questions ("what day is it"). Phase 2 adds a static family-facts YAML for light
-personalization — a repo file, not nanoclaw.
+test questions ("what day is it"). Phase 2 adds per-household family facts for light
+personalization — stored externally/in D1, not a personal memory vault.
 
 Admin commands: `狀態`, `立即出題`, `跳過今天`, `暫停`/`恢復`, `出題時間 HH`,
 `提醒時間 HH`, `最近7天`/`最近30天` (participation only).
 
 Repo-level do-not-do list: no cognition scoring; no real-time "she didn't answer"
-push; no nanoclaw coupling; no AI API in v1; no web/native app; no real voice/data
+push; no personal-vault coupling; no AI API in v1; no web/native app; no real voice/data
 in demos or fixtures.
 
 ## 5. Architecture
 
-Cloudflare Workers + D1 + R2 + Cron, all TypeScript (D11). Signature verification,
-safeLog, sendOpsAlert, vitest — all reused from `bahasa-tw-bot`. **New dedicated
+Cloudflare Workers + D1 + R2 + Cron, all TypeScript. Signature verification,
+safeLog, sendOpsAlert, vitest — all reused from proven Cloudflare Workers LINE Bot patterns. **New dedicated
 LINE OA** (free light plan); never share the alert channel. **Telegram bot ships
 alongside LINE from day one** (both Mom and son) — bidirectional, unlike
-`blood-pressure-tracker`'s push-only Telegram worker; needs its own webhook
+push-only Telegram workers; needs its own webhook
 (`X-Telegram-Bot-Api-Secret-Token`) and `getFile` download for voice. Mom's
-Telegram won't be installed until next Thursday, so pre-install testing on her
+Telegram starts after on-site setup on her phone, so initial testing on her
 channel is fake-data only. Voice forwarding: webhook (LINE messageId+duration /
 Telegram voice file_id+duration) → fetch content → store in R2
 (`voice/YYYY-MM-DD-n.{m4a,ogg}`, 90-day lifecycle) → push audio to son on **both**
@@ -469,17 +463,16 @@ signature, quota accounting.
   training"); ~~Bahasa SOP for看護~~ **cancelled, 看護 is out of the flow** (§7.2);
   the son's own framing speech to Mom, delivered by him personally ("I built a
   little helper, 小花田 — could you chat with it and teach it Chinese every day?");
-  scan 15–20 old photos; install Telegram on Mom's phone next Thursday
-  (neurosurgery follow-up).
-- **Phase 1 (pre-op light pilot, ~2–3 work sessions)**: daily question sent on
+  scan 15–20 old photos; install Telegram on Mom's phone during on-site setup.
+- **Phase 1 (light pilot during sensitive period, ~2–3 work sessions)**: daily question sent on
   **both LINE and Telegram**, voice-first answers, blind follow-up, forwarding to
   son (both channels), single reminder, decline button, core admin commands,
   fail-loudly self-check. The "question sent" notification also goes to the son,
   replacing the caregiver's old trigger role. Acceptance: full fake-data run against the
   son's own LINE and Telegram ids; simulated cron failure alerts him on both;
   voice forwarded within 60 s on both channels; tsc + vitest green. Mom's Telegram
-  side needs a second real-world check after next Thursday's install.
-- **Phase 2 (post-op, user decides when)**: photo prompts, teach-caregiver loop, weekly
+  side needs a second real-world check after on-site setup.
+- **Phase 2 (when cadence is stable, user decides when)**: photo prompts, teach-caregiver loop, weekly
   digest, family-facts YAML, bank-expansion commands.
 - **Phase 3 (only after 6–8 weeks of adequate participation)**: optional voice
   transcription (privacy decision reserved for the user), vault export, senior-class
@@ -505,9 +498,8 @@ passive days to one small active moment of recall, choice, and expression per da
    needed again. Consequences: Phase 0 no longer needs a 看護 SOP page; the
    architecture drops `CAREGIVER_USER_ID` and the Bahasa notification path.
 3. **Both Mom's and the son's channels ship as LINE + Telegram from day one**
-   (not sequential). Mom's Telegram won't be installed on her phone until next
-   Thursday (neurosurgery follow-up), so pre-install testing on her channel is
-   fake-data only.
+   (not sequential). Mom's Telegram won't be active on her phone until on-site setup,
+   so pre-install testing on her channel is fake-data only.
 4. **Phase 0 framing speech**: delivered by the son himself, no intermediary.
 5. **Gemini chat companion (B+C, decided the evening of 2026-07-06; supersedes
    the "no AI API in v1" rule in §2.1/§4.6)**. The user's rationale: he cannot

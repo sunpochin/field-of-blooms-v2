@@ -118,7 +118,7 @@ export const handleAdminCommand = async (
   if (trimmed === "週摘要匯出") {
     const sinceDate = daysAgoDateStr(7)
     const throughDate = todayDateStr()
-    // 匯出給 care-records-vault 的內容只保留參與 metadata，不碰聊天或逐字稿。
+    // 匯出給外部照護筆記的內容只保留參與 metadata，不碰聊天或逐字稿。
     return formatWeeklyDigestMarkdown(
       await repo.getParticipationStats(db, sinceDate, householdId),
       sinceDate,

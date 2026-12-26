@@ -118,7 +118,7 @@ describe("handleAdminCommand", () => {
     vi.useRealTimers()
   })
 
-  it("週摘要匯出 returns care-records-vault-safe Markdown without conversation content", async () => {
+  it("週摘要匯出 returns privacy-safe Markdown without conversation content", async () => {
     const prompt = fake.addPrompt({ text_zh: "题目" })
     const sessionId = await repo.createSession(asD1(fake), "2026-07-06", prompt.id)
     await repo.recordAnswer(asD1(fake), sessionId, "line", "voice", 30)

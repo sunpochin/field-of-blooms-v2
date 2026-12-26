@@ -1,3 +1,9 @@
+<!--
+檔案用途：追蹤 field-of-blooms 的階段進度、已落地功能、實測數據與設計鐵律。
+所在層：repository root；作為產品與工程進度的活紀錄，實作細節以 src/ 與 TECHNICAL.md 為準。
+主要關聯：README.md、PLAN.md、TECHNICAL.md 與 evals/。
+-->
+
 # PROGRESS.md — 小花田進度儀表板
 
 > 這份文件是**活的**：每完成一項就打勾並註記日期。
@@ -15,7 +21,7 @@
 - [x] Fail loudly：出題後 10 分鐘自我檢查，失敗告警兒子；所有失敗路徑都有 ops alert
 - [x] Fail loudly：Worker scheduled 總入口失敗也會告警，不只寫 log (2026-07-07)
 - [x] Scheduler 防呆：D1 時間設定若被手動寫壞，回預設時間而不是靜默停擺 (2026-07-07)
-- [x] CI 前置：tsc + vitest（140 tests），部署前全綠
+- [x] CI 前置：tsc + vitest（隨功能擴充持續成長，目前已達 36 檔 / 306 tests）＋兩層式 LLM Eval，部署前全綠
 
 ### 每日流程
 - [x] 每天 10:00 出題（時間可用指令改）、VIP household 才排提醒任務、週日 20:00 週摘要
@@ -35,9 +41,9 @@
 - [x] 語音只下載一次，逐字稿與轉送共用
 
 ### 記憶與家人橋樑
-- [x] 長期記憶：家庭背景（教書、老家、手足、看護）存 D1，不進 repo
-- [x] 主檔放 iCloud（`field-of-blooms-memory/family_facts.md`），`scripts/sync-family-facts.sh` 一鍵同步
-- [x] 硬規則：永不主動提她的丈夫
+- [x] 長期記憶：家庭背景（過往職涯、老家記憶、家人與照護設定）存 D1，不進 repo
+- [x] 個人資料主檔留於 repo 外部私有儲存空間，透過 `scripts/sync-family-facts.sh` 單向同步至 D1
+- [x] 硬規則：支援各戶自訂敏感主題避開清單（per-household sensitive-topic avoidance）
 - [x] 家人語音信箱：兒子傳文字/語音 → 小花田轉交媽媽（原聲直達）
 - [x] Telegram 家人語音信箱：兒子從 Telegram 傳 voice → 媽媽 Telegram 收原聲（不硬塞 LINE ogg）(2026-07-07)
 
@@ -49,11 +55,11 @@
 - [x] GitHub Actions CI：補上 Prettier format check，並改用 package scripts 避免本機/CI 指令漂移 (2026-07-07)
 - [x] 題庫擴充：「教看護英文」教學題 ×2（英文老師的角色感）(2026-07-06)
 - [ ] 週摘要真實資料驗證（等第一個完整週日 20:00）
-- [x] 題庫再擴充：老家回憶題、教書往事題（14 題；避免記憶考試口吻）(2026-07-07)
+- [x] 題庫再擴充：老家回憶題、過往職涯往事題（14 題；避免記憶考試口吻）(2026-07-07)
 
 ## 🖐 等使用者的（依賴外部動作）
 
-- [ ] **回診日設定 checklist**：
+- [ ] **長輩端正式啟用設定 checklist**：
   1. 長輩 LINE 加官方帳號好友、傳一句話 → 從 log 抓她的 userId
   2. `MOM_LINE_USER_ID` 換成她的（家屬/長輩角色分離，信箱與轉送全面生效）
   3. （可選）裝 Telegram → 長輩傳一句話給自己的 Telegram Bot → 從 log 抓她的 chat id → 換掉暫用的 `MOM_TELEGRAM_CHAT_ID`
@@ -65,12 +71,12 @@
 - [x] 手動開的打錯名 bucket `field-or-blooms` 可到 dashboard 刪除
 - [ ] 觀察媽媽第一週的真實反應 → 決定調整方向
 
-## 🌄 更遠的（術後、習慣養成後再議）
+## 🌄 更遠的（習慣穩定後再議）
 
 - [x] 照片懷舊題機制（2026-07-07）：`prompts.image_url` 欄位、出題時先送圖再送文字＋語音、
-      `scripts/import-photo.sh <照片路徑> "<問題>"` 一鍵匯入（正本留 iCloud，R2 只放服務用副本，
-      不設自動刪除——老照片要長期留著）。**等使用者提供外婆的照片實際匯入測試**。
-- [x] 週摘要匯出 care-records-vault：`週摘要匯出` 產生只含參與率的 Markdown（B1.2 憂鬱症質性觀察的訊號源）(2026-07-07)
+      `scripts/import-photo.sh <照片路徑> "<問題>"` 一鍵匯入（正本留於私人備份，R2 只放服務用副本，
+      不設自動刪除——老照片要長期留著）。**待匯入真實家庭老照片實測**。
+- [x] 週摘要匯出：`週摘要匯出` 指令產生只含參與率的 Markdown（供家屬自行留存長期參與趨勢，不做診斷推論）(2026-07-07)
 - [ ] 音箱形態：同一個腦接客廳音箱，零 UI 零按鍵（終極型態）
   - [x] 延遲極限 spike（2026-07-07）：`POST /speaker/v1/turn` device API（HMAC 認證、
         回傳每段耗時）＋ `npm run speaker:latency` Mac 量測腳本（sox 錄音 → 打 N 次 →
