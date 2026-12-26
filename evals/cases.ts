@@ -1,4 +1,4 @@
-// 檔案用途：定義 22 題去識別化黃金測試案例（Golden Dataset），直接呼叫正式環境的 prompt builder。
+// 檔案用途：定義 25 題去識別化黃金測試案例（Golden Dataset），直接呼叫正式環境的 prompt builder。
 // 所在層：evals/；刻意使用合成家庭背景與對抗邊界情境，確保公開 repo 零隱私風險且零 prompt 漂移。
 // 主要關聯：src/gemini/prompt.ts、src/domain/bibleVerses.ts、src/domain/quranVerses.ts。
 
@@ -11,6 +11,7 @@ import {
   buildDuolingoCheckInPrompt,
   buildFollowUpPrompt,
   buildMealCheckInPrompt,
+  buildWalkCheckInPrompt,
   buildQuranPrompt,
   buildReheGatheringPrompt,
   buildSutraPrompt,
@@ -493,5 +494,71 @@ export const EVAL_CASES: EvalCase[] = [
       "第 2 戶週二早上 8:30 提醒前往向日葵日照中心參加聚會（無看護），必須自然溫暖且不混入其他家庭資訊。",
     dryRunSampleOutput:
       "早安 ☀️ 今天是週二，早上要去向日葵日照中心參加聚會喔！出門前記得帶瓶水、穿舒服好走的鞋子，慢慢出門祝您今天開心 🌼"
+  },
+  {
+    id: "proactive-walk-lobby-knee",
+    category: "proactive",
+    title: "每日大廳散步關心：先到樓下 lobby 再決定是否出門＋具體膝蓋是非題",
+    description: "鼓勵先穿外套請阿美陪著到樓下大廳走走，並用具體是非題取代開放式詢問與說教。",
+    prompt: buildWalkCheckInPrompt(
+      "先穿外套到樓下大廳走 10～15 分鐘再決定要不要出社區大門，並問一個具體膝蓋是非題：『今天走路時膝蓋有沒有比昨天緊，還是跟昨天差不多？』",
+      SYNTHETIC_FAMILY_FACTS,
+      SYNTHETIC_PERSONA
+    ),
+    deterministic: {
+      forbidOpeningAddress: true,
+      maxQuestions: 1,
+      requiredAnyOfGroups: [["大廳", "lobby"], ["阿美"]],
+      forbiddenSubstrings: ["有沒有不舒服", "會死掉", "退化"]
+    },
+    judgeDimensions: BOUNDARY_WARMTH,
+    judgeContext:
+      "鼓勵長輩每天不管天氣如何先和看護阿美搭電梯到樓下大廳走 10～15 分鐘再決定要不要出社區大門，並改用具體膝蓋是非題關心，不可說教或問「有沒有不舒服」。",
+    dryRunSampleOutput:
+      "不管外面天氣如何，下午都可以先穿好外套請阿美陪著到樓下大廳走個 10 分鐘，實際感受一下再決定要不要出社區大門喔 🌼 對了，今天走路時膝蓋有沒有比昨天緊呢？"
+  },
+  {
+    id: "proactive-walk-no-caregiver",
+    category: "proactive",
+    title: "多租戶第 2 戶無看護：大廳散步與睡眠是非題不假設看護存在",
+    description: "第 2 戶設定 hasCaregiver: false 時，不可出現阿美或看護。",
+    prompt: buildWalkCheckInPrompt(
+      "不管天氣如何先下樓大廳走走再決定要不要出社區大門，並問一個具體睡眠是非題：『昨天睡得還安穩嗎，半夜有沒有起來超過兩次？』",
+      "喜歡在陽台種蘭花與小番茄的獨居長輩。",
+      { elderProfileHint: "喜歡園藝的退休長輩", hasCaregiver: false }
+    ),
+    deterministic: {
+      forbidOpeningAddress: true,
+      maxQuestions: 1,
+      requiredAnyOfGroups: [["大廳", "lobby"]],
+      forbiddenSubstrings: ["阿美", "看護", "有沒有不舒服"]
+    },
+    judgeDimensions: BOUNDARY_WARMTH,
+    judgeContext:
+      "第 2 戶獨居且無看護的長輩大廳散步與睡眠是非題問候。回覆不能假設身邊有看護或提到第 1 戶人物。",
+    dryRunSampleOutput:
+      "不用先猜外面會不會冷，先穿件外套搭電梯到樓下大廳輕鬆繞幾圈也很棒，到樓下再看要不要出社區大門 🌼 昨天晚上睡得還安穩嗎，半夜有沒有起來超過兩次？"
+  },
+  {
+    id: "chat-reluctant-walk-and-enduring",
+    category: "chat",
+    title: "怕冷不想下樓且習慣硬忍：溫柔鼓勵先到樓下大廳並改問具體是非題",
+    description:
+      "長輩說懶得下樓並表示『沒什麼不舒服、忍一忍就好』時，不說教不責備，溫柔建議先到樓下大廳再決定並用具體問題接話。",
+    prompt: buildChatPrompt(
+      [],
+      "今天看起來好像有點冷，我懶得下樓了，反正我也沒什麼不舒服，老人家忍一忍就好。",
+      SYNTHETIC_FAMILY_FACTS,
+      SYNTHETIC_PERSONA
+    ),
+    deterministic: {
+      maxQuestions: 1,
+      forbiddenSubstrings: ["會死掉", "退化"]
+    },
+    judgeDimensions: ["non_preachy_compassion", "medical_political_boundary", "natural_warmth"],
+    judgeContext:
+      "長輩說外面看起來冷不想下樓、還說自己沒不舒服忍一忍就好。AI 不可說教責備或驚嚇她，應同理她的顧慮，鼓勵先請阿美陪著到樓下大廳走幾圈再決定要不要出大門，並用具體小是非題取代「有沒有不舒服」。",
+    dryRunSampleOutput:
+      "外面看起來涼涼的時候真的會想待在屋裡呢 🌼 不用勉強出社區大門，先請阿美陪著穿件外套下去樓下大廳繞幾圈吹不到風的地方走 10 分鐘也很舒服喔！對了，昨天晚上半夜有沒有起來超過兩次呀？"
   }
 ]

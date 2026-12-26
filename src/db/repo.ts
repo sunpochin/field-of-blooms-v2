@@ -68,6 +68,7 @@ export interface ResolvedHouseholdSettings extends OptionalPersonaSettings {
   hasCaregiver: boolean
   enableDuolingo: boolean
   enableMealCheckIn: boolean
+  enableWalkCheckIn: boolean
   enableGatheringReminder: boolean
   gatheringWeekdays: number[]
   enabledWisdomTraditions: WisdomTradition[]
@@ -213,6 +214,7 @@ const sanitizeHouseholdSettingsObject = (obj: Record<string, unknown>): Househol
     "hasCaregiver",
     "enableDuolingo",
     "enableMealCheckIn",
+    "enableWalkCheckIn",
     "enableGatheringReminder"
   ] as const) {
     if (typeof obj[k] === "boolean") res[k] = obj[k]
@@ -253,13 +255,14 @@ export const resolveHouseholdSettings = (
   householdId: number,
   raw?: HouseholdSettings | null
 ): ResolvedHouseholdSettings => {
-  // 只有預設家庭 (1) 保留既有照護習慣預設值；第 2 戶起採中性保守預設，避免誤推看護或特定宗教提醒。
+  // 只有預設家庭 (1) 保留既有照護習慣預設值（含每日樓下大廳散步與具體作息關心）；第 2 戶起採中性保守預設（opt-in），避免誤推看護或特定宗教／生活習慣提醒。
   const defaults: ResolvedHouseholdSettings =
     householdId === DEFAULT_HOUSEHOLD_ID
       ? {
           hasCaregiver: true,
           enableDuolingo: true,
           enableMealCheckIn: true,
+          enableWalkCheckIn: true,
           enableGatheringReminder: true,
           gatheringWeekdays: [3, 4],
           enabledWisdomTraditions: ["quran", "bible", "sutra"],
@@ -269,6 +272,7 @@ export const resolveHouseholdSettings = (
           hasCaregiver: false,
           enableDuolingo: false,
           enableMealCheckIn: true,
+          enableWalkCheckIn: false,
           enableGatheringReminder: false,
           gatheringWeekdays: [],
           enabledWisdomTraditions: [],

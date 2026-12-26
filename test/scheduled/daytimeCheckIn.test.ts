@@ -1,4 +1,4 @@
-// 檔案用途：測試白天混雜提醒排程邏輯（Duolingo、宗教經典輪替、問候看護與長輩吃什麼）。
+// 檔案用途：測試白天混雜提醒排程邏輯（Duolingo、宗教經典輪替、問候吃什麼、樓下大廳散步與具體作息關心）。
 // 所在層：test/scheduled；以 FakeD1 驗證輪替順序、群組綁定檢查與保留快速回覆按鈕。
 // 主要關聯：src/scheduled/daytimeCheckIn.ts、src/domain/chat.ts 與 src/domain/dailyFlow.ts。
 
@@ -13,6 +13,7 @@ vi.mock("../../src/domain/chat", () => ({
   generateBibleReply: vi.fn().mockResolvedValue("聖經陪伴 🌼"),
   generateSutraReply: vi.fn().mockResolvedValue("東方智慧陪伴 🌼"),
   generateMealCheckIn: vi.fn().mockResolvedValue("今天跟看護吃什麼呢？ 🌼"),
+  generateWalkCheckIn: vi.fn().mockResolvedValue("樓下大廳走走關心 🌼"),
   pickRandomQuranVerse: vi.fn().mockReturnValue({ id: "q1" }),
   pickRandomBibleVerse: vi.fn().mockReturnValue({ id: "b1" }),
   pickRandomSutra: vi.fn().mockReturnValue("心經")
@@ -30,7 +31,7 @@ const baseEnv = { GEMINI_API_KEY: "key" } as Env
 describe("sendDaytimeCheckIn", () => {
   beforeEach(() => vi.clearAllMocks())
 
-  it("rotates duolingo -> wisdom (quran/bible/sutra) -> meal without repeating", async () => {
+  it("rotates duolingo -> wisdom (quran/bible/sutra) -> meal -> walk without repeating", async () => {
     const fake = new FakeD1()
     await repo.setLineGroupId(asD1(fake), "GROUP_1")
 
@@ -67,8 +68,19 @@ describe("sendDaytimeCheckIn", () => {
       1
     )
 
-    // 第 4 次：回到 duolingo
+    // 第 4 次：walk（每日一次樓下大廳散步與具體作息關心）
     await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 8)
+    expect(dailyFlow.pushToMom).toHaveBeenLastCalledWith(
+      baseEnv,
+      asD1(fake),
+      "樓下大廳走走關心 🌼",
+      true,
+      undefined,
+      1
+    )
+
+    // 第 5 次：回到 duolingo
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13)
     expect(dailyFlow.pushToMom).toHaveBeenLastCalledWith(
       baseEnv,
       asD1(fake),
@@ -78,8 +90,8 @@ describe("sendDaytimeCheckIn", () => {
       1
     )
 
-    // 第 5 次：wisdom (輪替到 bible)
-    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13)
+    // 第 6 次：wisdom (輪替到 bible)
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 16)
     expect(dailyFlow.pushToMom).toHaveBeenLastCalledWith(
       baseEnv,
       asD1(fake),
@@ -201,7 +213,8 @@ describe("sendDaytimeCheckIn", () => {
     await repo.setHouseholdSettings(asD1(fake), 2, {
       enableDuolingo: false,
       enabledWisdomTraditions: [],
-      enableMealCheckIn: false
+      enableMealCheckIn: false,
+      enableWalkCheckIn: false
     })
 
     await sendDaytimeCheckIn(baseEnv, asD1(fake), 2, 13, "2026-07-06T13:00")

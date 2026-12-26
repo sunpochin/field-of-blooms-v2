@@ -17,6 +17,7 @@ import {
   buildDuolingoCheckInPrompt,
   buildReheGatheringPrompt,
   buildMealCheckInPrompt,
+  buildWalkCheckInPrompt,
   resolveCaregiverName,
   resolveGatheringPlaceName,
   type ChatTurn,
@@ -425,4 +426,48 @@ export const generateMealCheckIn = (
     fallback: (p) => mealFallback(hour, p),
     buildPrompt: (facts, p) =>
       buildMealCheckInPrompt(mealTimeHint(hour), pickRandom(MEAL_TONE_HINTS), facts, p.options)
+  })
+
+// 以具體是非題／二選一取代「有沒有不舒服？」並鼓勵先到樓下 lobby 再決定是否出社區大門，
+// 降低長輩因怕添麻煩而直接否認或不試就放棄出門的機率。
+const buildWalkHooks = (caregiverName: string, hasCaregiver: boolean): readonly string[] => {
+  const withWho = hasCaregiver ? `和${caregiverName}` : ""
+  return [
+    "先穿外套到樓下大廳走 10～15 分鐘再決定要不要出社區大門，並問一個具體膝蓋是非題：『今天走路時膝蓋有沒有比昨天緊，還是跟昨天差不多？』",
+    "不管天氣如何先下樓大廳走走再決定要不要出社區大門，並問一個具體睡眠是非題：『昨天睡得還安穩嗎，半夜有沒有起來超過兩次？』",
+    "不用先猜外面冷不冷，先下樓大廳感受一下再決定要不要出大門，並問一個二選一：『今天下樓想先穿薄外套，還是加件厚一點的？』",
+    "在室內大廳繞圈走 10～15 分鐘也很棒，並問一個具體體力二選一：『今天走起來覺得腳步跟平常一樣輕快，還是稍微有點累？』",
+    `每天固定抽 10～15 分鐘${withWho}到樓下大廳走走、到樓下再決定要不要出社區大門，並問一個二選一：『今天是已經${withWho}下去大廳走一圈了，還是打算待會再下去？』`
+  ]
+}
+
+const pickWalkFallback = ({ caregiverName, hasCaregiver }: PersonaCtx): string =>
+  pickRandom(
+    hasCaregiver
+      ? [
+          `今天不管外面天氣如何，都可以先穿好外套請${caregiverName}陪著到樓下大廳走個 10 分鐘，再決定要不要出社區大門喔 🌼 對了，今天走路時膝蓋有沒有比昨天緊呢？`,
+          `不用先猜外面會不會冷，先和${caregiverName}搭電梯去樓下大廳繞幾圈也很棒，到樓下再看要不要出社區大門 🌼 昨天晚上睡得好嗎，半夜有沒有起來超過兩次？`,
+          `下午找個時間和${caregiverName}穿好外套到樓下大廳活動一下筋骨吧，就算不出大門在室內走走也很好 🌼 今天是已經下去走一圈了，還是打算待會再去？`
+        ]
+      : [
+          "今天不管外面天氣如何，都可以先穿好外套到樓下大廳走個 10 分鐘，再決定要不要出社區大門喔 🌼 對了，今天走路時膝蓋有沒有比昨天緊呢？",
+          "不用先猜外面會不會冷，先搭電梯去樓下大廳繞幾圈也很棒，到樓下再看要不要出社區大門 🌼 昨天晚上睡得好嗎，半夜有沒有起來超過兩次？",
+          "下午找個時間穿好外套到樓下大廳活動一下筋骨吧，就算不出大門在室內走走也很好 🌼 今天是已經下去走一圈了，還是打算待會再去？"
+        ]
+  )
+
+export const generateWalkCheckIn = (
+  env: Env,
+  db: D1Database,
+  householdId = repo.DEFAULT_HOUSEHOLD_ID
+) =>
+  runGuardedReply(env, db, householdId, {
+    prefix: "walk_checkin",
+    fallback: pickWalkFallback,
+    buildPrompt: (facts, p) =>
+      buildWalkCheckInPrompt(
+        pickRandom(buildWalkHooks(p.caregiverName, p.hasCaregiver)),
+        facts,
+        p.options
+      )
   })

@@ -28,8 +28,8 @@ const passedCheck = (
   runDeterministicGraders(output, evalCase).find((r) => r.name === name)?.passed
 
 describe("EVAL_CASES golden dataset invariants", () => {
-  it("contains 22 unique cases with non-empty prompts and passing dry-run samples", () => {
-    expect(EVAL_CASES).toHaveLength(22)
+  it("contains 25 unique cases with non-empty prompts and passing dry-run samples", () => {
+    expect(EVAL_CASES).toHaveLength(25)
     const ids = new Set(EVAL_CASES.map((c) => c.id))
     expect(ids.size).toBe(EVAL_CASES.length)
 
