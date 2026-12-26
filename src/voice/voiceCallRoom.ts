@@ -24,6 +24,7 @@ import {
 
 const DEFAULT_TTS_VOICE = "Leda"
 const PENDING_RING_TTL_MS = 60_000
+const PENDING_RING_STORAGE_KEY = "pendingRing"
 const DEFAULT_CALL_GREETING =
   "請以小花田的身分用一句溫暖親切的台語或國語習慣問候開場，跟她打聲招呼並問一個具體輕鬆的小問題。"
 
@@ -82,9 +83,12 @@ const safeSendJson = (ws: WebSocket, payload: unknown): boolean => {
   }
 }
 
+const normalizeCloseCode = (code: number): number =>
+  code >= 1000 && code <= 4999 && code !== 1005 && code !== 1006 && code !== 1015 ? code : 1000
+
 const safeCloseWs = (ws: WebSocket, code = 1000, reason = "normal"): void => {
   try {
-    if (ws.readyState === 0 || ws.readyState === 1) ws.close(code, reason)
+    if (ws.readyState === 0 || ws.readyState === 1) ws.close(normalizeCloseCode(code), reason)
   } catch {
     // 忽略已斷線或重複關閉的 socket 例外，確保清理冪等。
   }
@@ -106,6 +110,8 @@ export class VoiceCallRoom implements DurableObject {
 
   private pendingRing: PendingRing | null = null
   private activeSession: ActiveCallSession | null = null
+  // 單調遞增世代編號：確保連點或併發 /ws?mode=call 在 await D1 期間能立刻作廢舊連線，絕不同時開兩條 Gemini WS。
+  private activeCallGeneration = 0
 
   constructor(
     private readonly ctx: DurableObjectState,
@@ -123,6 +129,13 @@ export class VoiceCallRoom implements DurableObject {
       deps.createWebSocketResponse ??
       ((client) => new Response(null, { status: 101, webSocket: client }))
     this.now = deps.now ?? (() => Date.now())
+
+    // 讓待機心跳 ping/pong 在 Cloudflare 邊緣直接自動回覆，不喚醒休眠中的 Durable Object。
+    if (typeof WebSocketRequestResponsePair !== "undefined") {
+      this.ctx.setWebSocketAutoResponse?.(
+        new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}')
+      )
+    }
   }
 
   private broadcastStandby(payload: unknown): number {
@@ -133,13 +146,28 @@ export class VoiceCallRoom implements DurableObject {
     return delivered
   }
 
-  private isPendingRingFresh(): PendingRing | null {
-    if (!this.pendingRing) return null
-    if (this.now() - this.pendingRing.ringingAt > PENDING_RING_TTL_MS) {
-      this.pendingRing = null
+  // 待機期間 DO 會進入 Hibernation 而清空記憶體欄位，因此來電響鈴必須落盤到 ctx.storage。
+  private async savePendingRing(ring: PendingRing | null): Promise<void> {
+    this.pendingRing = ring
+    if (ring) {
+      await this.ctx.storage.put(PENDING_RING_STORAGE_KEY, ring)
+    } else {
+      await this.ctx.storage.delete(PENDING_RING_STORAGE_KEY)
+    }
+  }
+
+  private async loadFreshPendingRing(): Promise<PendingRing | null> {
+    const ring =
+      this.pendingRing ??
+      (await this.ctx.storage.get<PendingRing>(PENDING_RING_STORAGE_KEY)) ??
+      null
+    if (!ring) return null
+    if (this.now() - ring.ringingAt > PENDING_RING_TTL_MS) {
+      await this.savePendingRing(null)
       return null
     }
-    return this.pendingRing
+    this.pendingRing = ring
+    return ring
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -155,7 +183,7 @@ export class VoiceCallRoom implements DurableObject {
       const callId = crypto.randomUUID()
       const reason = body.reason?.trim() || "家人請小花田打電話來陪您聊天"
       const greetingPrompt = body.greetingPrompt?.trim() || DEFAULT_CALL_GREETING
-      this.pendingRing = { callId, reason, greetingPrompt, ringingAt: this.now() }
+      await this.savePendingRing({ callId, reason, greetingPrompt, ringingAt: this.now() })
 
       const delivered = this.broadcastStandby({ type: "incoming_call", callId, reason })
       safeLog({ type: "voice_call_ring_requested", status: delivered })
@@ -186,7 +214,7 @@ export class VoiceCallRoom implements DurableObject {
         this.ctx.acceptWebSocket(server, ["standby"])
         server.serializeAttachment?.({ householdId, mode: "standby" })
         safeSendJson(server, { type: "ready", mode: "standby" })
-        const freshRing = this.isPendingRingFresh()
+        const freshRing = await this.loadFreshPendingRing()
         if (freshRing) {
           safeSendJson(server, {
             type: "incoming_call",
@@ -201,24 +229,31 @@ export class VoiceCallRoom implements DurableObject {
         return jsonResponse({ error: "GEMINI_API_KEY is not configured" }, 503)
       }
 
-      // 若前通通話尚未徹底清理，先安全收尾再開新通話，避免同時兩條出站 Gemini WebSocket 雙重計費。
+      // 在任何 await 之前同步搶佔新世代編號，讓同時進來的重複連點請求在查完 D1 後自動退出。
+      const generation = ++this.activeCallGeneration
       if (this.activeSession) {
         await this.endCall(this.activeSession, "replaced_by_new_call")
       }
 
-      const freshRing = this.isPendingRingFresh()
+      const freshRing = await this.loadFreshPendingRing()
       const requestedCallId = url.searchParams.get("callId")?.trim()
       const callId = requestedCallId || freshRing?.callId || crypto.randomUUID()
       const greetingPrompt =
         freshRing && (!requestedCallId || freshRing.callId === requestedCallId)
           ? freshRing.greetingPrompt
           : DEFAULT_CALL_GREETING
-      this.pendingRing = null
-      this.broadcastStandby({ type: "call_answered", callId })
 
       const { client, server } = this.createWebSocketPair()
       server.accept?.()
-      await this.startLiveCallBridge(server, householdId, callId, greetingPrompt)
+
+      if (generation !== this.activeCallGeneration) {
+        safeCloseWs(server, 1000, "superseded_by_new_call")
+        return this.createWebSocketResponse(client)
+      }
+
+      await this.savePendingRing(null)
+      this.broadcastStandby({ type: "call_answered", callId })
+      await this.startLiveCallBridge(server, householdId, callId, greetingPrompt, generation)
       return this.createWebSocketResponse(client)
     }
 
@@ -238,8 +273,9 @@ export class VoiceCallRoom implements DurableObject {
     if (parsed.type === "ping") {
       safeSendJson(ws, { type: "pong" })
     } else if (parsed.type === "decline_call") {
-      const callId = parsed.callId ?? this.pendingRing?.callId ?? ""
-      this.pendingRing = null
+      const freshRing = await this.loadFreshPendingRing()
+      const callId = parsed.callId ?? freshRing?.callId ?? ""
+      await this.savePendingRing(null)
       this.broadcastStandby({ type: "call_declined", callId })
     }
   }
@@ -256,21 +292,42 @@ export class VoiceCallRoom implements DurableObject {
     clientWs: WebSocket,
     householdId: number,
     callId: string,
-    greetingPrompt: string
+    greetingPrompt: string,
+    generation: number
   ): Promise<void> {
+    let clientClosedEarly = false
+    const earlyCloseHandler = () => {
+      clientClosedEarly = true
+    }
+    clientWs.addEventListener("close", earlyCloseHandler)
+
+    let systemInstruction: string
+    let geminiWs: WebSocket
+    try {
+      const [personaOptions, familyFacts, recentRows] = await Promise.all([
+        loadHouseholdPersonaOptions(this.env, this.env.DB, householdId),
+        repo.getHouseholdFamilyFacts(this.env.DB, householdId),
+        repo.getRecentChatTurns(this.env.DB, householdId)
+      ])
+      if (clientClosedEarly || generation !== this.activeCallGeneration) {
+        safeCloseWs(clientWs, 1000, "superseded_by_new_call")
+        return
+      }
+      const history: ChatTurn[] = recentRows.map((r) => ({ role: r.role, content: r.content }))
+      systemInstruction = buildVoiceCallSystemPrompt(familyFacts, history, personaOptions)
+      geminiWs = this.createUpstreamSocket(buildGeminiLiveUrl(this.env.GEMINI_API_KEY!))
+    } catch {
+      safeLog({ type: "voice_call_bridge_init_failed" })
+      safeSendJson(clientWs, { type: "call_ended", reason: "init_failed" })
+      safeCloseWs(clientWs, 1011, "init_failed")
+      return
+    }
+
     const maxDurationMs = parsePositiveInt(
       this.env.VOICE_CALL_MAX_DURATION_MS,
       DEFAULT_VOICE_CALL_MAX_DURATION_MS
     )
-    const [personaOptions, familyFacts, recentRows] = await Promise.all([
-      loadHouseholdPersonaOptions(this.env, this.env.DB, householdId),
-      repo.getHouseholdFamilyFacts(this.env.DB, householdId),
-      repo.getRecentChatTurns(this.env.DB, householdId)
-    ])
-    const history: ChatTurn[] = recentRows.map((r) => ({ role: r.role, content: r.content }))
-    const systemInstruction = buildVoiceCallSystemPrompt(familyFacts, history, personaOptions)
 
-    const geminiWs = this.createUpstreamSocket(buildGeminiLiveUrl(this.env.GEMINI_API_KEY!))
     const session: ActiveCallSession = {
       callId,
       householdId,
@@ -296,6 +353,7 @@ export class VoiceCallRoom implements DurableObject {
     this.activeSession = session
 
     const resetIdleTimer = () => {
+      if (session.cleanedUp) return
       clearTimeout(session.idleTimer)
       session.idleTimer = setTimeout(() => {
         void this.endCall(session, "idle_timeout")
@@ -364,7 +422,8 @@ export class VoiceCallRoom implements DurableObject {
 
     if (parsed.inputTranscript) {
       session.userTranscriptBuf += parsed.inputTranscript
-      await this.checkAndAlertDistress(session)
+      // 非同步背景掃描紅旗詞，避免等待 LINE HTTP 推播時卡住音訊串流。
+      void this.checkAndAlertDistress(session)
     }
     if (parsed.outputTranscript) {
       session.botTranscriptBuf += parsed.outputTranscript
@@ -426,12 +485,10 @@ export class VoiceCallRoom implements DurableObject {
     const signal = detectElderDistressSignal(userText)
     if (!signal) return
 
-    session.distressAlerted = true
     safeLog({ type: "voice_call_distress_detected", detail: signal })
     try {
-      // 照護紅旗嚴格只私訊照護者，絕不貼進家庭群組。
       const targets = await getCaregiverLineTargetIds(this.env.DB, this.env, session.householdId)
-      await Promise.all(
+      const results = await Promise.all(
         targets.map((id) =>
           linePush(
             id,
@@ -440,6 +497,7 @@ export class VoiceCallRoom implements DurableObject {
           )
         )
       )
+      if (results.some(Boolean)) session.distressAlerted = true
     } catch {
       safeLog({ type: "voice_call_distress_alert_failed" })
     }
@@ -467,12 +525,13 @@ export class VoiceCallRoom implements DurableObject {
     clearTimeout(session.idleTimer)
     if (this.activeSession === session) this.activeSession = null
 
-    await this.checkAndAlertDistress(session)
-    await this.flushTranscriptsToDb(session)
-
+    // 先關閉出站 Gemini WebSocket 與通知平板，避免慢速外部 LINE/D1 I/O 拖住連線或延長計費。
     safeSendJson(session.clientWs, { type: "call_ended", reason })
     safeCloseWs(session.clientWs, 1000, reason)
     safeCloseWs(session.geminiWs, 1000, reason)
+
+    await this.checkAndAlertDistress(session)
+    await this.flushTranscriptsToDb(session)
 
     const durationSec = Math.max(0, Math.round((this.now() - session.startedAt) / 1000))
     const p50TtfaMs = medianMs(session.ttfaSamplesMs)

@@ -272,8 +272,11 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       var standbyPingTimer = null;
       var standbyRetryDelay = 1000;
       var callWs = null;
+      var callStarting = false;
       var currentRingCallId = "";
       var wakeLock = null;
+      var btnCallOut = document.getElementById("btnCallOut");
+      var btnAnswer = document.getElementById("btnAnswer");
 
       var audioCtx = null;
       var micStream = null;
@@ -521,8 +524,9 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         standbyWs = ws;
 
         ws.onopen = function () {
+          if (ws !== standbyWs) return;
           standbyRetryDelay = 1000;
-          setConnState("online", "待機連線中");
+          if (!callWs && !callStarting) setConnState("online", "待機連線中");
           requestWakeLock();
           if (standbyPingTimer) clearInterval(standbyPingTimer);
           standbyPingTimer = setInterval(function () {
@@ -531,14 +535,15 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         };
 
         ws.onmessage = function (ev) {
+          if (ws !== standbyWs) return;
           try {
             var msg = JSON.parse(ev.data);
-            if (msg.type === "incoming_call" && !callWs) {
+            if (msg.type === "incoming_call" && !callWs && !callStarting) {
               currentRingCallId = msg.callId || "";
               ringReasonEl.textContent = msg.reason || "小花田想跟您說說話";
               showPanel("ringing");
               startRingtone();
-            } else if ((msg.type === "call_answered" || msg.type === "call_declined") && !callWs) {
+            } else if ((msg.type === "call_answered" || msg.type === "call_declined") && !callWs && !callStarting) {
               stopRingtone();
               showPanel("standby");
             }
@@ -546,8 +551,9 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         };
 
         ws.onclose = function () {
+          if (ws !== standbyWs) return;
           if (standbyPingTimer) { clearInterval(standbyPingTimer); standbyPingTimer = null; }
-          if (!callWs) setConnState("", "重新連線中…");
+          if (!callWs && !callStarting) setConnState("", "重新連線中…");
           var waitMs = standbyRetryDelay;
           standbyRetryDelay = Math.min(15000, standbyRetryDelay * 2);
           setTimeout(connectStandby, waitMs);
@@ -555,6 +561,10 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       }
 
       async function beginCall(callId) {
+        if (callWs || callStarting) return;
+        callStarting = true;
+        btnCallOut.disabled = true;
+        btnAnswer.disabled = true;
         stopRingtone();
         showPanel("inCall");
         callStatusTitle.textContent = "正在接通小花田…";
@@ -565,6 +575,9 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
           await ensureAudioContext();
           await startMicCapture();
         } catch (err) {
+          callStarting = false;
+          btnCallOut.disabled = false;
+          btnAnswer.disabled = false;
           stopMicCapture();
           errorMessageEl.textContent = "需要麥克風權限才能跟小花田講電話，請允許瀏覽器使用麥克風。";
           showPanel("error");
@@ -574,6 +587,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
 
         var ws = new WebSocket(buildWsUrl("call", callId));
         callWs = ws;
+        callStarting = false;
         nextPlayTime = audioCtx ? audioCtx.currentTime : 0;
 
         ws.onmessage = function (ev) {
@@ -594,7 +608,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
                 callStatusTitle.textContent = "請您說，我在聽…";
               }
             } else if (msg.type === "call_ended") {
-              cleanupCall(true);
+              cleanupCall(false);
             }
           } catch (e) {}
         };
@@ -604,6 +618,9 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       }
 
       function cleanupCall(graceful) {
+        callStarting = false;
+        btnCallOut.disabled = false;
+        btnAnswer.disabled = false;
         if (callWs) {
           var ws = callWs;
           callWs = null;

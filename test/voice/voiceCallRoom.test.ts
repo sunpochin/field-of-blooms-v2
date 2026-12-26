@@ -56,9 +56,20 @@ class MockWebSocket {
   }
 }
 
-const createMockDoState = () => {
+const createMockDoState = (sharedStore = new Map<string, unknown>()) => {
   const accepted = new Map<WebSocket, string[]>()
   return {
+    storage: {
+      async get<T>(key: string): Promise<T | undefined> {
+        return sharedStore.get(key) as T | undefined
+      },
+      async put(key: string, value: unknown): Promise<void> {
+        sharedStore.set(key, value)
+      },
+      async delete(key: string): Promise<boolean> {
+        return sharedStore.delete(key)
+      }
+    },
     acceptWebSocket(ws: WebSocket, tags: string[] = []) {
       accepted.set(ws, tags)
     },
@@ -90,7 +101,11 @@ describe("VoiceCallRoom Durable Object", () => {
     vi.useRealTimers()
   })
 
-  const makeRoom = (envOverrides: Partial<Env> = {}, nowFn?: () => number) => {
+  const makeRoom = (
+    envOverrides: Partial<Env> = {},
+    nowFn?: () => number,
+    sharedStore = new Map<string, unknown>()
+  ) => {
     const env = {
       DB: asD1(fake),
       GEMINI_API_KEY: "gemini-key",
@@ -102,7 +117,7 @@ describe("VoiceCallRoom Durable Object", () => {
       ...envOverrides
     } as Env
 
-    const state = createMockDoState()
+    const state = createMockDoState(sharedStore)
     const room = new VoiceCallRoom(state, env, {
       createUpstreamSocket: () => {
         const ws = new MockWebSocket()
@@ -290,5 +305,80 @@ describe("VoiceCallRoom Durable Object", () => {
     })
     expect(tabletWs.readyState).toBe(3)
     expect(geminiWs.readyState).toBe(3)
+  })
+
+  it("persists pendingRing across Durable Object hibernation and replays custom greeting", async () => {
+    const sharedStore = new Map<string, unknown>()
+    const { room: beforeSleep } = makeRoom({}, undefined, sharedStore)
+
+    await beforeSleep.fetch(
+      new Request("https://voice-room.internal/internal/ring", {
+        method: "POST",
+        body: JSON.stringify({
+          reason: "提醒吃藥與散步",
+          greetingPrompt: "自訂休眠前問候語"
+        })
+      })
+    )
+
+    // 模擬 DO 進入 Hibernation 後重新實例化（記憶體欄位歸零，只剩 ctx.storage）
+    const { room: afterWake } = makeRoom({}, undefined, sharedStore)
+    await afterWake.fetch(
+      new Request("https://voice-room.internal/ws?mode=standby&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    expect(pairs[0]!.server.parsedSent().at(-1)).toMatchObject({
+      type: "incoming_call",
+      reason: "提醒吃藥與散步"
+    })
+
+    await afterWake.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const geminiWs = upstreamSockets[0]!
+    geminiWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    await Promise.resolve()
+
+    expect(geminiWs.parsedSent().at(-1)).toMatchObject({
+      clientContent: {
+        turns: [{ role: "user", parts: [{ text: "自訂休眠前問候語" }] }]
+      }
+    })
+  })
+
+  it("prevents duplicate outbound Gemini WebSockets when two /ws?mode=call requests race concurrently", async () => {
+    const { room } = makeRoom()
+    const [res1, res2] = await Promise.all([
+      room.fetch(
+        new Request("https://voice-room.internal/ws?mode=call&household=1", {
+          headers: { Upgrade: "websocket" }
+        })
+      ),
+      room.fetch(
+        new Request("https://voice-room.internal/ws?mode=call&household=1", {
+          headers: { Upgrade: "websocket" }
+        })
+      )
+    ])
+
+    expect(res1.status).toBe(101)
+    expect(res2.status).toBe(101)
+    expect(upstreamSockets).toHaveLength(1)
+    expect(pairs[0]!.server.readyState).toBe(3)
+    expect(pairs[1]!.server.readyState).toBe(1)
+  })
+
+  it("returns 503 when GEMINI_API_KEY is missing for active call", async () => {
+    const { room } = makeRoom({ GEMINI_API_KEY: undefined })
+    const res = await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    expect(res.status).toBe(503)
+    expect(upstreamSockets).toHaveLength(0)
   })
 })
