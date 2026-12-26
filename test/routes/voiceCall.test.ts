@@ -78,5 +78,19 @@ describe("voiceCallRoute", () => {
     expect(await okWs.text()).toBe(
       "proxied:https://voice-room.internal/ws?mode=call&household=1&callId=c-99"
     )
+
+    const invalidHhWs = await voiceCallRoute.request(
+      "/call/ws?household=0&token=tablet-secret",
+      { headers: { Upgrade: "websocket" } },
+      env
+    )
+    expect(invalidHhWs.status).toBe(401)
+
+    const missingBindingWs = await voiceCallRoute.request(
+      "/call/ws?household=1&token=tablet-secret",
+      { headers: { Upgrade: "websocket" } },
+      makeEnv({ VOICE_CALL_ROOM: undefined })
+    )
+    expect(missingBindingWs.status).toBe(503)
   })
 })

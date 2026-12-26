@@ -183,6 +183,8 @@ Built an end-to-end real-time bidirectional voice call subsystem (`VoiceCallRoom
 
 以前小花田寄語音信給媽媽，如果媽媽沒打開手機就聽不到；現在我們在客廳放了一台專屬平板，像一台真的綠色電話機！平常它安靜省電地在桌邊等，時間到或家人傳「打電話」時就會叮咚響起來，媽媽只要按一下大大的綠色「接聽小花田」，就能像講電話一樣直接跟小花田一來一往聊天，就算講到一半插話小花田也會馬上停下來聽她說；萬一聽到她說跌倒或不舒服，還會立刻偷偷私訊通知家人，而且講滿 3 分鐘會自動提醒掛斷休息喔！
 
+## 2026-12-26 — 每日樓下大廳散步與具體是非題照護關心
+
 ### English
 
 Added a daily lobby-walk and concrete body/sleep check-in (`walk`) to 小花田's persona and daytime rotation while preserving multi-tenant isolation and open-source privacy hygiene:

@@ -82,15 +82,19 @@ export const handleAdminCommand = async (
     if (!env.VOICE_CALL_ROOM) {
       return "語音電話尚未啟用（未設定 VOICE_CALL_ROOM）"
     }
-    const result = await triggerHouseholdVoiceRing(env, householdId, {
-      reason: topic || "家人請小花田打電話來陪您聊天",
-      greetingPrompt: topic
-        ? `請以小花田的身分打電話給長輩，用溫暖自然、1～2 句口語開場，順勢聊聊這個主題：「${topic}」。`
-        : undefined
-    })
-    return result && result.delivered > 0
-      ? "已響鈴呼叫客廳平板，等待長輩接聽 📞"
-      : "目前沒有待機連線中的平板，請確認平板已開啟小花田電話頁面"
+    try {
+      const result = await triggerHouseholdVoiceRing(env, householdId, {
+        reason: topic || "家人請小花田打電話來陪您聊天",
+        greetingPrompt: topic
+          ? `請以小花田的身分打電話給長輩，用溫暖自然、1～2 句口語開場，順勢聊聊這個主題：「${topic}」。`
+          : undefined
+      })
+      return result && result.delivered > 0
+        ? "已響鈴呼叫客廳平板，等待長輩接聽 📞"
+        : "目前沒有待機連線中的平板，請確認平板已開啟小花田電話頁面"
+    } catch {
+      return "呼叫客廳平板時發生暫時性錯誤，請稍後再試"
+    }
   }
 
   // 因一般訊息已禁止覆寫已綁定的家庭群組，改提供明確的 admin 指令作為唯一換群入口，防止群組劫持。

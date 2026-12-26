@@ -381,4 +381,93 @@ describe("VoiceCallRoom Durable Object", () => {
     expect(res.status).toBe(503)
     expect(upstreamSockets).toHaveLength(0)
   })
+
+  it("deduplicates emergency LINE pushes when distress chunks arrive while push is in flight", async () => {
+    let resolvePush!: (ok: boolean) => void
+    vi.mocked(lineClient.pushText).mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolvePush = resolve
+        })
+    )
+
+    const { room } = makeRoom()
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const tabletWs = pairs[0]!.server
+    const geminiWs = upstreamSockets[0]!
+    geminiWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    await Promise.resolve()
+
+    // 連續兩段含有紅旗詞的串流轉錄在第一次 LINE HTTP 回傳前同時到達，再加上掛斷掃描
+    geminiWs.emit("message", {
+      data: JSON.stringify({ serverContent: { inputTranscription: { text: "我剛才跌倒" } } })
+    })
+    geminiWs.emit("message", {
+      data: JSON.stringify({ serverContent: { inputTranscription: { text: "在客廳" } } })
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(lineClient.pushText).toHaveBeenCalledTimes(1)
+
+    const hangupPromise = (async () => {
+      tabletWs.emit("message", { data: JSON.stringify({ type: "hangup" }) })
+    })()
+    resolvePush(true)
+    await hangupPromise
+    await new Promise((r) => setTimeout(r, 10))
+
+    expect(lineClient.pushText).toHaveBeenCalledTimes(1)
+  })
+
+  it("expires stale pendingRing after TTL and handles decline_call safely", async () => {
+    let clock = 10_000
+    const { room } = makeRoom({}, () => clock)
+
+    const ringRes = await room.fetch(
+      new Request("https://voice-room.internal/internal/ring", {
+        method: "POST",
+        body: JSON.stringify({ reason: "晚間關心" })
+      })
+    )
+    const { callId } = (await ringRes.json()) as { callId: string }
+
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=standby&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const standbyWs = pairs[0]!.server
+
+    // 錯誤 callId 的拒接不可清掉現役來電
+    await room.webSocketMessage(
+      standbyWs as unknown as WebSocket,
+      JSON.stringify({ type: "decline_call", callId: "wrong-id" })
+    )
+    expect(standbyWs.parsedSent().some((m) => m.type === "call_declined")).toBe(false)
+
+    // 正確 callId 拒接會廣播 call_declined 並清除 pendingRing
+    await room.webSocketMessage(
+      standbyWs as unknown as WebSocket,
+      JSON.stringify({ type: "decline_call", callId })
+    )
+    expect(standbyWs.parsedSent().at(-1)).toEqual({ type: "call_declined", callId })
+
+    // 再次響鈴但超過 60s TTL 後新連線不應收到過期來電
+    await room.fetch(
+      new Request("https://voice-room.internal/internal/ring", {
+        method: "POST",
+        body: JSON.stringify({ reason: "會過期的鈴聲" })
+      })
+    )
+    clock += 61_000
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=standby&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    expect(pairs[1]!.server.parsedSent().map((m) => m.type)).toEqual(["ready"])
+  })
 })

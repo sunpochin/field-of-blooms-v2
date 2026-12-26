@@ -273,6 +273,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       var standbyRetryDelay = 1000;
       var callWs = null;
       var callStarting = false;
+      var callAttemptId = 0;
       var currentRingCallId = "";
       var wakeLock = null;
       var btnCallOut = document.getElementById("btnCallOut");
@@ -422,15 +423,23 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         return btoa(bin);
       }
 
-      async function startMicCapture() {
+      async function startMicCapture(attemptId) {
         await ensureAudioContext();
-        micStream = await navigator.mediaDevices.getUserMedia({
+        if (attemptId !== callAttemptId) return false;
+        var stream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
             noiseSuppression: true,
             autoGainControl: true
           }
         });
+        // 若等待權限期間使用者已掛斷或重開新通話，立即釋放麥克風並中止。
+        if (attemptId !== callAttemptId) {
+          stream.getTracks().forEach(function (t) { t.stop(); });
+          return false;
+        }
+        stopMicCapture();
+        micStream = stream;
         micSource = audioCtx.createMediaStreamSource(micStream);
         var inputRate = audioCtx.sampleRate;
         var buffered = [];
@@ -460,20 +469,29 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
             var blobUrl = URL.createObjectURL(new Blob([workletCode], { type: "application/javascript" }));
             await audioCtx.audioWorklet.addModule(blobUrl);
             URL.revokeObjectURL(blobUrl);
+            if (attemptId !== callAttemptId) {
+              stopMicCapture();
+              return false;
+            }
             micWorkletNode = new AudioWorkletNode(audioCtx, "fob-mic-processor");
             micWorkletNode.port.onmessage = function (ev) { pushChunk(ev.data); };
             micSource.connect(micWorkletNode);
             micWorkletNode.connect(audioCtx.destination);
-            return;
+            return true;
           } catch (e) {}
         }
 
+        if (attemptId !== callAttemptId) {
+          stopMicCapture();
+          return false;
+        }
         micScriptNode = audioCtx.createScriptProcessor(4096, 1, 1);
         micScriptNode.onaudioprocess = function (ev) {
           pushChunk(ev.inputBuffer.getChannelData(0));
         };
         micSource.connect(micScriptNode);
         micScriptNode.connect(audioCtx.destination);
+        return true;
       }
 
       function stopMicCapture() {
@@ -562,6 +580,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
 
       async function beginCall(callId) {
         if (callWs || callStarting) return;
+        var attemptId = ++callAttemptId;
         callStarting = true;
         btnCallOut.disabled = true;
         btnAnswer.disabled = true;
@@ -573,8 +592,13 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
 
         try {
           await ensureAudioContext();
-          await startMicCapture();
+          var micOk = await startMicCapture(attemptId);
+          if (!micOk || attemptId !== callAttemptId) {
+            stopMicCapture();
+            return;
+          }
         } catch (err) {
+          if (attemptId !== callAttemptId) return;
           callStarting = false;
           btnCallOut.disabled = false;
           btnAnswer.disabled = false;
@@ -585,12 +609,21 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
           return;
         }
 
-        var ws = new WebSocket(buildWsUrl("call", callId));
+        var ws;
+        try {
+          ws = new WebSocket(buildWsUrl("call", callId));
+        } catch (err) {
+          cleanupCall(false);
+          errorMessageEl.textContent = "無法建立語音通話連線，請稍後再試。";
+          showPanel("error");
+          return;
+        }
         callWs = ws;
         callStarting = false;
         nextPlayTime = audioCtx ? audioCtx.currentTime : 0;
 
         ws.onmessage = function (ev) {
+          if (ws !== callWs) return;
           try {
             var msg = JSON.parse(ev.data);
             if (msg.type === "call_connected") {
@@ -613,11 +646,12 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
           } catch (e) {}
         };
 
-        ws.onclose = function () { cleanupCall(false); };
-        ws.onerror = function () { cleanupCall(false); };
+        ws.onclose = function () { if (ws === callWs) cleanupCall(false); };
+        ws.onerror = function () { if (ws === callWs) cleanupCall(false); };
       }
 
       function cleanupCall(graceful) {
+        callAttemptId++;
         callStarting = false;
         btnCallOut.disabled = false;
         btnAnswer.disabled = false;

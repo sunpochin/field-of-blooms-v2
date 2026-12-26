@@ -59,6 +59,7 @@ interface ActiveCallSession {
   idleTimer: ReturnType<typeof setTimeout>
   cleanedUp: boolean
   distressAlerted: boolean
+  distressAlertPromise: Promise<void> | null
 }
 
 const jsonResponse = (body: unknown, status = 200): Response =>
@@ -109,6 +110,7 @@ export class VoiceCallRoom implements DurableObject {
   private readonly now: () => number
 
   private pendingRing: PendingRing | null = null
+  private pendingRingVersion = 0
   private activeSession: ActiveCallSession | null = null
   // 單調遞增世代編號：確保連點或併發 /ws?mode=call 在 await D1 期間能立刻作廢舊連線，絕不同時開兩條 Gemini WS。
   private activeCallGeneration = 0
@@ -148,6 +150,7 @@ export class VoiceCallRoom implements DurableObject {
 
   // 待機期間 DO 會進入 Hibernation 而清空記憶體欄位，因此來電響鈴必須落盤到 ctx.storage。
   private async savePendingRing(ring: PendingRing | null): Promise<void> {
+    this.pendingRingVersion++
     this.pendingRing = ring
     if (ring) {
       await this.ctx.storage.put(PENDING_RING_STORAGE_KEY, ring)
@@ -157,10 +160,19 @@ export class VoiceCallRoom implements DurableObject {
   }
 
   private async loadFreshPendingRing(): Promise<PendingRing | null> {
-    const ring =
-      this.pendingRing ??
-      (await this.ctx.storage.get<PendingRing>(PENDING_RING_STORAGE_KEY)) ??
-      null
+    if (this.pendingRing) {
+      if (this.now() - this.pendingRing.ringingAt > PENDING_RING_TTL_MS) {
+        await this.savePendingRing(null)
+        return null
+      }
+      return this.pendingRing
+    }
+    const versionBeforeRead = this.pendingRingVersion
+    const ring = (await this.ctx.storage.get<PendingRing>(PENDING_RING_STORAGE_KEY)) ?? null
+    // 若 await storage.get 期間有新的響鈴寫入或清除，不可用舊讀取結果覆寫最新狀態。
+    if (versionBeforeRead !== this.pendingRingVersion) {
+      return this.pendingRing
+    }
     if (!ring) return null
     if (this.now() - ring.ringingAt > PENDING_RING_TTL_MS) {
       await this.savePendingRing(null)
@@ -252,6 +264,10 @@ export class VoiceCallRoom implements DurableObject {
       }
 
       await this.savePendingRing(null)
+      if (generation !== this.activeCallGeneration) {
+        safeCloseWs(server, 1000, "superseded_by_new_call")
+        return this.createWebSocketResponse(client)
+      }
       this.broadcastStandby({ type: "call_answered", callId })
       await this.startLiveCallBridge(server, householdId, callId, greetingPrompt, generation)
       return this.createWebSocketResponse(client)
@@ -274,6 +290,9 @@ export class VoiceCallRoom implements DurableObject {
       safeSendJson(ws, { type: "pong" })
     } else if (parsed.type === "decline_call") {
       const freshRing = await this.loadFreshPendingRing()
+      if (parsed.callId && freshRing && parsed.callId !== freshRing.callId) {
+        return
+      }
       const callId = parsed.callId ?? freshRing?.callId ?? ""
       await this.savePendingRing(null)
       this.broadcastStandby({ type: "call_declined", callId })
@@ -343,6 +362,7 @@ export class VoiceCallRoom implements DurableObject {
       turnCount: 0,
       cleanedUp: false,
       distressAlerted: false,
+      distressAlertPromise: null,
       maxTimer: setTimeout(() => {
         void this.endCall(session, "max_duration_reached")
       }, maxDurationMs),
@@ -479,28 +499,36 @@ export class VoiceCallRoom implements DurableObject {
   }
 
   private async checkAndAlertDistress(session: ActiveCallSession): Promise<void> {
-    if (session.distressAlerted) return
+    if (session.distressAlerted || session.distressAlertPromise) return
     const userText = session.userTranscriptBuf.trim()
     if (!userText) return
     const signal = detectElderDistressSignal(userText)
     if (!signal) return
 
-    safeLog({ type: "voice_call_distress_detected", detail: signal })
-    try {
-      const targets = await getCaregiverLineTargetIds(this.env.DB, this.env, session.householdId)
-      const results = await Promise.all(
-        targets.map((id) =>
-          linePush(
-            id,
-            `⚠️ 小花田在即時語音通話中聽到長輩提到「${signal}」，請立刻打電話或請人關心長輩狀況！`,
-            this.env.LINE_CHANNEL_ACCESS_TOKEN
+    // 先同步建立並掛上鎖定 Promise，防止串流分段轉錄或 endCall 同時觸發多次緊急推播。
+    const task = (async () => {
+      safeLog({ type: "voice_call_distress_detected", detail: signal })
+      try {
+        const targets = await getCaregiverLineTargetIds(this.env.DB, this.env, session.householdId)
+        const results = await Promise.all(
+          targets.map((id) =>
+            linePush(
+              id,
+              `⚠️ 小花田在即時語音通話中聽到長輩提到「${signal}」，請立刻打電話或請人關心長輩狀況！`,
+              this.env.LINE_CHANNEL_ACCESS_TOKEN
+            )
           )
         )
-      )
-      if (results.some(Boolean)) session.distressAlerted = true
-    } catch {
-      safeLog({ type: "voice_call_distress_alert_failed" })
-    }
+        if (results.some(Boolean)) session.distressAlerted = true
+      } catch {
+        safeLog({ type: "voice_call_distress_alert_failed" })
+      } finally {
+        session.distressAlertPromise = null
+      }
+    })()
+
+    session.distressAlertPromise = task
+    await task
   }
 
   private async flushTranscriptsToDb(session: ActiveCallSession): Promise<void> {
@@ -530,6 +558,9 @@ export class VoiceCallRoom implements DurableObject {
     safeCloseWs(session.clientWs, 1000, reason)
     safeCloseWs(session.geminiWs, 1000, reason)
 
+    if (session.distressAlertPromise) {
+      await session.distressAlertPromise
+    }
     await this.checkAndAlertDistress(session)
     await this.flushTranscriptsToDb(session)
 
