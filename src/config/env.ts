@@ -23,6 +23,8 @@ export interface Env {
   TASK_QUEUE?: Queue<TaskQueueMessage>
   // R2 開通前暫時可缺；缺的時候語音轉送退化成文字通知（見 voice/forward.ts）
   VOICE_BUCKET?: R2Bucket
+  // 即時語音通話房間 Durable Object（處理平板待機響鈴與 Gemini Live 雙向音訊串流）
+  VOICE_CALL_ROOM?: DurableObjectNamespace
 
   LINE_CHANNEL_SECRET: string
   LINE_CHANNEL_ACCESS_TOKEN: string
@@ -33,6 +35,12 @@ export interface Env {
   GEMINI_AUDIO_MODEL?: string
   GEMINI_TTS_MODEL?: string
   GEMINI_TTS_VOICE?: string
+  GEMINI_LIVE_MODEL?: string
+
+  // 客廳平板語音通話頁與 WebSocket 的密碼驗證（未設定時強制 fail-closed 拒收連線）
+  VOICE_CALL_TOKEN?: string
+  // 單通即時語音通話最長毫秒數硬上限（預設 180000 = 3 分鐘，防止出站 WebSocket 長駐計費）
+  VOICE_CALL_MAX_DURATION_MS?: string
 
   // 經文解釋（心經／古蘭經按鈕）備援模型。有設定 OPENAI_API_KEY 時優先用 GPT，
   // 沒設定就沿用 Gemini（GEMINI_TEXT_MODEL）——兩個選項都保留，靠是否設 key 切換。

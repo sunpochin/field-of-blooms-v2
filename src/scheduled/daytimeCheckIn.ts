@@ -18,6 +18,7 @@ import {
 import { pushToMom } from "../domain/dailyFlow"
 import { currentHourTaipei } from "../domain/time"
 import { safeLog } from "../privacy/logGuard"
+import { triggerHouseholdVoiceRing } from "../voice/voiceCallRoom"
 
 export type DaytimeReminderType = "duolingo" | "wisdom" | "meal" | "walk"
 export type WisdomTradition = repo.WisdomTradition
@@ -148,6 +149,19 @@ export const sendDaytimeCheckIn = async (
     await repo.addChatTurn(db, "bot", message, householdId)
   } catch {
     safeLog({ type: "daytime_checkin_post_write_failed", detail })
+  }
+
+  if (reminderType === "walk") {
+    // 大廳散步關心推播後順便喚醒客廳平板響鈴；響鈴失敗只記 log，絕不影響已送出的 LINE 推播。
+    try {
+      await triggerHouseholdVoiceRing(env, householdId, {
+        reason: "每日大廳散步與關心來電",
+        greetingPrompt:
+          "請以小花田的身分用溫暖親切的口語打招呼，提醒她不管天氣如何都可以穿好外套去樓下大廳走 10～15 分鐘再決定要不要出社區大門，並只問一個具體的是非題關心今天膝蓋或昨晚睡眠。"
+      })
+    } catch {
+      safeLog({ type: "walk_voice_ring_failed", detail: String(householdId) })
+    }
   }
   safeLog({ type: "daytime_checkin_sent", detail })
 }

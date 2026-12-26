@@ -1,0 +1,504 @@
+// 檔案用途：Cloudflare Durable Object 語音通話房間，負責客廳平板待機 Hibernation WebSocket、遠端響鈴廣播與 Gemini Live 雙向音訊橋接。
+// 所在層：src/voice；由 src/routes/voiceCall.ts 透過 VOICE_CALL_ROOM binding 調度，並於 src/index.ts 匯出類別。
+// 主要關聯：src/voice/liveProtocol.ts、src/gemini/prompt.ts、src/domain/chat.ts 與 src/privacy/sensitiveFilter.ts。
+
+import type { Env } from "../config/env"
+import * as repo from "../db/repo"
+import { loadHouseholdPersonaOptions } from "../domain/chat"
+import { getCaregiverLineTargetIds } from "../domain/memberDelivery"
+import { buildVoiceCallSystemPrompt, type ChatTurn } from "../gemini/prompt"
+import { pushText as linePush } from "../line/client"
+import { safeLog } from "../privacy/logGuard"
+import { detectElderDistressSignal } from "../privacy/sensitiveFilter"
+import {
+  buildGeminiLiveAudioChunk,
+  buildGeminiLiveClientGreeting,
+  buildGeminiLiveSetupMessage,
+  buildGeminiLiveUrl,
+  decodeWsPayloadText,
+  DEFAULT_GEMINI_LIVE_MODEL,
+  DEFAULT_VOICE_CALL_IDLE_TIMEOUT_MS,
+  DEFAULT_VOICE_CALL_MAX_DURATION_MS,
+  parseGeminiLiveServerMessage
+} from "./liveProtocol"
+
+const DEFAULT_TTS_VOICE = "Leda"
+const PENDING_RING_TTL_MS = 60_000
+const DEFAULT_CALL_GREETING =
+  "請以小花田的身分用一句溫暖親切的台語或國語習慣問候開場，跟她打聲招呼並問一個具體輕鬆的小問題。"
+
+export interface VoiceCallRoomDeps {
+  createUpstreamSocket?: (url: string) => WebSocket
+  createWebSocketPair?: () => { client: WebSocket; server: WebSocket }
+  createWebSocketResponse?: (client: WebSocket) => Response
+  now?: () => number
+}
+
+interface PendingRing {
+  callId: string
+  reason: string
+  greetingPrompt: string
+  ringingAt: number
+}
+
+interface ActiveCallSession {
+  callId: string
+  householdId: number
+  clientWs: WebSocket
+  geminiWs: WebSocket
+  geminiReady: boolean
+  startedAt: number
+  lastUserAudioAt: number | null
+  ttfaSamplesMs: number[]
+  waitingForFirstAudio: boolean
+  userTranscriptBuf: string
+  botTranscriptBuf: string
+  turnCount: number
+  maxTimer: ReturnType<typeof setTimeout>
+  idleTimer: ReturnType<typeof setTimeout>
+  cleanedUp: boolean
+  distressAlerted: boolean
+}
+
+const jsonResponse = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8" }
+  })
+
+const parsePositiveInt = (raw: string | null | undefined, fallback: number): number => {
+  if (!raw) return fallback
+  const n = Number(raw)
+  return Number.isInteger(n) && n >= 1 ? n : fallback
+}
+
+const safeSendJson = (ws: WebSocket, payload: unknown): boolean => {
+  try {
+    if (ws.readyState !== 1) return false
+    ws.send(JSON.stringify(payload))
+    return true
+  } catch {
+    return false
+  }
+}
+
+const safeCloseWs = (ws: WebSocket, code = 1000, reason = "normal"): void => {
+  try {
+    if (ws.readyState === 0 || ws.readyState === 1) ws.close(code, reason)
+  } catch {
+    // 忽略已斷線或重複關閉的 socket 例外，確保清理冪等。
+  }
+}
+
+const medianMs = (samples: number[]): number => {
+  if (samples.length === 0) return 0
+  const sorted = [...samples].sort((a, b) => a - b)
+  return sorted[Math.floor(sorted.length / 2)] ?? 0
+}
+
+// 刻意實作 @cloudflare/workers-types 全域 DurableObject 介面（不直接 import "cloudflare:workers"），
+// 讓同一份類別可在 Vitest Node 環境直接進行完整生命周期單元測試。
+export class VoiceCallRoom implements DurableObject {
+  private readonly createUpstreamSocket: (url: string) => WebSocket
+  private readonly createWebSocketPair: () => { client: WebSocket; server: WebSocket }
+  private readonly createWebSocketResponse: (client: WebSocket) => Response
+  private readonly now: () => number
+
+  private pendingRing: PendingRing | null = null
+  private activeSession: ActiveCallSession | null = null
+
+  constructor(
+    private readonly ctx: DurableObjectState,
+    private readonly env: Env,
+    deps: VoiceCallRoomDeps = {}
+  ) {
+    this.createUpstreamSocket = deps.createUpstreamSocket ?? ((url) => new WebSocket(url))
+    this.createWebSocketPair =
+      deps.createWebSocketPair ??
+      (() => {
+        const pair = new WebSocketPair()
+        return { client: pair[0], server: pair[1] }
+      })
+    this.createWebSocketResponse =
+      deps.createWebSocketResponse ??
+      ((client) => new Response(null, { status: 101, webSocket: client }))
+    this.now = deps.now ?? (() => Date.now())
+  }
+
+  private broadcastStandby(payload: unknown): number {
+    let delivered = 0
+    for (const ws of this.ctx.getWebSockets("standby")) {
+      if (safeSendJson(ws, payload)) delivered++
+    }
+    return delivered
+  }
+
+  private isPendingRingFresh(): PendingRing | null {
+    if (!this.pendingRing) return null
+    if (this.now() - this.pendingRing.ringingAt > PENDING_RING_TTL_MS) {
+      this.pendingRing = null
+      return null
+    }
+    return this.pendingRing
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url)
+
+    if (request.method === "POST" && url.pathname === "/internal/ring") {
+      let body: { householdId?: number; reason?: string; greetingPrompt?: string } = {}
+      try {
+        body = (await request.json()) as typeof body
+      } catch {
+        // 允許無 body 的預設響鈴呼叫
+      }
+      const callId = crypto.randomUUID()
+      const reason = body.reason?.trim() || "家人請小花田打電話來陪您聊天"
+      const greetingPrompt = body.greetingPrompt?.trim() || DEFAULT_CALL_GREETING
+      this.pendingRing = { callId, reason, greetingPrompt, ringingAt: this.now() }
+
+      const delivered = this.broadcastStandby({ type: "incoming_call", callId, reason })
+      safeLog({ type: "voice_call_ring_requested", status: delivered })
+      return jsonResponse({ delivered, callId })
+    }
+
+    if (request.method === "GET" && url.pathname === "/internal/status") {
+      return jsonResponse({
+        standbyCount: this.ctx.getWebSockets("standby").length,
+        inCall: Boolean(this.activeSession),
+        activeCallId: this.activeSession?.callId ?? null
+      })
+    }
+
+    if (url.pathname === "/ws") {
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+        return new Response("Expected Upgrade: websocket", { status: 426 })
+      }
+      const mode = url.searchParams.get("mode") === "call" ? "call" : "standby"
+      const householdId = parsePositiveInt(
+        url.searchParams.get("household"),
+        repo.DEFAULT_HOUSEHOLD_ID
+      )
+
+      if (mode === "standby") {
+        const { client, server } = this.createWebSocketPair()
+        // 只有純待機長連線走 Hibernation API（0 記憶體駐留計費）；實際通話因連出 Gemini WS 本就釘住記憶體，改用一般 accept()。
+        this.ctx.acceptWebSocket(server, ["standby"])
+        server.serializeAttachment?.({ householdId, mode: "standby" })
+        safeSendJson(server, { type: "ready", mode: "standby" })
+        const freshRing = this.isPendingRingFresh()
+        if (freshRing) {
+          safeSendJson(server, {
+            type: "incoming_call",
+            callId: freshRing.callId,
+            reason: freshRing.reason
+          })
+        }
+        return this.createWebSocketResponse(client)
+      }
+
+      if (!this.env.GEMINI_API_KEY) {
+        return jsonResponse({ error: "GEMINI_API_KEY is not configured" }, 503)
+      }
+
+      // 若前通通話尚未徹底清理，先安全收尾再開新通話，避免同時兩條出站 Gemini WebSocket 雙重計費。
+      if (this.activeSession) {
+        await this.endCall(this.activeSession, "replaced_by_new_call")
+      }
+
+      const freshRing = this.isPendingRingFresh()
+      const requestedCallId = url.searchParams.get("callId")?.trim()
+      const callId = requestedCallId || freshRing?.callId || crypto.randomUUID()
+      const greetingPrompt =
+        freshRing && (!requestedCallId || freshRing.callId === requestedCallId)
+          ? freshRing.greetingPrompt
+          : DEFAULT_CALL_GREETING
+      this.pendingRing = null
+      this.broadcastStandby({ type: "call_answered", callId })
+
+      const { client, server } = this.createWebSocketPair()
+      server.accept?.()
+      await this.startLiveCallBridge(server, householdId, callId, greetingPrompt)
+      return this.createWebSocketResponse(client)
+    }
+
+    return new Response("Not found", { status: 404 })
+  }
+
+  // Hibernation 訊息處理（僅供 standby 待機連線使用）
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const text = await decodeWsPayloadText(message)
+    if (!text) return
+    let parsed: { type?: string; callId?: string }
+    try {
+      parsed = JSON.parse(text) as { type?: string; callId?: string }
+    } catch {
+      return
+    }
+    if (parsed.type === "ping") {
+      safeSendJson(ws, { type: "pong" })
+    } else if (parsed.type === "decline_call") {
+      const callId = parsed.callId ?? this.pendingRing?.callId ?? ""
+      this.pendingRing = null
+      this.broadcastStandby({ type: "call_declined", callId })
+    }
+  }
+
+  async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    safeCloseWs(ws, code, reason)
+  }
+
+  async webSocketError(ws: WebSocket): Promise<void> {
+    safeCloseWs(ws, 1011, "standby_error")
+  }
+
+  private async startLiveCallBridge(
+    clientWs: WebSocket,
+    householdId: number,
+    callId: string,
+    greetingPrompt: string
+  ): Promise<void> {
+    const maxDurationMs = parsePositiveInt(
+      this.env.VOICE_CALL_MAX_DURATION_MS,
+      DEFAULT_VOICE_CALL_MAX_DURATION_MS
+    )
+    const [personaOptions, familyFacts, recentRows] = await Promise.all([
+      loadHouseholdPersonaOptions(this.env, this.env.DB, householdId),
+      repo.getHouseholdFamilyFacts(this.env.DB, householdId),
+      repo.getRecentChatTurns(this.env.DB, householdId)
+    ])
+    const history: ChatTurn[] = recentRows.map((r) => ({ role: r.role, content: r.content }))
+    const systemInstruction = buildVoiceCallSystemPrompt(familyFacts, history, personaOptions)
+
+    const geminiWs = this.createUpstreamSocket(buildGeminiLiveUrl(this.env.GEMINI_API_KEY!))
+    const session: ActiveCallSession = {
+      callId,
+      householdId,
+      clientWs,
+      geminiWs,
+      geminiReady: false,
+      startedAt: this.now(),
+      lastUserAudioAt: null,
+      ttfaSamplesMs: [],
+      waitingForFirstAudio: false,
+      userTranscriptBuf: "",
+      botTranscriptBuf: "",
+      turnCount: 0,
+      cleanedUp: false,
+      distressAlerted: false,
+      maxTimer: setTimeout(() => {
+        void this.endCall(session, "max_duration_reached")
+      }, maxDurationMs),
+      idleTimer: setTimeout(() => {
+        void this.endCall(session, "idle_timeout")
+      }, DEFAULT_VOICE_CALL_IDLE_TIMEOUT_MS)
+    }
+    this.activeSession = session
+
+    const resetIdleTimer = () => {
+      clearTimeout(session.idleTimer)
+      session.idleTimer = setTimeout(() => {
+        void this.endCall(session, "idle_timeout")
+      }, DEFAULT_VOICE_CALL_IDLE_TIMEOUT_MS)
+    }
+
+    const sendSetup = () => {
+      const setupPayload = buildGeminiLiveSetupMessage({
+        model: this.env.GEMINI_LIVE_MODEL?.trim() || DEFAULT_GEMINI_LIVE_MODEL,
+        voiceName: this.env.GEMINI_TTS_VOICE?.trim() || DEFAULT_TTS_VOICE,
+        systemInstruction
+      })
+      safeSendJson(geminiWs, setupPayload)
+    }
+
+    if (geminiWs.readyState === 1) {
+      sendSetup()
+    } else {
+      geminiWs.addEventListener("open", sendSetup)
+    }
+
+    geminiWs.addEventListener("message", (event) => {
+      void this.handleGeminiMessage(session, event.data, maxDurationMs, greetingPrompt)
+    })
+    geminiWs.addEventListener("close", () => {
+      void this.endCall(session, "gemini_closed")
+    })
+    geminiWs.addEventListener("error", () => {
+      void this.endCall(session, "gemini_error")
+    })
+
+    clientWs.addEventListener("message", (event) => {
+      resetIdleTimer()
+      void this.handleClientMessage(session, event.data)
+    })
+    clientWs.addEventListener("close", () => {
+      void this.endCall(session, "client_closed")
+    })
+    clientWs.addEventListener("error", () => {
+      void this.endCall(session, "client_error")
+    })
+  }
+
+  private async handleGeminiMessage(
+    session: ActiveCallSession,
+    rawData: unknown,
+    maxDurationMs: number,
+    greetingPrompt: string
+  ): Promise<void> {
+    if (session.cleanedUp) return
+    const text = await decodeWsPayloadText(rawData)
+    if (!text) return
+    const parsed = parseGeminiLiveServerMessage(text)
+    if (parsed.kind === "invalid") return
+
+    if (parsed.setupComplete && !session.geminiReady) {
+      session.geminiReady = true
+      safeSendJson(session.clientWs, {
+        type: "call_connected",
+        callId: session.callId,
+        maxDurationSec: Math.round(maxDurationMs / 1000)
+      })
+      // 讓小花田在接聽後主動先開口招呼，避免長輩對著無聲畫面不知何時說話。
+      safeSendJson(session.geminiWs, buildGeminiLiveClientGreeting(greetingPrompt))
+    }
+
+    if (parsed.inputTranscript) {
+      session.userTranscriptBuf += parsed.inputTranscript
+      await this.checkAndAlertDistress(session)
+    }
+    if (parsed.outputTranscript) {
+      session.botTranscriptBuf += parsed.outputTranscript
+    }
+
+    if (parsed.interrupted) {
+      session.waitingForFirstAudio = false
+      safeSendJson(session.clientWs, { type: "interrupted" })
+    }
+
+    for (const chunk of parsed.audioChunks) {
+      if (session.waitingForFirstAudio && session.lastUserAudioAt !== null) {
+        const ttfaMs = Math.max(0, this.now() - session.lastUserAudioAt)
+        session.ttfaSamplesMs.push(ttfaMs)
+        session.waitingForFirstAudio = false
+        safeSendJson(session.clientWs, { type: "telemetry", ttfaMs })
+      }
+      safeSendJson(session.clientWs, { type: "audio", data: chunk })
+    }
+
+    if (parsed.turnComplete) {
+      session.turnCount++
+      safeSendJson(session.clientWs, { type: "turn_complete" })
+      await this.flushTranscriptsToDb(session)
+    }
+  }
+
+  private async handleClientMessage(session: ActiveCallSession, rawData: unknown): Promise<void> {
+    if (session.cleanedUp) return
+    const text = await decodeWsPayloadText(rawData)
+    if (!text) return
+    let parsed: { type?: string; data?: string }
+    try {
+      parsed = JSON.parse(text) as { type?: string; data?: string }
+    } catch {
+      return
+    }
+
+    if (parsed.type === "ping") {
+      safeSendJson(session.clientWs, { type: "pong" })
+      return
+    }
+    if (parsed.type === "hangup") {
+      await this.endCall(session, "client_hangup")
+      return
+    }
+    if (parsed.type === "audio" && typeof parsed.data === "string" && parsed.data.length > 0) {
+      if (!session.geminiReady || session.geminiWs.readyState !== 1) return
+      session.lastUserAudioAt = this.now()
+      session.waitingForFirstAudio = true
+      safeSendJson(session.geminiWs, buildGeminiLiveAudioChunk(parsed.data))
+    }
+  }
+
+  private async checkAndAlertDistress(session: ActiveCallSession): Promise<void> {
+    if (session.distressAlerted) return
+    const userText = session.userTranscriptBuf.trim()
+    if (!userText) return
+    const signal = detectElderDistressSignal(userText)
+    if (!signal) return
+
+    session.distressAlerted = true
+    safeLog({ type: "voice_call_distress_detected", detail: signal })
+    try {
+      // 照護紅旗嚴格只私訊照護者，絕不貼進家庭群組。
+      const targets = await getCaregiverLineTargetIds(this.env.DB, this.env, session.householdId)
+      await Promise.all(
+        targets.map((id) =>
+          linePush(
+            id,
+            `⚠️ 小花田在即時語音通話中聽到長輩提到「${signal}」，請立刻打電話或請人關心長輩狀況！`,
+            this.env.LINE_CHANNEL_ACCESS_TOKEN
+          )
+        )
+      )
+    } catch {
+      safeLog({ type: "voice_call_distress_alert_failed" })
+    }
+  }
+
+  private async flushTranscriptsToDb(session: ActiveCallSession): Promise<void> {
+    const userText = session.userTranscriptBuf.trim()
+    const botText = session.botTranscriptBuf.trim()
+    session.userTranscriptBuf = ""
+    session.botTranscriptBuf = ""
+
+    if (!userText && !botText) return
+    try {
+      if (userText) await repo.addChatTurn(this.env.DB, "mom", userText, session.householdId)
+      if (botText) await repo.addChatTurn(this.env.DB, "bot", botText, session.householdId)
+    } catch {
+      safeLog({ type: "voice_call_turn_persist_failed" })
+    }
+  }
+
+  private async endCall(session: ActiveCallSession, reason: string): Promise<void> {
+    if (session.cleanedUp) return
+    session.cleanedUp = true
+    clearTimeout(session.maxTimer)
+    clearTimeout(session.idleTimer)
+    if (this.activeSession === session) this.activeSession = null
+
+    await this.checkAndAlertDistress(session)
+    await this.flushTranscriptsToDb(session)
+
+    safeSendJson(session.clientWs, { type: "call_ended", reason })
+    safeCloseWs(session.clientWs, 1000, reason)
+    safeCloseWs(session.geminiWs, 1000, reason)
+
+    const durationSec = Math.max(0, Math.round((this.now() - session.startedAt) / 1000))
+    const p50TtfaMs = medianMs(session.ttfaSamplesMs)
+    // 僅記錄延遲與統計數字，絕不把長輩語音轉錄原文印入日誌。
+    safeLog({
+      type: "voice_call_ended",
+      status: durationSec,
+      detail: `reason=${reason},turns=${session.turnCount},p50TtfaMs=${p50TtfaMs}`
+    })
+  }
+}
+
+// 供排程或 LINE admin 指令喚醒指定家庭的待機平板響鈴；未綁定 VOICE_CALL_ROOM 時安全回 null。
+export const triggerHouseholdVoiceRing = async (
+  env: Env,
+  householdId: number,
+  payload: { reason: string; greetingPrompt?: string }
+): Promise<{ delivered: number; callId: string } | null> => {
+  if (!env.VOICE_CALL_ROOM) return null
+  const id = env.VOICE_CALL_ROOM.idFromName(`household-${householdId}`)
+  const stub = env.VOICE_CALL_ROOM.get(id)
+  const response = await stub.fetch("https://voice-room.internal/internal/ring", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ householdId, ...payload })
+  })
+  if (!response.ok) return null
+  return (await response.json()) as { delivered: number; callId: string }
+}

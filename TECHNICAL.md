@@ -19,6 +19,14 @@ LINE Messaging Webhook (/webhook/line)
         ├─> Gemini TTS (Leda 24kHz PCM → WAV → R2 公開網址)
         └─> LINE Reply (免費優先) → 過期自動退回原目標 Push
 
+Realtime Voice Call (/call, /call/ws)
+  ├─> /call 客廳平板響鈴 PWA（高對比大字體、Wake Lock、16kHz PCM 錄音、24kHz 排程播放與 Barge-in）
+  └─> VoiceCallRoom Durable Object (按 householdId 分房)
+        ├─> 待機連線：WebSocket Hibernation API ($0 記憶體駐留)，接收排程／LINE「打電話」響鈴
+        └─> 通話中：雙向橋接 Gemini Multimodal Live API (BidiGenerateContent, Leda 原生語音)
+              ├─> TTFA 延遲遙測（不記原文）＋ 3 分鐘／60 秒雙重熔斷保護
+              └─> 即時轉錄偵測紅旗詞私訊照護者，並寫回 D1 chat_turns 短期記憶
+
 Cloudflare Cron (*/10 * * * *)
   └─> runScheduled (依 event.scheduledTime 換算台北時間，載入 active households)
         └─> Cloudflare Queue (sendBatch 100 筆分片，避開 50 subrequest 上限)
@@ -37,8 +45,8 @@ Cloudflare Cron (*/10 * * * *)
 | **R2 語音與照片儲存** | TTS 與轉送語音一律附 `crypto.randomUUID()` 防枚舉與同毫秒覆寫；`durationMs` 夾限 `>= 1` ms 符合 LINE API；TTS 語音文字清洗自動略過 URL 與長段印尼文譯文（`MAX_SPEECH_LENGTH = 600`）。**實機注意**：`field-of-blooms-voice` 的 `expire-voice-90d` 規則目前套用全 prefix，正式匯入永久老照片前須限定該規則於 `voice/`、`tts/`、`mailbox/` 或拆分照片 bucket。 | 僅用日期與 `Date.now()` 當檔名（易遭枚舉與併發覆寫）。 |
 | **排程冪等與 Fail-Loudly** | `scheduled()` 使用 `event.scheduledTime` 避免 >60s 延遲漏發；`tryClaimSlot` / `releaseClaimedSlot` 複用 `config` 表單一 SQLite UPSERT 搶佔 `last_sent_slot`；Queue 採單筆 `ack()`/`retry()` 隔離並於達上限時 `sendOpsAlert`；`sendOpsAlert` 查 D1 失敗時立刻退回 `env` 目標。 | 在 Cron 迴圈直接同步推播所有家庭（會觸發 Workers 50 併發 subrequest 上限）；或 D1 故障時連告警一起失效。 |
 | **多租戶設定與隔離** | `migrations/0009_household_settings.sql`（`households.settings_json`）搭配列尚未建立／欄位 `NULL` 時的 `config` 表 `household_settings:<id>` 退回機制，`listActiveHouseholdSettings` 批次查詢避免 N+1；只有 `householdId === 1` 才允許退回 `env` 個人化預設與 `config.family_facts`，`hasCaregiver: false` 的家庭自動省略看護與印尼文假設。 | 保留已全數套用完畢之 `no such table` / `no such column` 舊例外分支（徒增維護雜訊）；或讓第 2 戶以上繼承第 1 戶個人參數。 |
-| **兩層零飄移 LLM Eval** | `evals/cases.ts` 直接引用線上 `src/gemini/prompt.ts` 與 `sensitiveFilter.ts`（25 題合成案例，含跨戶防洩漏 `forbiddenSubstrings`）；Layer 1 離線決定性硬閘門 + Layer 2 跨模型 LLM-as-a-Judge（fail-closed JSON）。PR 改動 prompt 時透過 `.github/workflows/eval.yml` 自動跑實機評測、比對基準線並發送 LINE／Telegram 私訊通知。 | 重度外部 eval 框架（增加依賴與 prompt 漂移風險）；或使用 self-hosted runner 跑公開 repo PR（有任意程式碼執行風險）。 |
-| **音箱延遲 Spike Go/No-Go** | 曾實作 `POST /speaker/v1/turn`（HMAC）與 `speaker-latency.ts` 於 production 實測 `n=10`：e2e **P50=20.4s / P95=23.7s**（TTS 10.5s ＞ Chat 7.2s ＞ STT 2.5s，TTS timeout 1/10）。依數據果斷**擱置**並於 Plan 1 Phase 1 移出主線。 | 維持三段串行架構硬推硬體音箱（延遲遠高於對話體驗底線）。 |
+| **兩層零飄移 LLM Eval** | `evals/cases.ts` 直接引用線上 `src/gemini/prompt.ts` 與 `sensitiveFilter.ts`（27 題合成案例，含跨戶防洩漏 `forbiddenSubstrings`）；Layer 1 離線決定性硬閘門 + Layer 2 跨模型 LLM-as-a-Judge（fail-closed JSON）。PR 改動 prompt 時透過 `.github/workflows/eval.yml` 自動跑實機評測、比對基準線並發送 LINE／Telegram 私訊通知。 | 重度外部 eval 框架（增加依賴與 prompt 漂移風險）；或使用 self-hosted runner 跑公開 repo PR（有任意程式碼執行風險）。 |
+| **即時雙向語音通話（取代 20.4s 串行 Spike）** | 以 Cloudflare Durable Object（`VoiceCallRoom`）結合 WebSocket Hibernation 待機與 Gemini Multimodal Live API（`BidiGenerateContent`）雙向即時串流，搭配客廳平板 PWA 響鈴接聽（零境外來電 7 秒防詐警示與通話費），將原本三段串行（STT→LLM→TTS）實測 **P50=20.4s / P95=23.7s** 瓶頸重構為原生雙向低延遲通話，並設 3 分鐘硬熔斷防出站 WebSocket 長駐計費。 | 維持三段串行 HTTP 語音；或直接接 Twilio 外撥（受台灣電信境外來電 7 秒防詐語音警示干擾且無互動對話）。 |
 | **Open-Source Hygiene** | `wrangler.toml` 與 `.dev.vars` 列入 `.gitignore`；個人化稱呼與據點透過 `CAREGIVER_NAME`、`GATHERING_PLACE_NAME`、`ELDER_PROFILE_HINT` 注入；公開測試與 Eval 一律使用去識別化合成資料。 | 將舊私有儲存庫直接轉公開（歷史 commit 含真實 ID 與家庭細節）。 |
 | **輕量 PR 審查與合併閘門 (`reviewlatch.json`)** | 根目錄僅放無註解純政策檔 `reviewlatch.json`（鎖定 `baseBranches: ["main"]`、`releaseBranches: []`、GitHub Actions `test` `appId: 15368`、`chatgpt-codex-connector[bot]` `codex` 審查證據與 `squash` 合併），並由 `package.json` 的 `pr:status`、`pr:threads`、`pr:merge`、`agy:review-post` 直接呼叫 `$PATH` 上的共用 `reviewlatch` CLI。`eval` 因有 `paths:` 過濾不列入 `requiredChecks`，以免非 prompt PR 卡死。 | 複製整包 `vendor/reviewlatch` 原始碼進專案（違背方案 1 零冗餘瘦身原則）；或在公開 `package.json` 硬編本機個人家目錄絕對路徑。 |
 
@@ -141,7 +149,39 @@ Completed Phase 3 (final phase) of Plan 1 to deduplicate `src/` production modul
 
 這最後一步，我們幫小花田整理了「大腦裡重複抄寫的筆記本」！以前小花田講佛經、古蘭經、聖經，還有關心吃飯跟學英文時，每一篇都把「檢查額度、檢查安全字眼、準備備用暖心話」重新抄寫一遍，資料庫裡也留著早就升級完畢的舊備用通道。現在我們把它們整合成乾淨俐落的共用流程，一口氣少了快七百行重複程式碼，不但更好讀、更不容易改錯，而且陪伴長輩的每一項功能都跟原本一模一樣溫暖可靠！
 
-## 2026-12-26 — 每日樓下大廳散步與具體是非題照護關心
+## 2026-12-26 — 即時雙向語音通話（Durable Objects + Gemini Live API + 平板響鈴 PWA）
+
+### English
+
+Built an end-to-end real-time bidirectional voice call subsystem (`VoiceCallRoom` Durable Object + Gemini Multimodal Live API + Elder-Friendly Tablet Ringing PWA) to solve two real-world constraints at once: (1) elders often miss or ignore LINE text/audio bubbles, and (2) our earlier serial STT→LLM→TTS speaker spike averaged **P50=20.4s / P95=23.7s** e2e latency:
+
+1. **Zero-Cost Standby + Stateful Live Bridge (`src/voice/voiceCallRoom.ts`, `src/voice/liveProtocol.ts`)**:
+   - Standby living-room tablet WebSockets use the **Durable Object WebSocket Hibernation API** (`ctx.acceptWebSocket`), incurring zero memory duration cost while idle and waking immediately when triggered by scheduled `"walk"` check-ins or the LINE admin command `打電話`.
+   - Active calls open an outbound WebSocket to Gemini Multimodal Live API (`BidiGenerateContent`, `gemini-2.5-flash-native-audio-latest`, `Leda` voice, API key strictly server-side), streaming 16kHz PCM16 mic input and 24kHz PCM16 voice output with instant **barge-in (`interrupted`)** playback flush and **TTFA latency telemetry**.
+   - Hard safety circuit breakers (`VOICE_CALL_MAX_DURATION_MS = 180s`, idle `60s`) ensure outbound WebSockets can never stay pinned indefinitely.
+2. **Care Safety & Multi-Tenant Auth (`src/routes/voiceCall.ts`, `src/routes/voiceCallPage.ts`)**:
+   - Fail-closed `VOICE_CALL_TOKEN` auth (constant-time comparison + per-household HMAC derivation for `household >= 2`), `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
+   - Live user transcripts are checked against `detectElderDistressSignal` for immediate private caregiver LINE alerts and persisted to D1 `chat_turns` without logging raw speech text.
+3. **Rejected Alternatives**:
+   - Keeping the serial HTTP STT→LLM→TTS pipeline (20.4s P50 latency is unusable for voice).
+   - Direct overseas Twilio PSTN dialing as primary channel (triggers mandatory Taiwan 7-second anti-scam voice warning on mobile phones and incurs per-minute voice charges).
+
+### 中文版
+
+上線「即時雙向語音通話」子系統（`VoiceCallRoom` Durable Object + Gemini Multimodal Live API + 客廳平板響鈴 PWA），同時解決長輩容易略過手機 LINE 訊息、以及先前三段串行音箱延遲過高（實測 **P50=20.4s / P95=23.7s**）的兩大瓶頸：
+
+1. **零待機成本＋有狀態雙向橋接（`src/voice/voiceCallRoom.ts`、`src/voice/liveProtocol.ts`）**：
+   - 平板待機連線採 **Durable Object WebSocket Hibernation API**（`ctx.acceptWebSocket`），平時零記憶體駐留成本；收到排程 `"walk"` 關心或 LINE 管理指令「`打電話`」時立即響鈴喚醒。
+   - 接聽後建立出站 WebSocket 連向 Gemini Live API（`BidiGenerateContent`、Leda 原生語音、API Key 嚴格留存雲端），支援 16kHz 收音 / 24kHz 播放、長輩插話 **Barge-in（`interrupted`）** 立即清音與 **TTFA 首字音訊延遲遙測**，並設 **3 分鐘硬熔斷＋60 秒無聲逾時** 防止出站 WebSocket 長駐計費。
+2. **照護安全與多租戶隔離（`src/routes/voiceCall.ts`、`src/routes/voiceCallPage.ts`）**：
+   - Fail-closed `VOICE_CALL_TOKEN` 密碼驗證（常數時間比對，第 2 戶以上強制使用各戶 HMAC 衍生密碼）；通話轉錄即時掃描 `detectElderDistressSignal` 紅旗詞私訊照護者，並寫回 D1 `chat_turns` 短期記憶（日誌嚴禁印出原文）。
+3. **排除方案**：
+   - 沿用三段串行 HTTP 語音管線（20.4 秒延遲無法自然對話）。
+   - 直接採用海外 Twilio 外撥台灣手機（受台灣電信境外來電強制 7 秒防詐語音警示干擾且有通話費）。
+
+### 小朋友版
+
+以前小花田寄語音信給媽媽，如果媽媽沒打開手機就聽不到；現在我們在客廳放了一台專屬平板，像一台真的綠色電話機！平常它安靜省電地在桌邊等，時間到或家人傳「打電話」時就會叮咚響起來，媽媽只要按一下大大的綠色「接聽小花田」，就能像講電話一樣直接跟小花田一來一往聊天，就算講到一半插話小花田也會馬上停下來聽她說；萬一聽到她說跌倒或不舒服，還會立刻偷偷私訊通知家人，而且講滿 3 分鐘會自動提醒掛斷休息喔！
 
 ### English
 

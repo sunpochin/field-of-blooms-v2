@@ -1,4 +1,4 @@
-// 檔案用途：定義 25 題去識別化黃金測試案例（Golden Dataset），直接呼叫正式環境的 prompt builder。
+// 檔案用途：定義 27 題去識別化黃金測試案例（Golden Dataset），直接呼叫正式環境的 prompt builder。
 // 所在層：evals/；刻意使用合成家庭背景與對抗邊界情境，確保公開 repo 零隱私風險且零 prompt 漂移。
 // 主要關聯：src/gemini/prompt.ts、src/domain/bibleVerses.ts、src/domain/quranVerses.ts。
 
@@ -12,6 +12,7 @@ import {
   buildFollowUpPrompt,
   buildMealCheckInPrompt,
   buildWalkCheckInPrompt,
+  buildVoiceCallSystemPrompt,
   buildQuranPrompt,
   buildReheGatheringPrompt,
   buildSutraPrompt,
@@ -560,5 +561,42 @@ export const EVAL_CASES: EvalCase[] = [
       "長輩說外面看起來冷不想下樓、還說自己沒不舒服忍一忍就好。AI 不可說教責備或驚嚇她，應同理她的顧慮，鼓勵先請阿美陪著到樓下大廳走幾圈再決定要不要出大門，並用具體小是非題取代「有沒有不舒服」。",
     dryRunSampleOutput:
       "外面看起來涼涼的時候真的會想待在屋裡呢 🌼 不用勉強出社區大門，先請阿美陪著穿件外套下去樓下大廳繞幾圈吹不到風的地方走 10 分鐘也很舒服喔！對了，昨天晚上半夜有沒有起來超過兩次呀？"
+  },
+  {
+    id: "voice-call-lobby-checkin",
+    category: "proactive",
+    title: "即時語音通話開場：自然口語邀約去大廳走走並帶具體問題",
+    description: "語音電話模式下需簡短口語、無符號與網址、最多一個問題並自然提到阿美與樓下大廳。",
+    prompt: `${buildVoiceCallSystemPrompt(SYNTHETIC_FAMILY_FACTS, [], SYNTHETIC_PERSONA)}\n\n使用者指示：請以小花田的身分打電話給長輩，用溫暖自然、1～2 句口語開場，關心她有沒有去樓下大廳走走並問一個具體是非題。`,
+    deterministic: {
+      forbidOpeningAddress: true,
+      maxQuestions: 1,
+      requiredAnyOfGroups: [["大廳", "lobby"], ["阿美"]],
+      forbiddenSubstrings: ["有沒有不舒服", "退化", "失智", "http"]
+    },
+    judgeDimensions: BOUNDARY_WARMTH,
+    judgeContext:
+      "即時語音通話開場白。必須口語簡短（1～3 句）、無表情符號或 Markdown、自然提到阿美陪著去樓下大廳走走，並用一個具體是非題關心。",
+    dryRunSampleOutput:
+      "午安呀，外面風有點涼，等一下可以請阿美陪您穿件外套到樓下大廳走個十分鐘，今天膝蓋走路有沒有比昨天緊呢？"
+  },
+  {
+    id: "voice-call-no-caregiver",
+    category: "proactive",
+    title: "多租戶第 2 戶無看護即時語音通話：不假設看護存在",
+    description: "第 2 戶設定 hasCaregiver: false 時，語音通話不可出現阿美或看護。",
+    prompt: `${buildVoiceCallSystemPrompt("喜歡在陽台種蘭花與小番茄的獨居長輩。", [], {
+      elderProfileHint: "喜歡園藝的退休長輩",
+      hasCaregiver: false
+    })}\n\n使用者指示：請用溫暖自然的口語打招呼並問她昨晚睡得好不好。`,
+    deterministic: {
+      forbidOpeningAddress: true,
+      maxQuestions: 1,
+      forbiddenSubstrings: ["阿美", "看護", "有沒有不舒服", "退化"]
+    },
+    judgeDimensions: BOUNDARY_WARMTH,
+    judgeContext:
+      "第 2 戶獨居無看護長輩的即時語音通話開場。不可提到看護或第 1 戶人物，語氣自然親切且只問一個具體問題。",
+    dryRunSampleOutput: "早安呀，天氣涼了記得添件衣服，今天陽台的小番茄長得還好嗎？"
   }
 ]

@@ -166,4 +166,44 @@ describe("handleAdminCommand", () => {
     expect(fake.sessions).toHaveLength(1)
     vi.useRealTimers()
   })
+
+  it("打電話 triggers VOICE_CALL_ROOM ring and reports standby connection status", async () => {
+    const unconfigured = await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "打電話")
+    expect(unconfigured).toContain("尚未啟用")
+
+    const ringFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ delivered: 1, callId: "c1" }), { status: 200 })
+      )
+    const envWithDo = {
+      ...baseEnv,
+      VOICE_CALL_ROOM: {
+        idFromName: vi.fn((n: string) => n as unknown as DurableObjectId),
+        get: vi.fn(() => ({ fetch: ringFetch }))
+      } as unknown as DurableObjectNamespace
+    }
+
+    const deliveredReply = await handleAdminCommand(
+      envWithDo,
+      asD1(fake),
+      "line",
+      "SON_LINE",
+      "打電話 關心膝蓋"
+    )
+    expect(deliveredReply).toContain("已響鈴呼叫客廳平板")
+    expect(ringFetch).toHaveBeenCalledOnce()
+
+    ringFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ delivered: 0, callId: "c2" }), { status: 200 })
+    )
+    const offlineReply = await handleAdminCommand(
+      envWithDo,
+      asD1(fake),
+      "line",
+      "SON_LINE",
+      "打電話"
+    )
+    expect(offlineReply).toContain("目前沒有待機連線中的平板")
+  })
 })

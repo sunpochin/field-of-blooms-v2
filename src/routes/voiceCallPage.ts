@@ -1,0 +1,658 @@
+// 檔案用途：產生高對比、大字體且支援響鈴與雙向語音通話的客廳平板 PWA 頁面與 Manifest。
+// 所在層：src/routes；由 src/routes/voiceCall.ts 驗證密碼後回傳給長輩客廳平板使用。
+// 主要關聯：src/routes/voiceCall.ts、src/voice/voiceCallRoom.ts。
+
+export const renderVoiceCallManifest = (): string =>
+  JSON.stringify(
+    {
+      name: "小花田電話",
+      short_name: "小花田",
+      start_url: "/call",
+      display: "standalone",
+      background_color: "#fbf8f1",
+      theme_color: "#2f6f4e",
+      icons: []
+    },
+    null,
+    2
+  )
+
+// 回傳單頁無外部 CDN 依賴的 PWA HTML：內含 Web Audio 16kHz 降採樣錄音（AudioWorklet + ScriptProcessor 備援）、
+// 24kHz 無縫排程播放、Barge-in 立即清佇列、Wake Lock 與自動重連待機。
+export const renderVoiceCallHtml = (): string => `<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <title>小花田電話</title>
+  <link rel="manifest" href="/call/manifest.webmanifest" />
+  <style>
+    :root {
+      --bg: #fbf8f1;
+      --card: #ffffff;
+      --ink: #1e2a22;
+      --muted: #54665a;
+      --green: #236b43;
+      --green-light: #e5f4ea;
+      --red: #b42318;
+      --amber: #9a5b13;
+      --border: #dfd8c8;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Noto Sans TC", "PingFang TC", sans-serif;
+    }
+    body.ringing {
+      animation: pulseBg 1.2s ease-in-out infinite;
+    }
+    @keyframes pulseBg {
+      0%, 100% { background: #eef9f0; }
+      50% { background: #cdecd6; }
+    }
+    .shell {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 28px 20px 24px;
+      max-width: 720px;
+      margin: 0 auto;
+    }
+    .top-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 20px;
+      color: var(--muted);
+      gap: 12px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 16px;
+      border-radius: 999px;
+      background: var(--card);
+      border: 2px solid var(--border);
+      font-weight: 600;
+    }
+    .dot {
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: #9ca3af;
+    }
+    .dot.online { background: #16a34a; }
+    .dot.calling { background: #ea580c; }
+    .panel {
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 24px;
+      margin: auto 0;
+      padding: 28px 20px;
+      background: var(--card);
+      border: 2px solid var(--border);
+      border-radius: 32px;
+      box-shadow: 0 12px 32px rgba(30, 42, 34, 0.08);
+    }
+    .panel.active { display: flex; }
+    .avatar {
+      font-size: 84px;
+      line-height: 1;
+    }
+    .headline {
+      margin: 0;
+      font-size: clamp(36px, 6vw, 48px);
+      line-height: 1.25;
+      font-weight: 800;
+      letter-spacing: 0.02em;
+    }
+    .subtext {
+      margin: 0;
+      font-size: clamp(22px, 3.6vw, 28px);
+      line-height: 1.45;
+      color: var(--muted);
+    }
+    .timer {
+      font-size: 40px;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      color: var(--green);
+    }
+    .btn {
+      width: 100%;
+      min-height: 96px;
+      padding: 20px 28px;
+      border: none;
+      border-radius: 28px;
+      font-size: clamp(28px, 4.5vw, 34px);
+      font-weight: 800;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      transition: transform 0.08s ease;
+    }
+    .btn:active { transform: scale(0.98); }
+    .btn-primary { background: var(--green); color: #ffffff; }
+    .btn-danger { background: var(--red); color: #ffffff; }
+    .btn-secondary {
+      min-height: 72px;
+      font-size: 24px;
+      background: #f2ede2;
+      color: var(--ink);
+      border: 2px solid var(--border);
+    }
+    .btn-small {
+      width: auto;
+      min-height: 56px;
+      padding: 12px 22px;
+      border-radius: 999px;
+      font-size: 20px;
+      font-weight: 700;
+      background: var(--green-light);
+      color: var(--green);
+      border: 2px solid #b7dfc4;
+    }
+    .footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 16px;
+      color: var(--muted);
+      padding-top: 16px;
+    }
+    .wave {
+      width: 120px;
+      height: 120px;
+      border-radius: 50%;
+      background: var(--green-light);
+      border: 6px solid var(--green);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 54px;
+      animation: breathe 1.8s ease-in-out infinite;
+    }
+    @keyframes breathe {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.08); }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="top-bar">
+      <div class="pill">
+        <span id="connDot" class="dot"></span>
+        <span id="connText">正在連線…</span>
+      </div>
+      <div class="pill" id="audioUnlockBadge">聲音未解鎖</div>
+    </div>
+
+    <section id="panelStandby" class="panel active">
+      <div class="avatar">🌼</div>
+      <h1 class="headline">小花田待命中</h1>
+      <p class="subtext">平時放在客廳桌上看著就好，想聊天時隨時按下面綠色大按鈕。</p>
+      <button id="btnCallOut" class="btn btn-primary" type="button">📞 主動打給小花田</button>
+      <button id="btnTestSound" class="btn btn-small" type="button">🔔 測試鈴聲 / 開啟聲音</button>
+    </section>
+
+    <section id="panelRinging" class="panel">
+      <div class="wave">📞</div>
+      <h1 class="headline">小花田打電話來囉！</h1>
+      <p id="ringReason" class="subtext">來跟您聊聊天</p>
+      <button id="btnAnswer" class="btn btn-primary" type="button">📞 接聽小花田</button>
+      <button id="btnDecline" class="btn btn-secondary" type="button">晚點再說</button>
+    </section>
+
+    <section id="panelInCall" class="panel">
+      <div class="wave" id="callWave">🌼</div>
+      <h1 class="headline" id="callStatusTitle">小花田正在說話…</h1>
+      <div class="timer" id="callTimer">00:00</div>
+      <p class="subtext" id="callHint">直接對著平板說話就可以囉，不用按任何鍵</p>
+      <button id="btnHangup" class="btn btn-danger" type="button">掛斷電話</button>
+    </section>
+
+    <section id="panelError" class="panel">
+      <div class="avatar">⚠️</div>
+      <h1 class="headline">連線暫時中斷</h1>
+      <p id="errorMessage" class="subtext">請確認網路連線或請家人重新整理此頁面。</p>
+      <button id="btnBackStandby" class="btn btn-secondary" type="button">回到待機畫面</button>
+    </section>
+
+    <div class="footer">
+      <span>小花田客廳語音電話</span>
+      <span id="latencyBadge">延遲: -- ms</span>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      var params = new URLSearchParams(window.location.search);
+      var tokenFromUrl = params.get("token");
+      var hhFromUrl = params.get("household");
+      if (tokenFromUrl) {
+        try { localStorage.setItem("fob_voice_token", tokenFromUrl); } catch (e) {}
+      }
+      if (hhFromUrl) {
+        try { localStorage.setItem("fob_voice_household", hhFromUrl); } catch (e) {}
+      }
+      var token = tokenFromUrl || (function () { try { return localStorage.getItem("fob_voice_token") || ""; } catch (e) { return ""; } })();
+      var household = hhFromUrl || (function () { try { return localStorage.getItem("fob_voice_household") || "1"; } catch (e) { return "1"; } })();
+
+      var connDot = document.getElementById("connDot");
+      var connText = document.getElementById("connText");
+      var audioUnlockBadge = document.getElementById("audioUnlockBadge");
+      var ringReasonEl = document.getElementById("ringReason");
+      var callStatusTitle = document.getElementById("callStatusTitle");
+      var callTimerEl = document.getElementById("callTimer");
+      var errorMessageEl = document.getElementById("errorMessage");
+      var latencyBadge = document.getElementById("latencyBadge");
+
+      var panels = {
+        standby: document.getElementById("panelStandby"),
+        ringing: document.getElementById("panelRinging"),
+        inCall: document.getElementById("panelInCall"),
+        error: document.getElementById("panelError")
+      };
+
+      var standbyWs = null;
+      var standbyPingTimer = null;
+      var standbyRetryDelay = 1000;
+      var callWs = null;
+      var currentRingCallId = "";
+      var wakeLock = null;
+
+      var audioCtx = null;
+      var micStream = null;
+      var micWorkletNode = null;
+      var micScriptNode = null;
+      var micSource = null;
+      var nextPlayTime = 0;
+      var activePlaybackSources = [];
+      var ringtoneTimer = null;
+      var callTimerInterval = null;
+      var callStartedAt = 0;
+
+      function showPanel(name) {
+        document.body.classList.toggle("ringing", name === "ringing");
+        Object.keys(panels).forEach(function (k) {
+          panels[k].classList.toggle("active", k === name);
+        });
+      }
+
+      function setConnState(state, label) {
+        connDot.className = "dot" + (state ? " " + state : "");
+        connText.textContent = label;
+      }
+
+      async function requestWakeLock() {
+        try {
+          if ("wakeLock" in navigator && !wakeLock) {
+            wakeLock = await navigator.wakeLock.request("screen");
+            wakeLock.addEventListener("release", function () { wakeLock = null; });
+          }
+        } catch (e) {}
+      }
+
+      document.addEventListener("visibilitychange", function () {
+        if (document.visibilityState === "visible") requestWakeLock();
+      });
+
+      function ensureAudioContext() {
+        if (!audioCtx) {
+          var Ctx = window.AudioContext || window.webkitAudioContext;
+          audioCtx = new Ctx();
+        }
+        if (audioCtx.state === "suspended") {
+          return audioCtx.resume().then(function () {
+            audioUnlockBadge.textContent = "聲音已開啟";
+          });
+        }
+        audioUnlockBadge.textContent = "聲音已開啟";
+        return Promise.resolve();
+      }
+
+      function playSingleChime() {
+        if (!audioCtx || audioCtx.state !== "running") return;
+        var now = audioCtx.currentTime;
+        [523.25, 659.25].forEach(function (freq, idx) {
+          var osc = audioCtx.createOscillator();
+          var gain = audioCtx.createGain();
+          osc.type = "sine";
+          osc.frequency.value = freq;
+          gain.gain.setValueAtTime(0.001, now + idx * 0.18);
+          gain.gain.exponentialRampToValueAtTime(0.18, now + idx * 0.18 + 0.03);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.18 + 0.45);
+          osc.connect(gain);
+          gain.connect(audioCtx.destination);
+          osc.start(now + idx * 0.18);
+          osc.stop(now + idx * 0.18 + 0.48);
+        });
+      }
+
+      function startRingtone() {
+        stopRingtone();
+        ensureAudioContext().then(playSingleChime).catch(function () {});
+        ringtoneTimer = setInterval(function () {
+          playSingleChime();
+        }, 2200);
+      }
+
+      function stopRingtone() {
+        if (ringtoneTimer) {
+          clearInterval(ringtoneTimer);
+          ringtoneTimer = null;
+        }
+      }
+
+      function flushPlayback() {
+        activePlaybackSources.forEach(function (src) {
+          try { src.stop(); } catch (e) {}
+        });
+        activePlaybackSources = [];
+        if (audioCtx) nextPlayTime = audioCtx.currentTime;
+      }
+
+      function playPcm24kChunk(base64) {
+        if (!audioCtx) return;
+        var binary = atob(base64);
+        var len = binary.length;
+        var bytes = new Uint8Array(len);
+        for (var i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
+        var view = new DataView(bytes.buffer);
+        var sampleCount = Math.floor(len / 2);
+        if (sampleCount === 0) return;
+
+        var buffer = audioCtx.createBuffer(1, sampleCount, 24000);
+        var channel = buffer.getChannelData(0);
+        for (var s = 0; s < sampleCount; s++) {
+          channel[s] = view.getInt16(s * 2, true) / 32768;
+        }
+
+        var source = audioCtx.createBufferSource();
+        source.buffer = buffer;
+        source.connect(audioCtx.destination);
+        var startAt = Math.max(audioCtx.currentTime + 0.02, nextPlayTime);
+        nextPlayTime = startAt + buffer.duration;
+        activePlaybackSources.push(source);
+        source.onended = function () {
+          activePlaybackSources = activePlaybackSources.filter(function (x) { return x !== source; });
+          if (activePlaybackSources.length === 0 && callWs) {
+            callStatusTitle.textContent = "請您說，我在聽…";
+          }
+        };
+        callStatusTitle.textContent = "小花田正在說話…";
+        source.start(startAt);
+      }
+
+      function float32ToPcm16Base64(float32, inputRate) {
+        var targetRate = 16000;
+        var ratio = inputRate / targetRate;
+        var outLen = Math.max(1, Math.floor(float32.length / ratio));
+        var pcm = new Int16Array(outLen);
+        for (var i = 0; i < outLen; i++) {
+          var start = Math.floor(i * ratio);
+          var end = Math.min(float32.length, Math.floor((i + 1) * ratio));
+          var sum = 0;
+          var count = 0;
+          for (var j = start; j < end; j++) { sum += float32[j]; count++; }
+          var sample = count > 0 ? sum / count : float32[start] || 0;
+          var clamped = Math.max(-1, Math.min(1, sample));
+          pcm[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+        }
+        var bytes = new Uint8Array(pcm.buffer);
+        var bin = "";
+        for (var k = 0; k < bytes.length; k++) bin += String.fromCharCode(bytes[k]);
+        return btoa(bin);
+      }
+
+      async function startMicCapture() {
+        await ensureAudioContext();
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true
+          }
+        });
+        micSource = audioCtx.createMediaStreamSource(micStream);
+        var inputRate = audioCtx.sampleRate;
+        var buffered = [];
+        var minSamples = Math.floor(inputRate * 0.1);
+
+        var pushChunk = function (samples) {
+          for (var i = 0; i < samples.length; i++) buffered.push(samples[i]);
+          if (buffered.length >= minSamples && callWs && callWs.readyState === 1) {
+            var arr = new Float32Array(buffered);
+            buffered = [];
+            var b64 = float32ToPcm16Base64(arr, inputRate);
+            callWs.send(JSON.stringify({ type: "audio", data: b64 }));
+          }
+        };
+
+        if (audioCtx.audioWorklet && window.Blob) {
+          try {
+            var workletCode =
+              "class FobMicProcessor extends AudioWorkletProcessor {" +
+              "  process(inputs) {" +
+              "    var input = inputs[0] && inputs[0][0];" +
+              "    if (input) this.port.postMessage(input);" +
+              "    return true;" +
+              "  }" +
+              "}" +
+              "registerProcessor('fob-mic-processor', FobMicProcessor);";
+            var blobUrl = URL.createObjectURL(new Blob([workletCode], { type: "application/javascript" }));
+            await audioCtx.audioWorklet.addModule(blobUrl);
+            URL.revokeObjectURL(blobUrl);
+            micWorkletNode = new AudioWorkletNode(audioCtx, "fob-mic-processor");
+            micWorkletNode.port.onmessage = function (ev) { pushChunk(ev.data); };
+            micSource.connect(micWorkletNode);
+            micWorkletNode.connect(audioCtx.destination);
+            return;
+          } catch (e) {}
+        }
+
+        micScriptNode = audioCtx.createScriptProcessor(4096, 1, 1);
+        micScriptNode.onaudioprocess = function (ev) {
+          pushChunk(ev.inputBuffer.getChannelData(0));
+        };
+        micSource.connect(micScriptNode);
+        micScriptNode.connect(audioCtx.destination);
+      }
+
+      function stopMicCapture() {
+        if (micWorkletNode) { try { micWorkletNode.disconnect(); } catch (e) {} micWorkletNode = null; }
+        if (micScriptNode) { try { micScriptNode.disconnect(); } catch (e) {} micScriptNode = null; }
+        if (micSource) { try { micSource.disconnect(); } catch (e) {} micSource = null; }
+        if (micStream) {
+          micStream.getTracks().forEach(function (t) { t.stop(); });
+          micStream = null;
+        }
+      }
+
+      function startCallTimer() {
+        stopCallTimer();
+        callStartedAt = Date.now();
+        callTimerEl.textContent = "00:00";
+        callTimerInterval = setInterval(function () {
+          var sec = Math.floor((Date.now() - callStartedAt) / 1000);
+          var mm = String(Math.floor(sec / 60)).padStart(2, "0");
+          var ss = String(sec % 60).padStart(2, "0");
+          callTimerEl.textContent = mm + ":" + ss;
+        }, 1000);
+      }
+
+      function stopCallTimer() {
+        if (callTimerInterval) {
+          clearInterval(callTimerInterval);
+          callTimerInterval = null;
+        }
+      }
+
+      function buildWsUrl(mode, callId) {
+        var proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        var u = proto + "//" + window.location.host + "/call/ws?mode=" + encodeURIComponent(mode) +
+          "&household=" + encodeURIComponent(household) +
+          "&token=" + encodeURIComponent(token);
+        if (callId) u += "&callId=" + encodeURIComponent(callId);
+        return u;
+      }
+
+      function connectStandby() {
+        if (standbyWs) {
+          try { standbyWs.close(); } catch (e) {}
+          standbyWs = null;
+        }
+        setConnState("", "正在連線…");
+        var ws = new WebSocket(buildWsUrl("standby"));
+        standbyWs = ws;
+
+        ws.onopen = function () {
+          standbyRetryDelay = 1000;
+          setConnState("online", "待機連線中");
+          requestWakeLock();
+          if (standbyPingTimer) clearInterval(standbyPingTimer);
+          standbyPingTimer = setInterval(function () {
+            if (ws.readyState === 1) ws.send(JSON.stringify({ type: "ping" }));
+          }, 30000);
+        };
+
+        ws.onmessage = function (ev) {
+          try {
+            var msg = JSON.parse(ev.data);
+            if (msg.type === "incoming_call" && !callWs) {
+              currentRingCallId = msg.callId || "";
+              ringReasonEl.textContent = msg.reason || "小花田想跟您說說話";
+              showPanel("ringing");
+              startRingtone();
+            } else if ((msg.type === "call_answered" || msg.type === "call_declined") && !callWs) {
+              stopRingtone();
+              showPanel("standby");
+            }
+          } catch (e) {}
+        };
+
+        ws.onclose = function () {
+          if (standbyPingTimer) { clearInterval(standbyPingTimer); standbyPingTimer = null; }
+          if (!callWs) setConnState("", "重新連線中…");
+          var waitMs = standbyRetryDelay;
+          standbyRetryDelay = Math.min(15000, standbyRetryDelay * 2);
+          setTimeout(connectStandby, waitMs);
+        };
+      }
+
+      async function beginCall(callId) {
+        stopRingtone();
+        showPanel("inCall");
+        callStatusTitle.textContent = "正在接通小花田…";
+        setConnState("calling", "通話中");
+        latencyBadge.textContent = "延遲: -- ms";
+
+        try {
+          await ensureAudioContext();
+          await startMicCapture();
+        } catch (err) {
+          stopMicCapture();
+          errorMessageEl.textContent = "需要麥克風權限才能跟小花田講電話，請允許瀏覽器使用麥克風。";
+          showPanel("error");
+          setConnState("online", "待機連線中");
+          return;
+        }
+
+        var ws = new WebSocket(buildWsUrl("call", callId));
+        callWs = ws;
+        nextPlayTime = audioCtx ? audioCtx.currentTime : 0;
+
+        ws.onmessage = function (ev) {
+          try {
+            var msg = JSON.parse(ev.data);
+            if (msg.type === "call_connected") {
+              startCallTimer();
+              callStatusTitle.textContent = "小花田打招呼中…";
+            } else if (msg.type === "audio" && msg.data) {
+              playPcm24kChunk(msg.data);
+            } else if (msg.type === "interrupted") {
+              flushPlayback();
+              callStatusTitle.textContent = "請您說，我在聽…";
+            } else if (msg.type === "telemetry" && typeof msg.ttfaMs === "number") {
+              latencyBadge.textContent = "延遲: " + msg.ttfaMs + " ms";
+            } else if (msg.type === "turn_complete") {
+              if (activePlaybackSources.length === 0) {
+                callStatusTitle.textContent = "請您說，我在聽…";
+              }
+            } else if (msg.type === "call_ended") {
+              cleanupCall(true);
+            }
+          } catch (e) {}
+        };
+
+        ws.onclose = function () { cleanupCall(false); };
+        ws.onerror = function () { cleanupCall(false); };
+      }
+
+      function cleanupCall(graceful) {
+        if (callWs) {
+          var ws = callWs;
+          callWs = null;
+          try {
+            if (ws.readyState === 1 && graceful) ws.send(JSON.stringify({ type: "hangup" }));
+            ws.close();
+          } catch (e) {}
+        }
+        stopMicCapture();
+        flushPlayback();
+        stopCallTimer();
+        currentRingCallId = "";
+        setConnState(standbyWs && standbyWs.readyState === 1 ? "online" : "", standbyWs && standbyWs.readyState === 1 ? "待機連線中" : "正在連線…");
+        showPanel("standby");
+      }
+
+      document.getElementById("btnTestSound").addEventListener("click", function () {
+        ensureAudioContext().then(playSingleChime).catch(function () {});
+        requestWakeLock();
+      });
+
+      document.getElementById("btnCallOut").addEventListener("click", function () {
+        beginCall("");
+      });
+
+      document.getElementById("btnAnswer").addEventListener("click", function () {
+        beginCall(currentRingCallId);
+      });
+
+      document.getElementById("btnDecline").addEventListener("click", function () {
+        stopRingtone();
+        if (standbyWs && standbyWs.readyState === 1) {
+          standbyWs.send(JSON.stringify({ type: "decline_call", callId: currentRingCallId }));
+        }
+        currentRingCallId = "";
+        showPanel("standby");
+      });
+
+      document.getElementById("btnHangup").addEventListener("click", function () {
+        cleanupCall(true);
+      });
+
+      document.getElementById("btnBackStandby").addEventListener("click", function () {
+        showPanel("standby");
+      });
+
+      connectStandby();
+    })();
+  </script>
+</body>
+</html>
+`
