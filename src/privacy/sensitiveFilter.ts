@@ -3,7 +3,7 @@
 // 主要關聯：src/domain/chat.ts 與 test/privacy/sensitiveFilter.test.ts。
 
 // LLM 輸出的最後一道防線：即使 prompt 已禁止，模型仍可能說出這些字眼。
-// 命中就整句丟棄、退回罐頭回覆——寧可無聊，不可傷人（媽媽有憂鬱症，鐵律級敏感）。
+// 命中就整句丟棄、退回罐頭回覆——寧可無聊，不可傷人（避免對情緒敏感的高齡長輩造成標籤化或壓力）。
 const BLOCKED_WORDS = [
   "失智",
   "癡呆",

@@ -6,6 +6,36 @@
 
 # TECHNICAL.md
 
+## 2026-12-26 — 公開作品集門面升級與隱私去識別化 (Portfolio README Upgrade & Public Privacy De-identification)
+
+### English
+
+Upgraded the public repository entry point and scrubbed real family health context and internal workspace identifiers before featuring `field-of-blooms-v2` as an external AI-native PM / QA / TPM portfolio showcase:
+
+1. **Portfolio-Grade `README.md` Front Door (`README.md`)**:
+   - Replaced stale Phase 1 status text and outdated `20`-case eval count with verified current production posture: multi-tenant Cloudflare Workers + D1 + R2 + Queues + Cron architecture, **36 test files / 306 Vitest unit tests**, **22-case zero-drift two-tier LLM Eval**, empirical speaker latency Go/No-Go data (`P50=20.4s / P95=23.7s`), and automated PR CI + Eval workflows.
+2. **Public Document & Comment De-identification (`PLAN.md`, `PROGRESS.md`, `TECHNICAL.md`, `src/privacy/sensitiveFilter.ts`, `src/domain/adminCommands.ts`, `test/domain/adminCommands.test.ts`)**:
+   - Removed specific family medical disclosures, clinical follow-up details, and private local vault/workspace names while retaining 100% of product trade-offs, non-goals, and architectural decisions.
+   - Added File Orientation Headers to `PLAN.md` and `PROGRESS.md` per `AGENTS.md`.
+3. **Rejected Alternatives**:
+   - Creating a separate sanitized mirror repo (rejected because maintaining two copies causes drift and hides real commit/PR engineering discipline; cleaning public docs directly keeps one authentic source of truth).
+   - Fabricating or checking in a synthetic `evals/baselines/default.json` without live API runs (explicitly rejected; baseline snapshots must come from real provider runs via `npm run eval:baseline`).
+
+### 中文版
+
+為讓本公開儲存庫適合作為對外作品集（AI-native PM / QA / TPM 履歷展示），同步完成門面升級與公開內容隱私去識別化：
+
+1. **門面文件升級（`README.md`）**：
+   - 更新過時的「Phase 1 開發中」與「20 題案例」標示，改於首屏呈現產品 Non-goals、系統架構圖、音箱延遲實測 Go/No-Go 決策（P50=20.4s / P95=23.7s）、兩層零飄移 LLM Eval（22 題合成案例＋跨模型裁判）、36 檔 / 306 項單元測試與多租戶無停機演進設計。
+2. **文件與程式碼註解去識別化（`PLAN.md`、`PROGRESS.md`、`TECHNICAL.md`、`src/privacy/sensitiveFilter.ts`、`src/domain/adminCommands.ts`、`test/domain/adminCommands.test.ts`）**：
+   - 移除特定家屬醫療狀況、就醫時程與私人本機儲存庫名稱，完整保留產品設計取捨、防呆邊界與技術決策脈絡，並依 `AGENTS.md` 補齊 `PLAN.md` 與 `PROGRESS.md` 的檔案用途導覽。
+3. **排除方案**：
+   - 不另建獨立作品集複製品（避免雙份同步漂移並失去真實開發紀錄），也不以假資料偽造 `evals/baselines/default.json`（須待配置 API Key 後以 `npm run eval:baseline` 產生實機基準線）。
+
+### 小朋友版
+
+我們幫小花田整理好了對外介紹的看板，把家裡的私人看診小秘密和私人筆記本名字收好，同時把小花田怎麼做聲音實驗、怎麼考兩層模擬考、怎麼保護不同家庭的秘密都寫得清清楚楚，讓新朋友一看就懂！
+
 ## 2026-12-26 — 多租戶每戶設定、功能開關與分戶排程 (Multi-Tenant Per-Household Settings & Scheduling)
 
 ### English
@@ -1141,13 +1171,13 @@ Worker 的 `scheduled` 入口現在會在 `runScheduled()` 發生未被任務本
 ### English
 
 Admin command `週摘要匯出` returns a Markdown weekly summary suitable for
-manual storage in `care-records-vault`.
+manual storage in external care notes (Markdown export).
 
 Design decision: the export includes only participation metadata:
 answered days, declined count, and average voice duration. It deliberately does
 not include chat text, voice transcripts, prompts, or inference about cognition.
-This preserves the B1.2 qualitative-observation value while keeping the long-term
-vault free of raw sensitive conversation content.
+This preserves qualitative-observation value while keeping long-term
+notes free of raw sensitive conversation content.
 
 Rejected alternative: write directly into the external vault from the Worker.
 That would couple this deployed LINE/Telegram bot to a private local storage
@@ -1156,9 +1186,9 @@ Worker runtime.
 
 ### 中文版
 
-管理員指令 `週摘要匯出` 會回傳一份 Markdown 格式的每週摘要，方便手動存進 `care-records-vault`。
+管理員指令 `週摘要匯出` 會回傳一份 Markdown 格式的每週摘要，方便手動存進外部照護紀錄。
 
-設計決策：匯出內容只包含參與狀態的 metadata，例如有回應的天數、婉拒次數、平均語音長度。它刻意不包含聊天文字、語音逐字稿、提示內容，也不推論認知狀態。這樣可以保留 B1.2 質性觀察價值，同時避免長期 vault 存放原始敏感對話內容。
+設計決策：匯出內容只包含參與狀態的 metadata，例如有回應的天數、婉拒次數、平均語音長度。它刻意不包含聊天文字、語音逐字稿、提示內容，也不推論認知狀態。這樣可以保留質性觀察價值，同時避免長期筆記存放原始敏感對話內容。
 
 排除方案：沒有讓 Worker 直接寫入外部 vault。那會把已部署的 LINE/Telegram bot 綁死到私人本機儲存結構，也會需要 Worker runtime 不該持有的 filesystem 或 repo credentials。
 
