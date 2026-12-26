@@ -27,7 +27,8 @@ const {
   pickRandomBibleVerse,
   generateDuolingoCheckIn,
   generateReheGatheringReminder,
-  generateMealCheckIn
+  generateMealCheckIn,
+  generateWalkCheckIn
 } = await import("../../src/domain/chat")
 const gemini = await import("../../src/gemini/client")
 const openai = await import("../../src/openai/client")
@@ -448,6 +449,59 @@ describe("generateMealCheckIn", () => {
   })
 })
 
+describe("generateWalkCheckIn", () => {
+  let fake: FakeD1
+
+  beforeEach(() => {
+    fake = new FakeD1()
+    vi.clearAllMocks()
+  })
+
+  it("returns a fallback mentioning 樓下大廳 and default 看護 when no API key is configured", async () => {
+    const reply = await generateWalkCheckIn({} as Env, asD1(fake))
+    expect(reply).toContain("樓下大廳")
+    expect(reply).toContain("看護")
+  })
+
+  it("injects custom CAREGIVER_NAME into fallback and prompt", async () => {
+    const fallback = await generateWalkCheckIn({ CAREGIVER_NAME: "小美" } as Env, asD1(fake))
+    expect(fallback).toContain("小美")
+
+    vi.mocked(gemini.callGemini).mockResolvedValue(
+      "下午找時間請小美陪您去樓下大廳走走吧，今天膝蓋走路有沒有比昨天緊呢？ 🌼"
+    )
+    const reply = await generateWalkCheckIn({ ...baseEnv, CAREGIVER_NAME: "小美" }, asD1(fake))
+    expect(reply).toContain("小美")
+    expect(vi.mocked(gemini.callGemini).mock.calls[0]![0]).toContain("小美")
+  })
+
+  it("strips opening address and injects family facts and concrete yes/no hook into prompt", async () => {
+    await repo.setConfig(asD1(fake), "family_facts", "下午習慣去大廳走走")
+    vi.mocked(gemini.callGemini).mockResolvedValue(
+      "媽媽，先穿好外套去樓下大廳繞幾圈再決定要不要出大門喔，昨晚有沒有起來超過兩次？ 🌼"
+    )
+
+    const reply = await generateWalkCheckIn(baseEnv, asD1(fake))
+
+    expect(reply).toBe(
+      "先穿好外套去樓下大廳繞幾圈再決定要不要出大門喔，昨晚有沒有起來超過兩次？ 🌼"
+    )
+    const promptArg = vi.mocked(gemini.callGemini).mock.calls[0]![0]
+    expect(promptArg).toContain("下午習慣去大廳走走")
+    expect(promptArg).toContain("這次的是非題／二選一切入點：")
+    expect(promptArg).toContain("樓下大廳（lobby）")
+  })
+
+  it("falls back when the model reply is blocked by the safety filter", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue("不要再說自己沒有記憶力退化了，快下樓走！")
+
+    const reply = await generateWalkCheckIn(baseEnv, asD1(fake))
+
+    expect(reply).toContain("樓下大廳")
+    expect(reply).not.toContain("退化")
+  })
+})
+
 describe("multi-tenant persona isolation & hasCaregiver: false", () => {
   let fake: FakeD1
 
@@ -468,6 +522,11 @@ describe("multi-tenant persona isolation & hasCaregiver: false", () => {
     const hh2Meal = await generateMealCheckIn(sharedEnv, asD1(fake), 13, 2)
     expect(hh2Meal).not.toContain("第一戶看護")
     expect(hh2Meal).not.toContain("看護")
+
+    const hh2Walk = await generateWalkCheckIn(sharedEnv, asD1(fake), 2)
+    expect(hh2Walk).toContain("樓下大廳")
+    expect(hh2Walk).not.toContain("第一戶看護")
+    expect(hh2Walk).not.toContain("看護")
 
     const hh2Gathering = await generateReheGatheringReminder(sharedEnv, asD1(fake), "週二", 2)
     expect(hh2Gathering).toContain("社區據點")

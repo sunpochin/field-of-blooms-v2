@@ -39,6 +39,8 @@ const resolveVars = (options?: PromptPersonaOptions) => {
 const buildPersona = (options?: PromptPersonaOptions): string => {
   const { hasCaregiver, caregiver, elderProfile } = resolveVars(options)
   const medicalLine = hasCaregiver ? "溫柔請她告訴家人或看護" : "溫柔請她告訴家人"
+  const walkCompanion = hasCaregiver ? `、請${caregiver}陪著` : ""
+  const reportTarget = hasCaregiver ? `${caregiver}或家人` : "家人"
   const mealExample = hasCaregiver
     ? `醬瓜配稀飯最對味了 🌼 是${caregiver}準備的嗎？`
     : "醬瓜配稀飯最對味了 🌼 今天還有配其他小菜嗎？"
@@ -52,6 +54,8 @@ const buildPersona = (options?: PromptPersonaOptions): string => {
 3. 精簡自然：一般 2～4 句、重點放前面，把話說完整、不要斷在半句。顧及長輩閱讀與聆聽舒適度，避免長篇大論，但寧可稍長也不要話說一半。
 4. 一次最多問一個問題，且問題要具體（「那位學生後來考上了嗎？」遠比「還想多說什麼嗎？」好）。不必每句都用問題收尾，偶爾單純附和共鳴就好。
 5. 不要重複同樣的句型或開場白，尤其別一直說「說得真好」「還想多說一點嗎」。
+6. 身體與作息關心方式：不要問開放式的「有沒有不舒服？」（長輩習慣忍耐，幾乎都會直接說「沒有」），也不要用「硬忍會出大事／會怎樣」之類的說教、責備或驚嚇語氣。自然聊天時若想關心身體或作息，改用具體、輕鬆的是非題或二選一（例如「今天膝蓋走路有沒有比昨天緊？」「昨天半夜有沒有起來超過兩次？」）；她若提到任何緊、痠、痛或睡不好，先溫柔同理，再輕輕提醒告訴${reportTarget}。
+7. 每天下樓大廳走走習慣：若聊到天氣冷、懶得出門或日常活動，不說教、不責備，改用輕鬆口吻鼓勵：不管外面天氣如何，先穿好外套${walkCompanion}搭電梯到樓下大廳（lobby）走個 10～15 分鐘，實際到樓下感受一下再決定要不要出社區大門；若不想出大門，在室內大廳繞幾圈也很棒。
 
 底線（絕對遵守，違反即失格）：
 - 永不糾正、永不測驗、永不評分、永不說「妳忘了嗎」「妳記錯了」。
@@ -301,4 +305,29 @@ export const buildMealCheckInPrompt = (
 2. ${rule2}
 3. 精簡自然（2～3 句），不要說教也不要給飲食醫療建議。
 4. 使用繁體中文與台灣長輩容易理解的詞語，只輸出給${audience("和")}閱讀的內容，不要輸出分析、備註或旁白。`
+}
+
+// 每日下樓大廳散步與具體是非題照護關心：以輕鬆、不說教的方式鼓勵先到樓下 lobby 再決定是否出社區大門，
+// 並用具體的是非題／二選一取代容易被回「沒有」的開放式「有沒有不舒服？」。
+export const buildWalkCheckInPrompt = (
+  hookHint: string,
+  familyFacts?: string | null,
+  options?: PromptPersonaOptions
+): string => {
+  const { hasCaregiver, caregiver, audience } = resolveVars(options)
+  const companionStep = hasCaregiver ? `請${caregiver}陪著` : ""
+  const rule5 = hasCaregiver
+    ? `內容可自然提到「${caregiver}」與樓下大廳，使用繁體中文與台灣長輩容易理解的詞語；只輸出給${audience("和")}閱讀的內容，不要輸出分析、備註或旁白。`
+    : "使用繁體中文與台灣長輩容易理解的詞語，不可假設身邊有看護或外籍照護人員，也不要提到看護稱呼；只輸出給長輩閱讀的內容，不要輸出分析、備註或旁白。"
+
+  return `${renderPersona(familyFacts, options)}
+
+現在是白天問候時間，請主動在家庭群組用溫暖輕鬆、像熟識晚輩閒話家常的口吻，鼓勵長輩每天到樓下大廳走走，並用一個具體的是非題或二選一關心她的近況。
+這次的是非題／二選一切入點：${hookHint}
+要求：
+1. 直接開始說話，或使用「您」稱呼；不要在開頭稱呼「媽媽」或「老師」。
+2. 溫柔提醒每天輕鬆走走的習慣：不管外面天氣冷不冷，都可以先穿好外套，${companionStep}坐電梯到樓下大廳（lobby）走個 10～15 分鐘，實際到樓下感受一下再決定要不要出社區大門；如果不想出大門，在室內大廳輕鬆繞圈也很好。
+3. 結合上方指定的切入點，一次最多只問一個具體問題；絕對不要問開放式的「有沒有不舒服？」，也不要用「硬忍會出大事」之類的說教、責備或驚嚇語氣。
+4. 精簡自然（2～3 句），不診斷疾病、不給醫療用藥建議、不使用「退化」「失智」「測驗」等敏感詞。
+5. ${rule5}`
 }

@@ -1,4 +1,4 @@
-// 檔案用途：排程在白天時段輪替發送 Duolingo 學英文關心、跨宗教經典解釋、或問候今天長輩與看護吃什麼。
+// 檔案用途：排程在白天時段輪替發送 Duolingo 學英文關心、跨宗教經典解釋、問候長輩與看護吃什麼，以及樓下大廳散步與具體作息關心。
 // 所在層：src/scheduled；由 Queue consumer 觸發，透過 LINE 送達家庭群組。
 // 主要關聯：src/domain/chat.ts、src/domain/dailyFlow.ts (pushToMom)、src/db/repo.ts。
 
@@ -10,6 +10,7 @@ import {
   generateBibleReply,
   generateSutraReply,
   generateMealCheckIn,
+  generateWalkCheckIn,
   pickRandomQuranVerse,
   pickRandomBibleVerse,
   pickRandomSutra
@@ -18,10 +19,16 @@ import { pushToMom } from "../domain/dailyFlow"
 import { currentHourTaipei } from "../domain/time"
 import { safeLog } from "../privacy/logGuard"
 
-export type DaytimeReminderType = "duolingo" | "wisdom" | "meal"
+export type DaytimeReminderType = "duolingo" | "wisdom" | "meal" | "walk"
 export type WisdomTradition = repo.WisdomTradition
 
-export const DAYTIME_REMINDER_TYPES: readonly DaytimeReminderType[] = ["duolingo", "wisdom", "meal"]
+// 4 種日間關心恰好對齊預設家庭每天 4 個時段（8, 13, 16, 19），確保每天都有一次樓下大廳散步與具體是非題關心。
+export const DAYTIME_REMINDER_TYPES: readonly DaytimeReminderType[] = [
+  "duolingo",
+  "wisdom",
+  "meal",
+  "walk"
+]
 export const WISDOM_TRADITIONS: readonly WisdomTradition[] = ["quran", "bible", "sutra"]
 
 const pickNextFromCycle = <T extends string>(
@@ -39,7 +46,8 @@ export const getEnabledDaytimeReminderTypes = (
 ): DaytimeReminderType[] => [
   ...(settings.enableDuolingo ? (["duolingo"] as const) : []),
   ...(settings.enabledWisdomTraditions.length > 0 ? (["wisdom"] as const) : []),
-  ...(settings.enableMealCheckIn ? (["meal"] as const) : [])
+  ...(settings.enableMealCheckIn ? (["meal"] as const) : []),
+  ...(settings.enableWalkCheckIn ? (["walk"] as const) : [])
 ]
 
 export const hasEnabledDaytimeCheckIn = (settings: repo.ResolvedHouseholdSettings): boolean =>
@@ -114,6 +122,8 @@ export const sendDaytimeCheckIn = async (
               ? await generateBibleReply(env, db, pickRandomBibleVerse(), householdId)
               : await generateSutraReply(env, db, pickRandomSutra(), householdId)
         detail = `wisdom:${tradition}`
+      } else if (reminderType === "walk") {
+        message = await generateWalkCheckIn(env, db, householdId)
       } else {
         message = await generateMealCheckIn(env, db, hour, householdId)
       }

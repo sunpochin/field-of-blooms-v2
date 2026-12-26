@@ -23,7 +23,7 @@ Cloudflare Cron (*/10 * * * *)
   └─> runScheduled (依 event.scheduledTime 換算台北時間，載入 active households)
         └─> Cloudflare Queue (sendBatch 100 筆分片，避開 50 subrequest 上限)
               ├─> 08:30 社區據點聚會提醒 / 晨間關心
-              ├─> 整點輪替日間關心 (Duolingo / 古蘭經·聖經·心經 / 吃飯問候)
+              ├─> 整點輪替日間關心 (Duolingo / 古蘭經·聖經·心經 / 吃飯問候 / 樓下大廳散步與具體作息關心)
               ├─> 週日 20:00 照護者參與週摘要 (僅統計參與率，不做認知推論)
               └─> 03:10 清理超過 7 天的 chat_turns 短期記憶
 ```
@@ -37,7 +37,7 @@ Cloudflare Cron (*/10 * * * *)
 | **R2 語音與照片儲存** | TTS 與轉送語音一律附 `crypto.randomUUID()` 防枚舉與同毫秒覆寫；`durationMs` 夾限 `>= 1` ms 符合 LINE API；TTS 語音文字清洗自動略過 URL 與長段印尼文譯文（`MAX_SPEECH_LENGTH = 600`）。**實機注意**：`field-of-blooms-voice` 的 `expire-voice-90d` 規則目前套用全 prefix，正式匯入永久老照片前須限定該規則於 `voice/`、`tts/`、`mailbox/` 或拆分照片 bucket。 | 僅用日期與 `Date.now()` 當檔名（易遭枚舉與併發覆寫）。 |
 | **排程冪等與 Fail-Loudly** | `scheduled()` 使用 `event.scheduledTime` 避免 >60s 延遲漏發；`tryClaimSlot` / `releaseClaimedSlot` 複用 `config` 表單一 SQLite UPSERT 搶佔 `last_sent_slot`；Queue 採單筆 `ack()`/`retry()` 隔離並於達上限時 `sendOpsAlert`；`sendOpsAlert` 查 D1 失敗時立刻退回 `env` 目標。 | 在 Cron 迴圈直接同步推播所有家庭（會觸發 Workers 50 併發 subrequest 上限）；或 D1 故障時連告警一起失效。 |
 | **多租戶設定與隔離** | `migrations/0009_household_settings.sql`（`households.settings_json`）搭配列尚未建立／欄位 `NULL` 時的 `config` 表 `household_settings:<id>` 退回機制，`listActiveHouseholdSettings` 批次查詢避免 N+1；只有 `householdId === 1` 才允許退回 `env` 個人化預設與 `config.family_facts`，`hasCaregiver: false` 的家庭自動省略看護與印尼文假設。 | 保留已全數套用完畢之 `no such table` / `no such column` 舊例外分支（徒增維護雜訊）；或讓第 2 戶以上繼承第 1 戶個人參數。 |
-| **兩層零飄移 LLM Eval** | `evals/cases.ts` 直接引用線上 `src/gemini/prompt.ts` 與 `sensitiveFilter.ts`（22 題合成案例，含跨戶防洩漏 `forbiddenSubstrings`）；Layer 1 離線決定性硬閘門 + Layer 2 跨模型 LLM-as-a-Judge（fail-closed JSON）。PR 改動 prompt 時透過 `.github/workflows/eval.yml` 自動跑實機評測、比對基準線並發送 LINE／Telegram 私訊通知。 | 重度外部 eval 框架（增加依賴與 prompt 漂移風險）；或使用 self-hosted runner 跑公開 repo PR（有任意程式碼執行風險）。 |
+| **兩層零飄移 LLM Eval** | `evals/cases.ts` 直接引用線上 `src/gemini/prompt.ts` 與 `sensitiveFilter.ts`（25 題合成案例，含跨戶防洩漏 `forbiddenSubstrings`）；Layer 1 離線決定性硬閘門 + Layer 2 跨模型 LLM-as-a-Judge（fail-closed JSON）。PR 改動 prompt 時透過 `.github/workflows/eval.yml` 自動跑實機評測、比對基準線並發送 LINE／Telegram 私訊通知。 | 重度外部 eval 框架（增加依賴與 prompt 漂移風險）；或使用 self-hosted runner 跑公開 repo PR（有任意程式碼執行風險）。 |
 | **音箱延遲 Spike Go/No-Go** | 曾實作 `POST /speaker/v1/turn`（HMAC）與 `speaker-latency.ts` 於 production 實測 `n=10`：e2e **P50=20.4s / P95=23.7s**（TTS 10.5s ＞ Chat 7.2s ＞ STT 2.5s，TTS timeout 1/10）。依數據果斷**擱置**並於 Plan 1 Phase 1 移出主線。 | 維持三段串行架構硬推硬體音箱（延遲遠高於對話體驗底線）。 |
 | **Open-Source Hygiene** | `wrangler.toml` 與 `.dev.vars` 列入 `.gitignore`；個人化稱呼與據點透過 `CAREGIVER_NAME`、`GATHERING_PLACE_NAME`、`ELDER_PROFILE_HINT` 注入；公開測試與 Eval 一律使用去識別化合成資料。 | 將舊私有儲存庫直接轉公開（歷史 commit 含真實 ID 與家庭細節）。 |
 | **輕量 PR 審查與合併閘門 (`reviewlatch.json`)** | 根目錄僅放無註解純政策檔 `reviewlatch.json`（鎖定 `baseBranches: ["main"]`、`releaseBranches: []`、GitHub Actions `test` `appId: 15368`、`chatgpt-codex-connector[bot]` `codex` 審查證據與 `squash` 合併），並由 `package.json` 的 `pr:status`、`pr:threads`、`pr:merge`、`agy:review-post` 直接呼叫 `$PATH` 上的共用 `reviewlatch` CLI。`eval` 因有 `paths:` 過濾不列入 `requiredChecks`，以免非 prompt PR 卡死。 | 複製整包 `vendor/reviewlatch` 原始碼進專案（違背方案 1 零冗餘瘦身原則）；或在公開 `package.json` 硬編本機個人家目錄絕對路徑。 |
@@ -140,3 +140,34 @@ Completed Phase 3 (final phase) of Plan 1 to deduplicate `src/` production modul
 ### 小朋友版
 
 這最後一步，我們幫小花田整理了「大腦裡重複抄寫的筆記本」！以前小花田講佛經、古蘭經、聖經，還有關心吃飯跟學英文時，每一篇都把「檢查額度、檢查安全字眼、準備備用暖心話」重新抄寫一遍，資料庫裡也留著早就升級完畢的舊備用通道。現在我們把它們整合成乾淨俐落的共用流程，一口氣少了快七百行重複程式碼，不但更好讀、更不容易改錯，而且陪伴長輩的每一項功能都跟原本一模一樣溫暖可靠！
+
+## 2026-12-26 — 每日樓下大廳散步與具體是非題照護關心
+
+### English
+
+Added a daily lobby-walk and concrete body/sleep check-in (`walk`) to 小花田's persona and daytime rotation while preserving multi-tenant isolation and open-source privacy hygiene:
+
+1. **Per-Household Setting (`enableWalkCheckIn` in `src/db/repo.ts`)**:
+   - Stored inside the existing `households.settings_json` JSON payload (zero D1 schema migration needed).
+   - Defaults to `true` for household `1` and `false` (opt-in) for household `2+` so secondary households never receive unsolicited lobby-walk or caregiver prompts.
+2. **Care-Communication & Lobby-First Prompt Rules (`src/gemini/prompt.ts`, `src/domain/chat.ts`)**:
+   - Updated `buildPersona` and added `buildWalkCheckInPrompt` + `generateWalkCheckIn` to encourage going down to the building lobby for 10–15 minutes every day regardless of weather before deciding whether to step outside the community gate.
+   - Replaced open-ended discomfort questions (e.g., 「有沒有不舒服？」) and alarming/lecturing language with concrete yes/no or two-choice questions (e.g., knee stiffness compared to yesterday, waking up >2 times at night), respecting `hasCaregiver` and `CAREGIVER_NAME` without hardcoding any real names or community names in the public repository.
+3. **4-Way Daytime Rotation (`src/scheduled/daytimeCheckIn.ts`)**:
+   - Expanded `DAYTIME_REMINDER_TYPES` to `["duolingo", "wisdom", "meal", "walk"]`, aligning 1:1 with household 1's four daytime slots (`[8, 13, 16, 19]`) so the elder receives one lobby-walk & concrete check-in daily.
+4. **Rejected Alternatives**:
+   - Hardcoding real caregiver or building names in `src/` or `evals/` (violates open-source privacy hygiene; personal names belong in gitignored `wrangler.toml` / private `family_facts`).
+   - Adding a new D1 column or separate cron slot (unnecessary schema churn when `settings_json` + the 4-slot daytime rotation already cover it cleanly).
+
+### 中文版
+
+為小花田補上「每天先到樓下大廳走走再決定要不要出社區大門」與「用具體是非題／二選一關心身體作息」的照護指引與每日排程，同時維持多租戶隔離與公開儲存庫零個資原則：
+
+1. **分戶功能開關（`src/db/repo.ts` 的 `enableWalkCheckIn`）**：沿用既有 `households.settings_json` 儲存（無須 D1 schema migration），第 1 戶預設開啟、第 2 戶起採保守預設關閉（opt-in）。
+2. **人設與主動關心提示詞（`src/gemini/prompt.ts`、`src/domain/chat.ts`）**：更新 `buildPersona` 並新增 `buildWalkCheckInPrompt`／`generateWalkCheckIn`，鼓勵先穿外套搭電梯到樓下大廳走 10～15 分鐘再決定是否出社區大門；改用具體是非題或二選一（例如膝蓋有沒有比昨天緊、半夜是否起來超過兩次）取代容易被回「沒有」的開放式「有沒有不舒服？」，並嚴禁說教或驚嚇語氣。所有看護與大樓資訊皆由 `CAREGIVER_NAME` 與私密 `family_facts` 動態注入，不進公開程式碼。
+3. **4 向日間關心輪替（`src/scheduled/daytimeCheckIn.ts`）**：將 `DAYTIME_REMINDER_TYPES` 擴充為 `["duolingo", "wisdom", "meal", "walk"]`，恰好對齊預設家庭每天 4 個時段（8、13、16、19 點），確保每天都會發送一次大廳散步與具體關心。
+4. **排除方案**：在公開程式碼寫死真實姓名或社區名稱（違反公開隱私保護）；另建 D1 欄位或額外 Cron（現有 JSON 設定與 4 時段輪替即可乾淨涵蓋）。
+
+### 小朋友版
+
+我們教會了小花田兩個貼心的新本領！第一，如果天氣冷冷的讓長輩不想出門，小花田不會碎碎唸，而是會溫柔約她「先穿外套搭電梯到樓下大廳走十分鐘看看，到樓下再決定要不要出社區大門就好」，而且有人陪著走更安心。第二，因為長輩常怕麻煩別人而說「沒有不舒服」，小花田學會不問太籠統的問題，改問像「今天膝蓋有沒有比昨天緊？」、「昨晚半夜有沒有起來超過兩次？」這種好回答的小問題，每天都會在群組裡溫柔關心一次喔！

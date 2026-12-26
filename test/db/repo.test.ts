@@ -124,6 +124,7 @@ describe("dual-layer per-household settings (Option A + Option B) & isolation", 
       hasCaregiver: true,
       enableDuolingo: true,
       enableMealCheckIn: true,
+      enableWalkCheckIn: true,
       enableGatheringReminder: true,
       gatheringWeekdays: [3, 4],
       enabledWisdomTraditions: ["quran", "bible", "sutra"],
@@ -135,6 +136,7 @@ describe("dual-layer per-household settings (Option A + Option B) & isolation", 
       hasCaregiver: false,
       enableDuolingo: false,
       enableMealCheckIn: true,
+      enableWalkCheckIn: false,
       enableGatheringReminder: false,
       gatheringWeekdays: [],
       enabledWisdomTraditions: [],
@@ -155,6 +157,7 @@ describe("dual-layer per-household settings (Option A + Option B) & isolation", 
     await repo.setHouseholdSettings(asD1(fake), 2, {
       gatheringPlaceName: "向日葵日照中心",
       hasCaregiver: false,
+      enableWalkCheckIn: true,
       enableGatheringReminder: true,
       gatheringWeekdays: [2, 2, 9],
       enabledWisdomTraditions: ["bible"],
@@ -164,6 +167,7 @@ describe("dual-layer per-household settings (Option A + Option B) & isolation", 
     expect(fake.config.has("household_settings:2")).toBe(false)
     const hh2 = await repo.getHouseholdSettings(asD1(fake), 2)
     expect(hh2.gatheringPlaceName).toBe("向日葵日照中心")
+    expect(hh2.enableWalkCheckIn).toBe(true)
     expect(hh2.gatheringWeekdays).toEqual([2])
     expect(hh2.enabledWisdomTraditions).toEqual(["bible"])
     expect(hh2.daytimeCheckInHours).toEqual([8, 13])
