@@ -36,7 +36,7 @@ Cloudflare Cron (*/10 * * * *)
 | **照護安全與隱私隔離** | `sensitiveFilter` 阻擋失智／憂鬱／「妳忘了嗎」等禁詞（聊天上限 500 字、經文 `SCRIPTURE_MAX_REPLY_LENGTH = 900`）；`detectElderDistressSignal` 偵測跌倒／胸痛等紅旗詞即時私訊照護者；告警、週摘要與長輩語音備份優先私訊 `caregiver`，絕不貼進家庭群組；`safeLog` 嚴禁記錄對話原文。 | 將所有訊息統一貼進家庭群組（造成照護告警暴露與回音洗版）；或在 log 中印出使用者語音逐字稿。 |
 | **R2 語音與照片儲存** | TTS 與轉送語音一律附 `crypto.randomUUID()` 防枚舉與同毫秒覆寫；`durationMs` 夾限 `>= 1` ms 符合 LINE API；TTS 語音文字清洗自動略過 URL 與長段印尼文譯文（`MAX_SPEECH_LENGTH = 600`）。**實機注意**：`field-of-blooms-voice` 的 `expire-voice-90d` 規則目前套用全 prefix，正式匯入永久老照片前須限定該規則於 `voice/`、`tts/`、`mailbox/` 或拆分照片 bucket。 | 僅用日期與 `Date.now()` 當檔名（易遭枚舉與併發覆寫）。 |
 | **排程冪等與 Fail-Loudly** | `scheduled()` 使用 `event.scheduledTime` 避免 >60s 延遲漏發；`tryClaimSlot` / `releaseClaimedSlot` 複用 `config` 表單一 SQLite UPSERT 搶佔 `last_sent_slot`；Queue 採單筆 `ack()`/`retry()` 隔離並於達上限時 `sendOpsAlert`；`sendOpsAlert` 查 D1 失敗時立刻退回 `env` 目標。 | 在 Cron 迴圈直接同步推播所有家庭（會觸發 Workers 50 併發 subrequest 上限）；或 D1 故障時連告警一起失效。 |
-| **多租戶雙層儲存與隔離** | `migrations/0009_household_settings.sql`（`households.settings_json`）搭配 `config` 表 `household_settings:<id>` 雙層退回機制，`listActiveHouseholdSettings` 批次查詢避免 N+1；只有 `householdId === 1` 才允許退回 `env` 個人化預設與 `config.family_facts`，`hasCaregiver: false` 的家庭自動省略看護與印尼文假設。 | 強制 D1 migration 先於程式上線（部署順序脆性高）；或讓第 2 戶以上繼承第 1 戶個人參數。 |
+| **多租戶設定與隔離** | `migrations/0009_household_settings.sql`（`households.settings_json`）搭配列尚未建立／欄位 `NULL` 時的 `config` 表 `household_settings:<id>` 退回機制，`listActiveHouseholdSettings` 批次查詢避免 N+1；只有 `householdId === 1` 才允許退回 `env` 個人化預設與 `config.family_facts`，`hasCaregiver: false` 的家庭自動省略看護與印尼文假設。 | 保留已全數套用完畢之 `no such table` / `no such column` 舊例外分支（徒增維護雜訊）；或讓第 2 戶以上繼承第 1 戶個人參數。 |
 | **兩層零飄移 LLM Eval** | `evals/cases.ts` 直接引用線上 `src/gemini/prompt.ts` 與 `sensitiveFilter.ts`（22 題合成案例，含跨戶防洩漏 `forbiddenSubstrings`）；Layer 1 離線決定性硬閘門 + Layer 2 跨模型 LLM-as-a-Judge（fail-closed JSON）。PR 改動 prompt 時透過 `.github/workflows/eval.yml` 自動跑實機評測、比對基準線並發送 LINE／Telegram 私訊通知。 | 重度外部 eval 框架（增加依賴與 prompt 漂移風險）；或使用 self-hosted runner 跑公開 repo PR（有任意程式碼執行風險）。 |
 | **音箱延遲 Spike Go/No-Go** | 曾實作 `POST /speaker/v1/turn`（HMAC）與 `speaker-latency.ts` 於 production 實測 `n=10`：e2e **P50=20.4s / P95=23.7s**（TTS 10.5s ＞ Chat 7.2s ＞ STT 2.5s，TTS timeout 1/10）。依數據果斷**擱置**並於 Plan 1 Phase 1 移出主線。 | 維持三段串行架構硬推硬體音箱（延遲遠高於對話體驗底線）。 |
 | **Open-Source Hygiene** | `wrangler.toml` 與 `.dev.vars` 列入 `.gitignore`；個人化稱呼與據點透過 `CAREGIVER_NAME`、`GATHERING_PLACE_NAME`、`ELDER_PROFILE_HINT` 注入；公開測試與 Eval 一律使用去識別化合成資料。 | 將舊私有儲存庫直接轉公開（歷史 commit 含真實 ID 與家庭細節）。 |
@@ -109,3 +109,33 @@ Executed Phase 2 of Plan 1 to eliminate the fragile regex SQL simulator, trim he
 ### 小朋友版
 
 這次我們幫小花田的「模擬考場」跟「工具箱」做瘦身！以前測試用的假資料庫是用文字規則硬拼出來的，現在直接換成電腦內建的真 SQLite 資料庫，連真實的建表說明書一起測試，更準也少了幾百行；工具箱裡平常根本用不到的圖片轉檔與自動檢查外掛也先清掉，讓專案安裝變得更輕巧，而且原本的 254 個小測驗和 22 題模擬考一題都沒少，全部綠燈通過！
+
+## 2026-12-26 — Plan 1 Phase 3 結構瘦身（`src/` 核心無損去重複與過時 Schema Fallback 收斂）
+
+### English
+
+Completed Phase 3 (final phase) of Plan 1 to deduplicate `src/` production modules without removing any active runtime feature, weakening safety guardrails, or touching applied `migrations/0001..0009*.sql`:
+
+1. **Converged `src/db/repo.ts` (785 → 609 lines)**:
+   - Removed obsolete pre-0007 / pre-0009 `no such table: households`, `no such table: members`, and `no such column: settings_json` catch branches (verified all 9 migrations are applied on remote D1 and `node:sqlite` `FakeD1`), while preserving NULL / missing-row `config` fallbacks and strict `householdId === 1` tenant isolation.
+   - Extracted shared household-scoped `config` helpers, `runWithClaimedSlot` (shared across `daytimeCheckIn`, `reheGathering`, and `weeklyDigest`), and removed zero-caller `markReminded` plus `FakeD1.simulateMissingSettingsColumn`.
+2. **Unified Generation & Guardrail Pipelines (`src/domain/chat.ts` 582 → 428 lines, `src/gemini/prompt.ts` 328 → 304 lines)**:
+   - Consolidated the 6 duplicated explanation/check-in flows (`generateSutraReply`, `generateQuranReply`, `generateBibleReply`, `generateDuolingoCheckIn`, `generateReheGatheringReminder`, `generateMealCheckIn`) into `runGuardedReply` / `runScriptureReply`, parallelizing daily cap D1 queries and unifying opening-address stripping + `sensitiveFilter` checks.
+   - Extracted `buildFixedVersePrompt` and shared persona variable resolution in `src/gemini/prompt.ts` with zero prompt drift across all 22 `EVAL_CASES`.
+3. **Deduplicated Delivery, Webhook, Queue & Client Adapters**:
+   - Unified LINE JSON POST handling (`src/line/client.ts`), session-decline & quick-reply helpers (`src/domain/dailyFlow.ts`), webhook `waitUntil` error/alert wrappers (`src/routes/webhookLine.ts`), Queue batch fan-out (`src/index.ts`), and Gemini timeout wrappers (`src/gemini/client.ts`), and removed unused `familyMailboxSenderLabel`.
+4. **Footprint (Plan 1 Complete)**:
+   - `src/` shrank from **4,930 → 4,237 lines** (-693 lines, -14.1%), bringing total tracked repository footprint from **23,510 lines** (pre-Plan 1) down to **16,446 lines** (-30.0%) across 101 files, with all **25 test files / 254 tests** and **22/22 `eval:dry`** checks passing.
+
+### 中文版
+
+完成「方案 1 第三階段（最終階段）」核心無損去重複，在 100% 保留所有現役功能、5 條設計鐵律與已套用 `migrations/0001..0009*.sql` 的前提下收斂 `src/` 重複樣板：
+
+1. **收斂 `src/db/repo.ts`（785 → 609 行）**：移除遠端與本機皆已套用完畢之 `no such table`／`no such column: settings_json` 過時例外分支（保留列未建立或欄位 `NULL` 時的 `config` 退回與第 1 戶嚴格隔離），抽出分戶 `config` 讀寫與 `runWithClaimedSlot` 排程搶佔輔助，並移除零呼叫的 `markReminded` 與 `FakeD1.simulateMissingSettingsColumn`。
+2. **統一生成與敏感詞防線管線（`src/domain/chat.ts` 582 → 428 行、`src/gemini/prompt.ts` 328 → 304 行）**：將 6 支經文與排程關心的「金鑰檢查 → 並行每日額度查詢 → 人設與長期記憶載入 → 模型呼叫 → 開頭稱呼清理與 `sensitiveFilter` → 保底句」收斂為 `runGuardedReply`／`runScriptureReply`；在 `prompt.ts` 抽出 `buildFixedVersePrompt` 與共用人設變數解析，22 題 `EVAL_CASES` 零飄移全過。
+3. **收斂通道與流程轉接樣板**：精簡 `dailyFlow.ts`（619 → 456 行）、`line/client.ts`、`webhookLine.ts`、`index.ts`、`scheduled/*`、`voice/forward.ts` 與 `gemini/client.ts` 重複包裝，補齊缺漏的檔案導覽註解並移除零呼叫的 `familyMailboxSenderLabel`。
+4. **方案 1 總體成果**：`src/` 由 **4,930 行降至 4,237 行**（-693 行）；全倉追蹤總行數自方案 1 啟動前的 **23,510 行降至 16,446 行**（累計精簡 **-30.0%**），**25 檔 / 254 項真實 SQLite 單元測試**與 **22/22 `eval:dry`** 全數通過。
+
+### 小朋友版
+
+這最後一步，我們幫小花田整理了「大腦裡重複抄寫的筆記本」！以前小花田講佛經、古蘭經、聖經，還有關心吃飯跟學英文時，每一篇都把「檢查額度、檢查安全字眼、準備備用暖心話」重新抄寫一遍，資料庫裡也留著早就升級完畢的舊備用通道。現在我們把它們整合成乾淨俐落的共用流程，一口氣少了快七百行重複程式碼，不但更好讀、更不容易改錯，而且陪伴長輩的每一項功能都跟原本一模一樣溫暖可靠！

@@ -77,7 +77,6 @@ const toSqliteParams = (params: unknown[]): unknown[] =>
 
 export class FakeD1 {
   private readonly db = new DatabaseSync(":memory:")
-  simulateMissingSettingsColumn = false
 
   constructor() {
     for (const sql of MIGRATION_SQLS) this.db.exec(sql)
@@ -169,30 +168,21 @@ export class FakeD1 {
 
   prepare(sql: string) {
     let bound: unknown[] = []
-    const guardMissingColumn = () => {
-      // 模擬遠端尚未執行 0009 migration 時的 D1 錯誤，測試 repo.ts 的雙層相容退回邏輯。
-      if (this.simulateMissingSettingsColumn && /\bsettings_json\b/i.test(sql)) {
-        throw new Error("no such column: settings_json")
-      }
-    }
     const stmt = {
       bind: (...params: unknown[]) => {
         bound = toSqliteParams(params)
         return stmt
       },
-      first: async <T = Record<string, unknown>>(): Promise<T | null> => {
-        guardMissingColumn()
-        return (this.db.prepare(sql).get(...bound) as T | undefined) ?? null
-      },
-      all: async <T = Record<string, unknown>>(): Promise<{ results: T[]; success: boolean }> => {
-        guardMissingColumn()
-        return { results: this.db.prepare(sql).all(...bound) as T[], success: true }
-      },
+      first: async <T = Record<string, unknown>>(): Promise<T | null> =>
+        (this.db.prepare(sql).get(...bound) as T | undefined) ?? null,
+      all: async <T = Record<string, unknown>>(): Promise<{ results: T[]; success: boolean }> => ({
+        results: this.db.prepare(sql).all(...bound) as T[],
+        success: true
+      }),
       run: async (): Promise<{
         success: boolean
         meta: { changes: number; last_row_id: number }
       }> => {
-        guardMissingColumn()
         const res = this.db.prepare(sql).run(...bound)
         return {
           success: true,

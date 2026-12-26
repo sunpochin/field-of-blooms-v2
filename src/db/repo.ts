@@ -1,6 +1,6 @@
-// 檔案用途：集中封裝 Cloudflare D1 的讀取與寫入操作，並兼容舊單戶 config 與多租戶表結構。
+// 檔案用途：集中封裝 Cloudflare D1 的讀取與寫入操作，提供多租戶隔離與預設家庭 config 相容退回。
 // 所在層：src/db；為 domain、scheduled、routes 提供一致的資料存取介面。
-// 主要關聯：migrations/、src/domain/dailyFlow.ts、src/domain/chat.ts 與 src/scheduled/。
+// 主要關聯：migrations/0001..0009、src/domain/dailyFlow.ts、src/domain/chat.ts 與 src/scheduled/。
 
 import { daysAgoDateStr } from "../domain/time"
 import { safeLog } from "../privacy/logGuard"
@@ -8,6 +8,7 @@ import { safeLog } from "../privacy/logGuard"
 export type SessionState = "ASKED" | "ANSWERED" | "FOLLOWED_UP" | "DONE" | "DECLINED"
 export type AnswerChannel = "line"
 export type AnswerType = "voice" | "text" | "sticker" | "photo"
+export type WisdomTradition = "quran" | "bible" | "sutra"
 
 export interface PromptRow {
   id: number
@@ -42,148 +43,28 @@ export interface MemberRow {
   can_admin: number
 }
 
-export const DEFAULT_HOUSEHOLD_ID = 1
-
-const NO_REPEAT_DAYS = 45
-
-export const getConfig = async (db: D1Database, key: string): Promise<string | null> => {
-  const row = await db.prepare("SELECT value FROM config WHERE key = ?").bind(key).first<{
-    value: string
-  }>()
-  return row?.value ?? null
+export interface ChatTurnRow {
+  id: number
+  household_id: number
+  role: "mom" | "bot"
+  content: string
+  created_at: string
 }
 
-export const setConfig = async (db: D1Database, key: string, value: string): Promise<void> => {
-  await db
-    .prepare(
-      "INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = ?"
-    )
-    .bind(key, value, value)
-    .run()
+export interface ParticipationStats {
+  answeredDays: number
+  declinedDays: number
+  totalDays: number
+  avgVoiceDurationSec: number | null
 }
 
-const lineGroupConfigKey = (householdId: number): string => `line_group_id:${householdId}`
-
-export const getLineGroupId = async (
-  db: D1Database,
-  householdId = DEFAULT_HOUSEHOLD_ID
-): Promise<string | null> => getConfig(db, lineGroupConfigKey(householdId))
-
-export const setLineGroupId = async (
-  db: D1Database,
-  groupId: string,
-  householdId = DEFAULT_HOUSEHOLD_ID
-): Promise<void> => {
-  // 群組 ID 只在 LINE webhook 出現過時保存，避免把 user ID 誤當成群組目的地。
-  await setConfig(db, lineGroupConfigKey(householdId), groupId)
-}
-
-const lastDaytimeReminderConfigKey = (householdId: number): string =>
-  `last_daytime_reminder:${householdId}`
-
-export const getLastDaytimeReminder = async (
-  db: D1Database,
-  householdId = DEFAULT_HOUSEHOLD_ID
-): Promise<string | null> => getConfig(db, lastDaytimeReminderConfigKey(householdId))
-
-export const setLastDaytimeReminder = async (
-  db: D1Database,
-  reminderType: string,
-  householdId = DEFAULT_HOUSEHOLD_ID
-): Promise<void> => {
-  await setConfig(db, lastDaytimeReminderConfigKey(householdId), reminderType)
-}
-
-const lastWisdomTraditionConfigKey = (householdId: number): string =>
-  `last_wisdom_tradition:${householdId}`
-
-export const getLastWisdomTradition = async (
-  db: D1Database,
-  householdId = DEFAULT_HOUSEHOLD_ID
-): Promise<string | null> => getConfig(db, lastWisdomTraditionConfigKey(householdId))
-
-export const setLastWisdomTradition = async (
-  db: D1Database,
-  tradition: string,
-  householdId = DEFAULT_HOUSEHOLD_ID
-): Promise<void> => {
-  await setConfig(db, lastWisdomTraditionConfigKey(householdId), tradition)
-}
-
-const lastSentSlotConfigKey = (jobKey: string, householdId: number): string =>
-  `last_sent_slot:${jobKey}:${householdId}`
-
-// 沿用 config 表記錄最後成功送出的排程時段（slotKey），免建新表即可防止 at-least-once cron／Queue 重試重複推播。
-export const getLastSentSlot = async (
-  db: D1Database,
-  jobKey: string,
-  householdId = DEFAULT_HOUSEHOLD_ID
-): Promise<string | null> => getConfig(db, lastSentSlotConfigKey(jobKey, householdId))
-
-// 用單一 SQLite UPSERT 原子搶佔排程 slot（只有原本值不同時才算搶佔成功），
-// 防止同一個時段的兩個併發 Queue 任務同時通過檢查造成重複推播。
-export const tryClaimSlot = async (
-  db: D1Database,
-  jobKey: string,
-  slotKey: string,
-  householdId = DEFAULT_HOUSEHOLD_ID
-): Promise<boolean> => {
-  const key = lastSentSlotConfigKey(jobKey, householdId)
-  const result = await db
-    .prepare(
-      `INSERT INTO config (key, value) VALUES (?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value
-       WHERE config.value != excluded.value`
-    )
-    .bind(key, slotKey)
-    .run()
-  return (result.meta?.changes ?? 0) > 0
-}
-
-// 若推播前或推播過程中失敗，釋放剛剛搶佔的 slot 讓後續 Queue 重試能重新接手。
-export const releaseClaimedSlot = async (
-  db: D1Database,
-  jobKey: string,
-  slotKey: string,
-  householdId = DEFAULT_HOUSEHOLD_ID
-): Promise<void> => {
-  const key = lastSentSlotConfigKey(jobKey, householdId)
-  try {
-    await db.prepare("DELETE FROM config WHERE key = ? AND value = ?").bind(key, slotKey).run()
-  } catch {
-    // 釋放失敗只記錄日誌，不覆蓋原本的推送失敗例外。
-    safeLog({ type: "slot_release_failed", detail: `${jobKey}:${slotKey}` })
-  }
-}
-
-const isMissingHouseholdsTable = (error: unknown): boolean =>
-  error instanceof Error && error.message.includes("no such table: households")
-
-const isMissingHouseholdsOrSettingsColumn = (error: unknown): boolean =>
-  isMissingHouseholdsTable(error) ||
-  (error instanceof Error && error.message.includes("no such column: settings_json"))
-
-export type WisdomTradition = "quran" | "bible" | "sutra"
-
-const VALID_WISDOM_TRADITIONS = new Set<WisdomTradition>(["quran", "bible", "sutra"])
-
-export interface HouseholdSettings {
+type OptionalPersonaSettings = {
   caregiverName?: string
   gatheringPlaceName?: string
   elderProfileHint?: string
-  hasCaregiver?: boolean
-  enableDuolingo?: boolean
-  enableMealCheckIn?: boolean
-  enableGatheringReminder?: boolean
-  gatheringWeekdays?: number[]
-  enabledWisdomTraditions?: WisdomTradition[]
-  daytimeCheckInHours?: number[]
 }
 
-export interface ResolvedHouseholdSettings {
-  caregiverName?: string
-  gatheringPlaceName?: string
-  elderProfileHint?: string
+export interface ResolvedHouseholdSettings extends OptionalPersonaSettings {
   hasCaregiver: boolean
   enableDuolingo: boolean
   enableMealCheckIn: boolean
@@ -193,78 +74,168 @@ export interface ResolvedHouseholdSettings {
   daytimeCheckInHours: number[]
 }
 
+export type HouseholdSettings = OptionalPersonaSettings &
+  Partial<Omit<ResolvedHouseholdSettings, keyof OptionalPersonaSettings>>
+
 export interface ActiveHouseholdSettings {
   householdId: number
   settings: ResolvedHouseholdSettings
 }
 
-const householdSettingsConfigKey = (householdId: number): string =>
-  `household_settings:${householdId}`
+export const DEFAULT_HOUSEHOLD_ID = 1
+const NO_REPEAT_DAYS = 45
+const VALID_WISDOM_TRADITIONS = new Set<WisdomTradition>(["quran", "bible", "sutra"])
 
-const sanitizeBoundedUniqueInts = (
-  value: unknown,
-  min: number,
-  max: number
-): number[] | undefined => {
-  if (!Array.isArray(value)) return undefined
-  const seen = new Set<number>()
-  for (const item of value) {
-    if (typeof item === "number" && Number.isInteger(item) && item >= min && item <= max) {
-      seen.add(item)
-    }
+export const getConfig = async (db: D1Database, key: string): Promise<string | null> =>
+  (await db.prepare("SELECT value FROM config WHERE key = ?").bind(key).first<{ value: string }>())
+    ?.value ?? null
+
+export const setConfig = async (db: D1Database, key: string, value: string): Promise<void> => {
+  await db
+    .prepare(
+      "INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    )
+    .bind(key, value)
+    .run()
+}
+
+// 統一封裝以 householdId 分桶的 config key 讀寫，消除重複的字串拼接樣板。
+const hk = (prefix: string, householdId: number): string => `${prefix}:${householdId}`
+
+export const getLineGroupId = (db: D1Database, householdId = DEFAULT_HOUSEHOLD_ID) =>
+  getConfig(db, hk("line_group_id", householdId))
+
+export const setLineGroupId = (
+  db: D1Database,
+  groupId: string,
+  householdId = DEFAULT_HOUSEHOLD_ID
+) => setConfig(db, hk("line_group_id", householdId), groupId)
+
+export const getLastDaytimeReminder = (db: D1Database, householdId = DEFAULT_HOUSEHOLD_ID) =>
+  getConfig(db, hk("last_daytime_reminder", householdId))
+
+export const setLastDaytimeReminder = (
+  db: D1Database,
+  reminderType: string,
+  householdId = DEFAULT_HOUSEHOLD_ID
+) => setConfig(db, hk("last_daytime_reminder", householdId), reminderType)
+
+export const getLastWisdomTradition = (db: D1Database, householdId = DEFAULT_HOUSEHOLD_ID) =>
+  getConfig(db, hk("last_wisdom_tradition", householdId))
+
+export const setLastWisdomTradition = (
+  db: D1Database,
+  tradition: string,
+  householdId = DEFAULT_HOUSEHOLD_ID
+) => setConfig(db, hk("last_wisdom_tradition", householdId), tradition)
+
+const slotConfigKey = (jobKey: string, householdId: number): string =>
+  `last_sent_slot:${jobKey}:${householdId}`
+
+// 沿用 config 表記錄最後成功送出的排程時段（slotKey），免建新表即可防止 at-least-once 重試重複推播。
+export const getLastSentSlot = (
+  db: D1Database,
+  jobKey: string,
+  householdId = DEFAULT_HOUSEHOLD_ID
+) => getConfig(db, slotConfigKey(jobKey, householdId))
+
+// 用單一 SQLite UPSERT 原子搶佔排程 slot（只有原本值不同時才算搶佔成功），防止併發 Queue 任務重複推播。
+export const tryClaimSlot = async (
+  db: D1Database,
+  jobKey: string,
+  slotKey: string,
+  householdId = DEFAULT_HOUSEHOLD_ID
+): Promise<boolean> => {
+  const res = await db
+    .prepare(
+      "INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE config.value != excluded.value"
+    )
+    .bind(slotConfigKey(jobKey, householdId), slotKey)
+    .run()
+  return (res.meta?.changes ?? 0) > 0
+}
+
+// 推播失敗時釋放 slot，讓後續 Queue 重試能重新接手；釋放失敗只記日誌不覆蓋原例外。
+export const releaseClaimedSlot = async (
+  db: D1Database,
+  jobKey: string,
+  slotKey: string,
+  householdId = DEFAULT_HOUSEHOLD_ID
+): Promise<void> => {
+  try {
+    await db
+      .prepare("DELETE FROM config WHERE key = ? AND value = ?")
+      .bind(slotConfigKey(jobKey, householdId), slotKey)
+      .run()
+  } catch {
+    safeLog({ type: "slot_release_failed", detail: `${jobKey}:${slotKey}` })
   }
-  return [...seen]
 }
 
-const sanitizeWisdomTraditions = (value: unknown): WisdomTradition[] | undefined => {
-  if (!Array.isArray(value)) return undefined
-  const seen = new Set<WisdomTradition>()
-  for (const item of value) {
-    if (typeof item === "string" && VALID_WISDOM_TRADITIONS.has(item as WisdomTradition)) {
-      seen.add(item as WisdomTradition)
-    }
+// 統一封裝排程任務的 slot 原子搶佔與失敗自動釋放，消除各排程檔重複的 try/catch 樣板。
+export const runWithClaimedSlot = async (
+  db: D1Database,
+  jobKey: string,
+  householdId: number,
+  slotKey: string | undefined,
+  work: () => Promise<void>
+): Promise<boolean> => {
+  if (slotKey && !(await tryClaimSlot(db, jobKey, slotKey, householdId))) {
+    safeLog({ type: `${jobKey}_skipped_duplicate_slot`, detail: slotKey })
+    return false
   }
-  return [...seen]
+  try {
+    await work()
+    return true
+  } catch (error) {
+    if (slotKey) await releaseClaimedSlot(db, jobKey, slotKey, householdId)
+    throw error
+  }
 }
 
-const sanitizeOptionalString = (value: unknown): string | undefined => {
-  if (typeof value !== "string") return undefined
-  const trimmed = value.trim()
-  return trimmed.length > 0 ? trimmed : undefined
-}
+const sanitizeBoundedInts = (value: unknown, min: number, max: number): number[] | undefined =>
+  Array.isArray(value)
+    ? [
+        ...new Set(
+          value.filter(
+            (v): v is number => typeof v === "number" && Number.isInteger(v) && v >= min && v <= max
+          )
+        )
+      ]
+    : undefined
 
 const sanitizeHouseholdSettingsObject = (obj: Record<string, unknown>): HouseholdSettings => {
-  const result: HouseholdSettings = {}
-  const caregiverName = sanitizeOptionalString(obj.caregiverName)
-  const gatheringPlaceName = sanitizeOptionalString(obj.gatheringPlaceName)
-  const elderProfileHint = sanitizeOptionalString(obj.elderProfileHint)
-  if (caregiverName !== undefined) result.caregiverName = caregiverName
-  if (gatheringPlaceName !== undefined) result.gatheringPlaceName = gatheringPlaceName
-  if (elderProfileHint !== undefined) result.elderProfileHint = elderProfileHint
-
-  if (typeof obj.hasCaregiver === "boolean") result.hasCaregiver = obj.hasCaregiver
-  if (typeof obj.enableDuolingo === "boolean") result.enableDuolingo = obj.enableDuolingo
-  if (typeof obj.enableMealCheckIn === "boolean") result.enableMealCheckIn = obj.enableMealCheckIn
-  if (typeof obj.enableGatheringReminder === "boolean") {
-    result.enableGatheringReminder = obj.enableGatheringReminder
+  const res: HouseholdSettings = {}
+  for (const k of ["caregiverName", "gatheringPlaceName", "elderProfileHint"] as const) {
+    if (typeof obj[k] === "string" && obj[k].trim()) res[k] = obj[k].trim()
   }
-
-  const gatheringWeekdays = sanitizeBoundedUniqueInts(obj.gatheringWeekdays, 0, 6)
-  if (gatheringWeekdays !== undefined) result.gatheringWeekdays = gatheringWeekdays
-
-  const enabledWisdomTraditions = sanitizeWisdomTraditions(obj.enabledWisdomTraditions)
-  if (enabledWisdomTraditions !== undefined) {
-    result.enabledWisdomTraditions = enabledWisdomTraditions
+  for (const k of [
+    "hasCaregiver",
+    "enableDuolingo",
+    "enableMealCheckIn",
+    "enableGatheringReminder"
+  ] as const) {
+    if (typeof obj[k] === "boolean") res[k] = obj[k]
   }
-
-  const daytimeCheckInHours = sanitizeBoundedUniqueInts(obj.daytimeCheckInHours, 0, 23)
-  if (daytimeCheckInHours !== undefined) result.daytimeCheckInHours = daytimeCheckInHours
-
-  return result
+  const weekdays = sanitizeBoundedInts(obj.gatheringWeekdays, 0, 6)
+  if (weekdays !== undefined) res.gatheringWeekdays = weekdays
+  if (Array.isArray(obj.enabledWisdomTraditions)) {
+    res.enabledWisdomTraditions = [
+      ...new Set(
+        obj.enabledWisdomTraditions.filter(
+          (v): v is WisdomTradition =>
+            typeof v === "string" && VALID_WISDOM_TRADITIONS.has(v as WisdomTradition)
+        )
+      )
+    ]
+  }
+  const hours = sanitizeBoundedInts(obj.daytimeCheckInHours, 0, 23)
+  if (hours !== undefined) res.daytimeCheckInHours = hours
+  return res
 }
 
 export const parseHouseholdSettings = (rawJson: string | null | undefined): HouseholdSettings => {
-  if (!rawJson || rawJson.trim().length === 0) return {}
+  if (!rawJson?.trim()) return {}
   try {
     const parsed: unknown = JSON.parse(rawJson)
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -282,61 +253,49 @@ export const resolveHouseholdSettings = (
   householdId: number,
   raw?: HouseholdSettings | null
 ): ResolvedHouseholdSettings => {
-  const isDefault = householdId === DEFAULT_HOUSEHOLD_ID
   // 只有預設家庭 (1) 保留既有照護習慣預設值；第 2 戶起採中性保守預設，避免誤推看護或特定宗教提醒。
-  const defaults: ResolvedHouseholdSettings = isDefault
-    ? {
-        hasCaregiver: true,
-        enableDuolingo: true,
-        enableMealCheckIn: true,
-        enableGatheringReminder: true,
-        gatheringWeekdays: [3, 4],
-        enabledWisdomTraditions: ["quran", "bible", "sutra"],
-        daytimeCheckInHours: [8, 13, 16, 19]
-      }
-    : {
-        hasCaregiver: false,
-        enableDuolingo: false,
-        enableMealCheckIn: true,
-        enableGatheringReminder: false,
-        gatheringWeekdays: [],
-        enabledWisdomTraditions: [],
-        daytimeCheckInHours: [13, 19]
-      }
-
+  const defaults: ResolvedHouseholdSettings =
+    householdId === DEFAULT_HOUSEHOLD_ID
+      ? {
+          hasCaregiver: true,
+          enableDuolingo: true,
+          enableMealCheckIn: true,
+          enableGatheringReminder: true,
+          gatheringWeekdays: [3, 4],
+          enabledWisdomTraditions: ["quran", "bible", "sutra"],
+          daytimeCheckInHours: [8, 13, 16, 19]
+        }
+      : {
+          hasCaregiver: false,
+          enableDuolingo: false,
+          enableMealCheckIn: true,
+          enableGatheringReminder: false,
+          gatheringWeekdays: [],
+          enabledWisdomTraditions: [],
+          daytimeCheckInHours: [13, 19]
+        }
   if (!raw) return defaults
-  return {
-    ...(raw.caregiverName !== undefined ? { caregiverName: raw.caregiverName } : {}),
-    ...(raw.gatheringPlaceName !== undefined ? { gatheringPlaceName: raw.gatheringPlaceName } : {}),
-    ...(raw.elderProfileHint !== undefined ? { elderProfileHint: raw.elderProfileHint } : {}),
-    hasCaregiver: raw.hasCaregiver ?? defaults.hasCaregiver,
-    enableDuolingo: raw.enableDuolingo ?? defaults.enableDuolingo,
-    enableMealCheckIn: raw.enableMealCheckIn ?? defaults.enableMealCheckIn,
-    enableGatheringReminder: raw.enableGatheringReminder ?? defaults.enableGatheringReminder,
-    gatheringWeekdays: raw.gatheringWeekdays ?? defaults.gatheringWeekdays,
-    enabledWisdomTraditions: raw.enabledWisdomTraditions ?? defaults.enabledWisdomTraditions,
-    daytimeCheckInHours: raw.daytimeCheckInHours ?? defaults.daytimeCheckInHours
-  }
+  const sanitized = sanitizeHouseholdSettingsObject(raw as Record<string, unknown>)
+  return { ...defaults, ...sanitized }
 }
 
+const selectHousehold = <T>(db: D1Database, cols: string, householdId: number) =>
+  db.prepare(`SELECT ${cols} FROM households WHERE id = ?`).bind(householdId).first<T>()
+
+// 遠端 D1 0001..0009 已全數套用；仍保留欄位值為 NULL 或列尚未建立時的 config 退回，兼容既有設定資料。
 export const getHouseholdSettings = async (
   db: D1Database,
   householdId = DEFAULT_HOUSEHOLD_ID
 ): Promise<ResolvedHouseholdSettings> => {
-  try {
-    const row = await db
-      .prepare("SELECT settings_json FROM households WHERE id = ?")
-      .bind(householdId)
-      .first<{ settings_json: string | null }>()
-    if (row?.settings_json && row.settings_json.trim().length > 0) {
-      return resolveHouseholdSettings(householdId, parseHouseholdSettings(row.settings_json))
-    }
-  } catch (error) {
-    if (!isMissingHouseholdsOrSettingsColumn(error)) throw error
-  }
-  // 方案 A 退回：尚未執行遠端 migration 0009 或欄位為空時，從 config 表讀取。
-  const rawConfig = await getConfig(db, householdSettingsConfigKey(householdId))
-  return resolveHouseholdSettings(householdId, parseHouseholdSettings(rawConfig))
+  const row = await selectHousehold<{ settings_json: string | null }>(
+    db,
+    "settings_json",
+    householdId
+  )
+  const raw = row?.settings_json?.trim()
+    ? row.settings_json
+    : await getConfig(db, hk("household_settings", householdId))
+  return resolveHouseholdSettings(householdId, parseHouseholdSettings(raw))
 }
 
 export const setHouseholdSettings = async (
@@ -344,25 +303,19 @@ export const setHouseholdSettings = async (
   householdId: number,
   settings: HouseholdSettings
 ): Promise<void> => {
-  const sanitized = sanitizeHouseholdSettingsObject(settings as Record<string, unknown>)
-  const serialized = JSON.stringify(sanitized)
-  const configKey = householdSettingsConfigKey(householdId)
-
-  try {
-    const result = await db
-      .prepare("UPDATE households SET settings_json = ? WHERE id = ?")
-      .bind(serialized, householdId)
-      .run()
-    if ((result.meta?.changes ?? 0) > 0) {
-      // 方案 B 已寫入成功時清掉舊 config key，確保日後只有單一資料來源。
-      await db.prepare("DELETE FROM config WHERE key = ?").bind(configKey).run()
-      return
-    }
-  } catch (error) {
-    if (!isMissingHouseholdsOrSettingsColumn(error)) throw error
+  const serialized = JSON.stringify(
+    sanitizeHouseholdSettingsObject(settings as Record<string, unknown>)
+  )
+  const configKey = hk("household_settings", householdId)
+  const res = await db
+    .prepare("UPDATE households SET settings_json = ? WHERE id = ?")
+    .bind(serialized, householdId)
+    .run()
+  if ((res.meta?.changes ?? 0) > 0) {
+    // settings_json 寫入成功後清掉舊 config key，維持單一資料來源。
+    await db.prepare("DELETE FROM config WHERE key = ?").bind(configKey).run()
+    return
   }
-
-  // 尚未套用 migration 0009 或 households 尚未建立對應列時，安全寫入方案 A config key。
   await setConfig(db, configKey, serialized)
 }
 
@@ -370,50 +323,35 @@ export const isPaused = async (
   db: D1Database,
   householdId = DEFAULT_HOUSEHOLD_ID
 ): Promise<boolean> => {
-  try {
-    const row = await db
-      .prepare("SELECT paused FROM households WHERE id = ?")
-      .bind(householdId)
-      .first<{ paused: number }>()
-    if (row) return row.paused === 1
-  } catch (error) {
-    // 多租戶 migration 尚未套用的環境仍用舊 config，避免部署順序卡死。
-    if (!isMissingHouseholdsTable(error)) throw error
-  }
-  return (await getConfig(db, "paused")) === "true"
+  const row = await selectHousehold<{ paused: number }>(db, "paused", householdId)
+  if (row) return row.paused === 1
+  return householdId === DEFAULT_HOUSEHOLD_ID && (await getConfig(db, "paused")) === "true"
 }
 
 export const getHouseholdFamilyFacts = async (
   db: D1Database,
   householdId = DEFAULT_HOUSEHOLD_ID
 ): Promise<string | null> => {
-  try {
-    const row = await db
-      .prepare("SELECT family_facts FROM households WHERE id = ?")
-      .bind(householdId)
-      .first<{ family_facts: string | null }>()
-    if (row?.family_facts) return row.family_facts
-  } catch (error) {
-    if (!isMissingHouseholdsTable(error)) throw error
-  }
+  const row = await selectHousehold<{ family_facts: string | null }>(
+    db,
+    "family_facts",
+    householdId
+  )
+  if (row?.family_facts) return row.family_facts
   // 嚴格租戶隔離：只有預設家庭 (1) 才退回舊全域 config.family_facts，避免第 1 戶記憶外洩到第 2+ 戶。
-  if (householdId !== DEFAULT_HOUSEHOLD_ID) return null
-  return getConfig(db, "family_facts")
+  return householdId === DEFAULT_HOUSEHOLD_ID ? getConfig(db, "family_facts") : null
 }
 
 export const getHouseholdChatDailyCap = async (
   db: D1Database,
   householdId = DEFAULT_HOUSEHOLD_ID
 ): Promise<number | null> => {
-  try {
-    const row = await db
-      .prepare("SELECT chat_daily_cap FROM households WHERE id = ?")
-      .bind(householdId)
-      .first<{ chat_daily_cap: number | null }>()
-    if (typeof row?.chat_daily_cap === "number") return row.chat_daily_cap
-  } catch (error) {
-    if (!isMissingHouseholdsTable(error)) throw error
-  }
+  const row = await selectHousehold<{ chat_daily_cap: number | null }>(
+    db,
+    "chat_daily_cap",
+    householdId
+  )
+  if (typeof row?.chat_daily_cap === "number") return row.chat_daily_cap
   const raw = await getConfig(db, "chat_daily_cap")
   return raw === null ? null : Number(raw)
 }
@@ -422,57 +360,32 @@ export const listMembersByRole = async (
   db: D1Database,
   householdId: number,
   role: MemberRow["role"]
-): Promise<MemberRow[]> => {
-  try {
-    const result = await db
-      .prepare(
-        `SELECT * FROM members
-         WHERE household_id = ? AND role = ?
-         ORDER BY id`
-      )
+): Promise<MemberRow[]> =>
+  (
+    await db
+      .prepare("SELECT * FROM members WHERE household_id = ? AND role = ? ORDER BY id")
       .bind(householdId, role)
       .all<MemberRow>()
-    return result.results ?? []
-  } catch (error) {
-    if (error instanceof Error && error.message.includes("no such table: members")) return []
-    throw error
-  }
-}
+  ).results ?? []
 
-export const findMemberByChannel = async (
-  db: D1Database,
-  _channel: "line",
-  senderId: string
-): Promise<MemberRow | null> => {
-  try {
-    const row = await db
-      .prepare("SELECT * FROM members WHERE line_user_id = ? ORDER BY id LIMIT 1")
-      .bind(senderId)
-      .first<MemberRow>()
-    return row ?? null
-  } catch (error) {
-    // 多租戶成員表尚未上線時，webhook 仍可回退到環境變數，不讓部署順序中斷對話。
-    if (error instanceof Error && error.message.includes("no such table: members")) return null
-    throw error
-  }
-}
+export const findMemberByChannel = (db: D1Database, _channel: "line", senderId: string) =>
+  db
+    .prepare("SELECT * FROM members WHERE line_user_id = ? ORDER BY id LIMIT 1")
+    .bind(senderId)
+    .first<MemberRow>()
 
 export const setHouseholdPaused = async (
   db: D1Database,
   householdId: number,
   paused: boolean
 ): Promise<void> => {
-  try {
-    await db
-      .prepare("UPDATE households SET paused = ? WHERE id = ?")
-      .bind(paused ? 1 : 0, householdId)
-      .run()
-    return
-  } catch (error) {
-    if (!isMissingHouseholdsTable(error)) throw error
+  const res = await db
+    .prepare("UPDATE households SET paused = ? WHERE id = ?")
+    .bind(paused ? 1 : 0, householdId)
+    .run()
+  if ((res.meta?.changes ?? 0) === 0 && householdId === DEFAULT_HOUSEHOLD_ID) {
+    await setConfig(db, "paused", paused ? "true" : "false")
   }
-  // 舊單戶 schema 沒有 households，只能保留原本 config 開關以維持相容。
-  await setConfig(db, "paused", paused ? "true" : "false")
 }
 
 export const setHouseholdAskHour = async (
@@ -480,141 +393,86 @@ export const setHouseholdAskHour = async (
   householdId: number,
   askHour: number
 ): Promise<void> => {
-  try {
-    await db
-      .prepare("UPDATE households SET ask_hour = ? WHERE id = ?")
-      .bind(askHour, householdId)
-      .run()
-    return
-  } catch (error) {
-    if (!isMissingHouseholdsTable(error)) throw error
+  const res = await db
+    .prepare("UPDATE households SET ask_hour = ? WHERE id = ?")
+    .bind(askHour, householdId)
+    .run()
+  if ((res.meta?.changes ?? 0) === 0 && householdId === DEFAULT_HOUSEHOLD_ID) {
+    await setConfig(db, "ask_hour", String(askHour))
   }
-  // 舊單戶 schema 沒有 households.ask_hour，只能寫回 config，避免舊部署無法調整時間。
-  await setConfig(db, "ask_hour", String(askHour))
 }
 
 export const listActiveHouseholdSettings = async (
   db: D1Database
 ): Promise<ActiveHouseholdSettings[]> => {
-  let rows: Array<{ id: number; settings_json: string | null }> = []
-  try {
-    const result = await db
-      .prepare(
-        `SELECT id, settings_json FROM households
-         WHERE paused = 0
-         ORDER BY id`
-      )
-      .all<{ id: number; settings_json: string | null }>()
-    rows = result.results ?? []
-  } catch (error) {
-    if (isMissingHouseholdsTable(error)) {
-      if ((await getConfig(db, "paused")) === "true") return []
-      return [
-        {
-          householdId: DEFAULT_HOUSEHOLD_ID,
-          settings: await getHouseholdSettings(db, DEFAULT_HOUSEHOLD_ID)
-        }
-      ]
-    }
-    if (isMissingHouseholdsOrSettingsColumn(error)) {
-      const result = await db
-        .prepare(
-          `SELECT id FROM households
-           WHERE paused = 0
-           ORDER BY id`
-        )
-        .all<{ id: number }>()
-      rows = (result.results ?? []).map((row) => ({ id: row.id, settings_json: null }))
-    } else {
-      throw error
-    }
-  }
-
+  const { results: rows = [] } = await db
+    .prepare("SELECT id, settings_json FROM households WHERE paused = 0 ORDER BY id")
+    .all<{ id: number; settings_json: string | null }>()
   if (rows.length === 0) return []
 
-  // 若任何家庭尚未寫入 settings_json，一次批次讀取 config 表做方案 A fallback，避免 N+1 查詢。
-  const needsConfigFallback = rows.some(
-    (r) => !r.settings_json || r.settings_json.trim().length === 0
-  )
-  const fallbackByHouseholdId = new Map<number, string>()
-  if (needsConfigFallback) {
-    const configResult = await db
+  // 若任何家庭尚未寫入 settings_json，一次批次讀取 config 退回值，避免 N+1 查詢。
+  const fallbackMap = new Map<number, string>()
+  if (rows.some((r) => !r.settings_json?.trim())) {
+    const { results = [] } = await db
       .prepare("SELECT key, value FROM config WHERE key LIKE ?")
       .bind("household_settings:%")
       .all<{ key: string; value: string }>()
-    for (const entry of configResult.results ?? []) {
-      const idPart = entry.key.slice("household_settings:".length)
-      const parsedId = Number(idPart)
-      if (Number.isInteger(parsedId) && parsedId > 0) {
-        fallbackByHouseholdId.set(parsedId, entry.value)
-      }
+    for (const entry of results) {
+      const id = Number(entry.key.slice("household_settings:".length))
+      if (Number.isInteger(id) && id > 0) fallbackMap.set(id, entry.value)
     }
   }
 
-  return rows.map((row) => {
-    const rawJson =
-      row.settings_json && row.settings_json.trim().length > 0
-        ? row.settings_json
-        : fallbackByHouseholdId.get(row.id)
-    return {
-      householdId: row.id,
-      settings: resolveHouseholdSettings(row.id, parseHouseholdSettings(rawJson))
-    }
-  })
+  return rows.map((r) => ({
+    householdId: r.id,
+    settings: resolveHouseholdSettings(
+      r.id,
+      parseHouseholdSettings(r.settings_json?.trim() ? r.settings_json : fallbackMap.get(r.id))
+    )
+  }))
 }
 
-// excludePromptId 給「換一題」用：換題不能換到同一題（不然使用者會覺得沒反應）。
+const excludeSql = (id?: number) =>
+  id !== undefined ? { clause: "AND id != ?", params: [id] } : { clause: "", params: [] }
+
+// excludePromptId 給「換一題」用：換題不能換到同一題。
 export const pickNextPrompt = async (
   db: D1Database,
   today: string,
   excludePromptId?: number
 ): Promise<PromptRow | null> => {
   const cutoff = daysAgoDateStr(NO_REPEAT_DAYS, new Date(`${today}T00:00:00Z`))
-  const excludeClause = excludePromptId !== undefined ? "AND id != ?" : ""
-
+  const { clause, params } = excludeSql(excludePromptId)
   const eligible = await db
     .prepare(
-      `SELECT * FROM prompts
-       WHERE active = 1 AND (last_sent_at IS NULL OR last_sent_at <= ?) ${excludeClause}
-       ORDER BY RANDOM() LIMIT 1`
+      `SELECT * FROM prompts WHERE active = 1 AND (last_sent_at IS NULL OR last_sent_at <= ?) ${clause} ORDER BY RANDOM() LIMIT 1`
     )
-    .bind(...(excludePromptId !== undefined ? [cutoff, excludePromptId] : [cutoff]))
+    .bind(cutoff, ...params)
     .first<PromptRow>()
-
   if (eligible) return eligible
 
-  // 45 天內都用過（題庫太小或跑很久）：退回選最久沒出過的題目，而不是完全不出題。
+  // 45 天內都用過時退回選最久沒出過的題目，而不是完全不出題。
   return db
-    .prepare(
-      `SELECT * FROM prompts WHERE active = 1 ${excludeClause} ORDER BY last_sent_at ASC LIMIT 1`
-    )
-    .bind(...(excludePromptId !== undefined ? [excludePromptId] : []))
+    .prepare(`SELECT * FROM prompts WHERE active = 1 ${clause} ORDER BY last_sent_at ASC LIMIT 1`)
+    .bind(...params)
     .first<PromptRow>()
 }
 
-// 為了支援長輩隨時自主點歌的體驗，新增此方法以從特定類別（例如 music）中隨機挑選題目。
-// 支援 excludePromptId 是為了防止在「換一題」或重複點擊時，連續抽到同一首歌曲。
-export const pickRandomPromptByCategory = async (
+export const pickRandomPromptByCategory = (
   db: D1Database,
   category: string,
   excludePromptId?: number
 ): Promise<PromptRow | null> => {
-  const excludeClause = excludePromptId !== undefined ? "AND id != ?" : ""
+  const { clause, params } = excludeSql(excludePromptId)
   return db
     .prepare(
-      `SELECT * FROM prompts
-       WHERE active = 1 AND category = ? ${excludeClause}
-       ORDER BY RANDOM() LIMIT 1`
+      `SELECT * FROM prompts WHERE active = 1 AND category = ? ${clause} ORDER BY RANDOM() LIMIT 1`
     )
-    .bind(...(excludePromptId !== undefined ? [category, excludePromptId] : [category]))
+    .bind(category, ...params)
     .first<PromptRow>()
 }
 
-export const markPromptSent = async (
-  db: D1Database,
-  promptId: number,
-  today: string
-): Promise<void> => {
+export const markPromptSent = async (db: D1Database, promptId: number, today: string) => {
   await db.prepare("UPDATE prompts SET last_sent_at = ? WHERE id = ?").bind(today, promptId).run()
 }
 
@@ -624,20 +482,20 @@ export const createSession = async (
   promptId: number,
   householdId = DEFAULT_HOUSEHOLD_ID
 ): Promise<number> => {
-  const result = await db
+  const res = await db
     .prepare(
       "INSERT INTO sessions (household_id, date, prompt_id, state) VALUES (?, ?, ?, 'ASKED')"
     )
     .bind(householdId, date, promptId)
     .run()
-  return Number(result.meta.last_row_id)
+  return Number(res.meta.last_row_id)
 }
 
-export const getSessionByDate = async (
+export const getSessionByDate = (
   db: D1Database,
   date: string,
   householdId = DEFAULT_HOUSEHOLD_ID
-): Promise<SessionRow | null> =>
+) =>
   db
     .prepare("SELECT * FROM sessions WHERE household_id = ? AND date = ?")
     .bind(householdId, date)
@@ -647,12 +505,11 @@ export const updateSessionState = async (
   db: D1Database,
   sessionId: number,
   state: SessionState
-): Promise<void> => {
+) => {
   await db.prepare("UPDATE sessions SET state = ? WHERE id = ?").bind(state, sessionId).run()
 }
 
-// 只寫入答案 metadata，state 轉換交給呼叫端依 stateMachine 的結果決定，
-// 避免這裡跟 domain/stateMachine.ts 的規則各自為政。
+// 只寫入答案 metadata，state 轉換交給呼叫端依 stateMachine 決定，避免規則分散。
 export const recordAnswer = async (
   db: D1Database,
   sessionId: number,
@@ -662,9 +519,7 @@ export const recordAnswer = async (
 ): Promise<void> => {
   await db
     .prepare(
-      `UPDATE sessions
-       SET answer_channel = ?, answer_type = ?, answer_duration_sec = ?
-       WHERE id = ?`
+      "UPDATE sessions SET answer_channel = ?, answer_type = ?, answer_duration_sec = ? WHERE id = ?"
     )
     .bind(channel, answerType, durationSec, sessionId)
     .run()
@@ -674,27 +529,12 @@ export const reassignSessionPrompt = async (
   db: D1Database,
   sessionId: number,
   promptId: number
-): Promise<void> => {
+) => {
   await db.prepare("UPDATE sessions SET prompt_id = ? WHERE id = ?").bind(promptId, sessionId).run()
 }
 
-export const getPromptById = async (db: D1Database, promptId: number): Promise<PromptRow | null> =>
+export const getPromptById = (db: D1Database, promptId: number) =>
   db.prepare("SELECT * FROM prompts WHERE id = ?").bind(promptId).first<PromptRow>()
-
-export const markReminded = async (db: D1Database, sessionId: number): Promise<void> => {
-  await db
-    .prepare("UPDATE sessions SET reminded_at = datetime('now') WHERE id = ?")
-    .bind(sessionId)
-    .run()
-}
-
-export interface ChatTurnRow {
-  id: number
-  household_id: number
-  role: "mom" | "bot"
-  content: string
-  created_at: string
-}
 
 export const addChatTurn = async (
   db: D1Database,
@@ -708,52 +548,38 @@ export const addChatTurn = async (
     .run()
 }
 
-// 取最近的對話當上下文：只看過去 24 小時、最多 12 句，避免 prompt 無限膨脹。
+// 只取過去 24 小時最多 12 句作上下文，避免 prompt 無限膨脹。
 export const getRecentChatTurns = async (
   db: D1Database,
   householdId = DEFAULT_HOUSEHOLD_ID,
   limit = 12
-): Promise<ChatTurnRow[]> => {
-  const result = await db
-    .prepare(
-      `SELECT * FROM (
-         SELECT * FROM chat_turns
-         WHERE household_id = ? AND created_at >= datetime('now', '-1 day')
-         ORDER BY id DESC LIMIT ?
-       ) ORDER BY id ASC`
-    )
-    .bind(householdId, limit)
-    .all<ChatTurnRow>()
-  return result.results ?? []
-}
+): Promise<ChatTurnRow[]> =>
+  (
+    await db
+      .prepare(
+        "SELECT * FROM (SELECT * FROM chat_turns WHERE household_id = ? AND created_at >= datetime('now', '-1 day') ORDER BY id DESC LIMIT ?) ORDER BY id ASC"
+      )
+      .bind(householdId, limit)
+      .all<ChatTurnRow>()
+  ).results ?? []
 
 export const countMomTurnsToday = async (
   db: D1Database,
   householdId = DEFAULT_HOUSEHOLD_ID
-): Promise<number> => {
-  const row = await db
-    .prepare(
-      "SELECT COUNT(*) AS n FROM chat_turns WHERE household_id = ? AND role = 'mom' AND created_at >= datetime('now', '-1 day')"
-    )
-    .bind(householdId)
-    .first<{ n: number }>()
-  return row?.n ?? 0
-}
+): Promise<number> =>
+  (
+    await db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM chat_turns WHERE household_id = ? AND role = 'mom' AND created_at >= datetime('now', '-1 day')"
+      )
+      .bind(householdId)
+      .first<{ n: number }>()
+  )?.n ?? 0
 
-// 聊天內容只保留 7 天（PLAN.md §7.5 的隱私折衷），每日 cron 清除。
 export const purgeOldChatTurns = async (db: D1Database): Promise<void> => {
   await db.prepare("DELETE FROM chat_turns WHERE created_at < datetime('now', '-7 days')").run()
 }
 
-export interface ParticipationStats {
-  answeredDays: number
-  declinedDays: number
-  totalDays: number
-  avgVoiceDurationSec: number | null
-}
-
-// 名稱不叫 getWeeklyStats：admin 指令的「最近7天」「最近30天」共用同一個查詢，
-// 只是傳入的 sinceDate 窗口不同。
 export const getParticipationStats = async (
   db: D1Database,
   sinceDate: string,
@@ -761,8 +587,7 @@ export const getParticipationStats = async (
 ): Promise<ParticipationStats> => {
   const row = await db
     .prepare(
-      `SELECT
-         COUNT(*) AS total_days,
+      `SELECT COUNT(*) AS total_days,
          SUM(CASE WHEN state IN ('ANSWERED','FOLLOWED_UP','DONE') THEN 1 ELSE 0 END) AS answered_days,
          SUM(CASE WHEN state = 'DECLINED' THEN 1 ELSE 0 END) AS declined_days,
          AVG(CASE WHEN answer_type = 'voice' THEN answer_duration_sec END) AS avg_voice_duration_sec
@@ -775,7 +600,6 @@ export const getParticipationStats = async (
       declined_days: number | null
       avg_voice_duration_sec: number | null
     }>()
-
   return {
     totalDays: row?.total_days ?? 0,
     answeredDays: row?.answered_days ?? 0,

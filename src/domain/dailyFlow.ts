@@ -42,26 +42,42 @@ import type { LineQuickReplyItem } from "../line/types"
 import { getElderDeliveryTarget, getCaregiverLineTargetIds } from "./memberDelivery"
 import { detectElderDistressSignal } from "../privacy/sensitiveFilter"
 
-// LINE quick reply 不能控制字級；給長輩看的 label 要短，實際送出的 text 才保留完整指令避免破壞分類。
+const qrItem = (label: string, text = label): LineQuickReplyItem => ({
+  type: "action",
+  action: { type: "message", label, text }
+})
+
+// LINE quick reply 不能控制字級；顯示用的 label 要短，實際送出的 text 保留完整指令避免破壞分類。
 export const lineQuickReply: LineQuickReplyItem[] = [
-  { type: "action", action: { type: "message", label: "東方智慧", text: SUTRA_LABEL } },
-  { type: "action", action: { type: "message", label: "古蘭經", text: QURAN_LABEL } },
-  { type: "action", action: { type: "message", label: "聖經智慧", text: BIBLE_LABEL } },
-  { type: "action", action: { type: "message", label: SKIP_LABEL, text: SKIP_LABEL } },
-  { type: "action", action: { type: "message", label: MUSIC_LABEL, text: MUSIC_LABEL } },
-  { type: "action", action: { type: "message", label: CHAT_LABEL, text: CHAT_LABEL } }
+  qrItem("東方智慧", SUTRA_LABEL),
+  qrItem("古蘭經", QURAN_LABEL),
+  qrItem("聖經智慧", BIBLE_LABEL),
+  qrItem(SKIP_LABEL),
+  qrItem(MUSIC_LABEL),
+  qrItem(CHAT_LABEL)
 ]
-// 罐頭句：LLM 不可用或輸出被過濾時的保底，媽媽永遠會得到回覆。
+
 const CANNED_CHAT_REPLY = "嗯嗯，我在聽 🌼\n想再多說一點嗎？"
-// 直接對她說話，避免固定收尾在開頭塞入「媽媽／老師」稱呼。
 const CANNED_THANKS = "謝謝您，我把這段話收好了 🌼"
 const VOICE_PLACEHOLDER = "（一段語音，聽不清楚內容）"
 
-// lineReplyToken 有值時代表這是「回應媽媽剛傳來的訊息」，改用 LINE 免費的 reply
-// API（而非計費的 push），出題與 19:00 提醒這種主動推播才需要用 push。
-// 每則給長輩的訊息都先嘗試合成小花田的語音（考量長輩視力，聽比看輕鬆）；
-// TTS 任何一步失敗就退回純文字，絕不因為語音壞掉而斷了對話。
-// LINE 群組與個人 LINE 共用同一個 R2 語音 URL，避免為不同目標重複合成 TTS。
+// 優先附帶 TTS 語音推送；音訊若遭 LINE 拒收則立刻退回純文字，確保長輩仍能收到內容。
+const pushWithVoiceFallback = async (
+  targetId: string,
+  text: string,
+  voice: Awaited<ReturnType<typeof synthesizeToR2>>,
+  token: string,
+  quickReply?: LineQuickReplyItem[]
+): Promise<boolean[]> => {
+  if (voice) {
+    if (await linePushWithAudio(targetId, text, voice, token, quickReply)) return [true]
+    safeLog({ type: "line_push_audio_fallback_to_text" })
+  }
+  return [await linePush(targetId, text, token, quickReply)]
+}
+
+// lineReplyToken 有值時優先走免費 reply API；若因轉錄＋思考＋TTS 超過一次性 replyToken 效期，
+// 自動退回原聊天室 push，避免靜默漏訊或將私聊誤發進群組。
 export const pushToMom = async (
   env: Env,
   db: D1Database,
@@ -73,63 +89,26 @@ export const pushToMom = async (
 ): Promise<boolean[]> => {
   const voice = await synthesizeToR2(env, text)
   const quickReply = withQuickReply ? lineQuickReply : undefined
+  const token = env.LINE_CHANNEL_ACCESS_TOKEN
   const elder = await getElderDeliveryTarget(db, env, householdId)
 
   if (lineReplyToken) {
     const replyOk = voice
-      ? await lineReplyWithAudio(
-          lineReplyToken,
-          text,
-          voice,
-          env.LINE_CHANNEL_ACCESS_TOKEN,
-          quickReply
-        )
-      : await lineReply(lineReplyToken, text, env.LINE_CHANNEL_ACCESS_TOKEN, quickReply)
-
+      ? await lineReplyWithAudio(lineReplyToken, text, voice, token, quickReply)
+      : await lineReply(lineReplyToken, text, token, quickReply)
     if (replyOk) return [true]
 
-    // 語音轉錄＋思考＋TTS 三段串聯偶爾會超過一次性 replyToken 效期；失敗時退回原聊天室 push，避免靜默或把私聊外洩進群組。
-    const fallbackTargetId = lineFallbackTargetId ?? elder.lineTargetId
-    if (!fallbackTargetId) return [false]
+    const fallbackId = lineFallbackTargetId ?? elder.lineTargetId
+    if (!fallbackId) return [false]
     safeLog({ type: "line_reply_fallback_to_push" })
-
-    if (voice) {
-      const pushAudioOk = await linePushWithAudio(
-        fallbackTargetId,
-        text,
-        voice,
-        env.LINE_CHANNEL_ACCESS_TOKEN,
-        quickReply
-      )
-      if (pushAudioOk) return [true]
-      safeLog({ type: "line_push_audio_fallback_to_text" })
-    }
-
-    const pushOk = await linePush(fallbackTargetId, text, env.LINE_CHANNEL_ACCESS_TOKEN, quickReply)
-    return [pushOk]
+    return pushWithVoiceFallback(fallbackId, text, voice, token, quickReply)
   }
 
   if (!elder.lineTargetId) return [true]
-
-  if (voice) {
-    const pushAudioOk = await linePushWithAudio(
-      elder.lineTargetId,
-      text,
-      voice,
-      env.LINE_CHANNEL_ACCESS_TOKEN,
-      quickReply
-    )
-    if (pushAudioOk) return [true]
-
-    // 若音訊檔被 LINE 拒收，立刻退回純文字推送，確保長輩仍看得到內容。
-    safeLog({ type: "line_push_audio_fallback_to_text" })
-  }
-
-  const pushOk = await linePush(elder.lineTargetId, text, env.LINE_CHANNEL_ACCESS_TOKEN, quickReply)
-  return [pushOk]
+  return pushWithVoiceFallback(elder.lineTargetId, text, voice, token, quickReply)
 }
 
-// 送達長輩失敗時不靜默吞掉，立即發 ops alert 讓照護者知道可能撞到 LINE 額度或 API 異常。
+// 送達長輩失敗時不靜默吞掉，立即發 ops alert 讓照護者檢查 LINE 額度或 API 狀態。
 const pushToMomWithAlert = async (
   env: Env,
   db: D1Database,
@@ -161,8 +140,7 @@ const pushToMomWithAlert = async (
   return delivered
 }
 
-// 照片懷舊題：先送圖再送文字＋語音，媽媽先看到照片本身，題目接在後面問。
-// 任一通道的圖片失敗都不擋文字流程——照片是加分，題目本身要送達優先。
+// 照片懷舊題：先送圖再送文字＋語音；圖片失敗只記 log 不擋文字主流程。
 const pushPhotoIfAny = async (
   env: Env,
   db: D1Database,
@@ -172,10 +150,10 @@ const pushPhotoIfAny = async (
   if (!imageUrl) return
   try {
     const elder = await getElderDeliveryTarget(db, env, householdId)
-    if (elder.lineTargetId)
+    if (elder.lineTargetId) {
       await linePushImage(elder.lineTargetId, imageUrl, env.LINE_CHANNEL_ACCESS_TOKEN)
+    }
   } catch (error) {
-    // 照片發送失敗不應阻斷主流程（文字與語音題目要優先送達），在此僅記錄錯誤日誌並繼續執行
     safeLog({
       type: "push_photo_failed",
       detail: error instanceof Error ? error.message : String(error)
@@ -183,31 +161,9 @@ const pushPhotoIfAny = async (
   }
 }
 
-const pushToCaregivers = async (
-  env: Env,
-  db: D1Database,
-  householdId: number,
-  text: string
-): Promise<void> => {
+const pushToCaregivers = async (env: Env, db: D1Database, householdId: number, text: string) => {
   const targetIds = await getCaregiverLineTargetIds(db, env, householdId)
-  await Promise.all(
-    targetIds.map((targetId) => linePush(targetId, text, env.LINE_CHANNEL_ACCESS_TOKEN))
-  )
-}
-
-// 出題通知同步發給家屬，取代原本看護的物理觸發角色（PLAN.md §7.2）。
-const notifyCaregiversQuestionSent = async (
-  env: Env,
-  db: D1Database,
-  householdId: number,
-  promptText: string
-): Promise<void> => {
-  await pushToCaregivers(
-    env,
-    db,
-    householdId,
-    `今天的題目已送出給媽媽：\n「${promptText}」\n如果想提醒她，可以打電話或傳訊息 🌼`
-  )
+  await Promise.all(targetIds.map((id) => linePush(id, text, env.LINE_CHANNEL_ACCESS_TOKEN)))
 }
 
 export const askToday = async (
@@ -219,10 +175,8 @@ export const askToday = async (
     safeLog({ type: "ask_skipped_paused" })
     return
   }
-
   const today = todayDateStr()
-  const existing = await repo.getSessionByDate(db, today, householdId)
-  if (existing) {
+  if (await repo.getSessionByDate(db, today, householdId)) {
     safeLog({ type: "ask_skipped_already_asked", detail: today })
     return
   }
@@ -236,21 +190,24 @@ export const askToday = async (
 
   await repo.createSession(db, today, prompt.id, householdId)
   await repo.markPromptSent(db, prompt.id, today)
-
   await pushPhotoIfAny(env, db, prompt.image_url, householdId)
+
   const results = await pushToMom(env, db, prompt.text_zh, true, undefined, householdId)
   const allFailed = results.every((ok) => !ok)
   safeLog({ type: "ask_sent", status: allFailed ? 500 : 200 })
-
   if (allFailed) {
     await sendOpsAlert("出題訊息 LINE 群組送失敗，媽媽今天可能收不到題目", env, householdId)
     return
   }
 
-  await notifyCaregiversQuestionSent(env, db, householdId, prompt.text_zh)
+  await pushToCaregivers(
+    env,
+    db,
+    householdId,
+    `今天的題目已送出給媽媽：\n「${prompt.text_zh}」\n如果想提醒她，可以打電話或傳訊息 🌼`
+  )
 }
 
-// admin「立即出題」重複執行時，把今天的題目再推一次而不是回公務員式確認文。
 export const resendToday = async (
   env: Env,
   db: D1Database,
@@ -275,7 +232,6 @@ export interface IncomingMomMessage {
   voiceRefId?: string
   durationMs?: number
   lineReplyToken?: string
-  // 來自 LINE webhook 的原始對話目的地（群組 ID 或私聊 userId），供 replyToken 過期時精準 fallback。
   lineReplyTargetId?: string
 }
 
@@ -285,30 +241,22 @@ const isFromMom = (env: Env, senderId: string): boolean =>
   )
 
 interface ResolvedContent {
-  momText: string // 聊天上下文用：文字原文或語音逐字稿
+  momText: string
   prefetchedVoice: PrefetchedVoice | null
   transcript: string | null
 }
 
-// 語音只下載一次：逐字稿（給 LLM 與兒子）和轉送（給兒子）共用同一份 bytes。
+// 語音只下載一次：逐字稿（給 LLM 與照護者）和原音轉送共用同一份 bytes。
 const resolveMomContent = async (env: Env, msg: IncomingMomMessage): Promise<ResolvedContent> => {
   if (msg.kind === "text" && msg.text) {
     return { momText: msg.text, prefetchedVoice: null, transcript: null }
   }
-
   if (msg.kind === "voice" && msg.voiceRefId) {
     const fetched = await fetchAudioContent(msg.voiceRefId, env.LINE_CHANNEL_ACCESS_TOKEN)
-
     if (!fetched) return { momText: VOICE_PLACEHOLDER, prefetchedVoice: null, transcript: null }
-
     const transcript = await transcribeVoice(env, fetched.bytes, fetched.mimeType)
-    return {
-      momText: transcript ?? VOICE_PLACEHOLDER,
-      prefetchedVoice: fetched,
-      transcript
-    }
+    return { momText: transcript ?? VOICE_PLACEHOLDER, prefetchedVoice: fetched, transcript }
   }
-
   return { momText: "（傳了一張貼圖或照片）", prefetchedVoice: null, transcript: null }
 }
 
@@ -332,50 +280,24 @@ const forwardAnswerToSon = async (
     }
     return
   }
-
   const text =
     msg.kind === "text" && msg.text
       ? `💬 媽媽回答：\n${msg.text}`
       : "媽媽用貼圖／照片回答了，請開 LINE 群組查看"
-
   await pushToCaregivers(env, db, householdId, text)
 }
 
-// 自由聊天（C 方案）：任何不屬於今日題目流程的訊息都由小花田接住。
-// 語音也照樣轉送給兒子——她的原聲永遠是最珍貴的訊號。
-const freeChat = async (
-  env: Env,
+// 點擊自主按鈕（點歌／聊天／經文）後，若當日 Session 仍在等待回答則自動轉為 DECLINED，
+// 避免下一句閒聊或心得被誤判為今日題目的回答。
+const declineActiveSession = async (
   db: D1Database,
-  msg: IncomingMomMessage,
-  content: ResolvedContent,
-  replyToken: string | undefined,
-  householdId: number,
-  replyTargetId: string | undefined
+  session: repo.SessionRow | null,
+  tag: string
 ): Promise<void> => {
-  const reply =
-    (await generateMomReply(env, db, {
-      mode: "chat",
-      momText: content.momText,
-      householdId
-    })) ?? CANNED_CHAT_REPLY
-
-  await recordExchange(db, content.momText, reply, householdId)
-  // 群組看不到 LINE rich menu，所以一般聊天回覆也補 quick reply，讓媽媽隨時能再按聽經/點歌。
-  await pushToMomWithAlert(
-    env,
-    db,
-    reply,
-    true,
-    replyToken,
-    householdId,
-    "free_chat",
-    replyTargetId
-  )
-
-  if (msg.kind === "voice" && msg.voiceRefId && typeof msg.durationMs === "number") {
-    await forwardAnswerToSon(env, db, householdId, msg, content)
+  if (session && (session.state === "ASKED" || session.state === "FOLLOWED_UP")) {
+    await repo.updateSessionState(db, session.id, "DECLINED")
+    safeLog({ type: `session_declined_by_${tag}`, detail: String(session.id) })
   }
-  safeLog({ type: "free_chat_replied" })
 }
 
 export const handleMomMessage = async (
@@ -386,14 +308,21 @@ export const handleMomMessage = async (
   householdId = repo.DEFAULT_HOUSEHOLD_ID,
   identityVerified = false
 ): Promise<void> => {
-  // DB resolver 已確認角色時不要再用 MOM_* secrets 擋掉新家庭；舊直呼路徑才保留環境變數防線。
   if (!identityVerified && !isFromMom(env, senderId)) return
 
-  const replyToken = msg.lineReplyToken
-  const replyTargetId = msg.lineReplyTargetId
-  const intent = classifyIntent(msg.kind === "text" ? msg.text : undefined)
+  const sendReply = (text: string, withQr: boolean, context: string) =>
+    pushToMomWithAlert(
+      env,
+      db,
+      text,
+      withQr,
+      msg.lineReplyToken,
+      householdId,
+      context,
+      msg.lineReplyTargetId
+    )
 
-  // 「暫停」只停自動出題，不停聊天——她主動開口時小花田永遠在。
+  const intent = classifyIntent(msg.kind === "text" ? msg.text : undefined)
   const paused = await repo.isPaused(db, householdId)
   const today = todayDateStr()
   const session = paused ? null : await repo.getSessionByDate(db, today, householdId)
@@ -403,154 +332,78 @@ export const handleMomMessage = async (
     if (!newPrompt) return
     await repo.reassignSessionPrompt(db, session.id, newPrompt.id)
     await repo.markPromptSent(db, newPrompt.id, today)
-    await pushToMomWithAlert(
-      env,
-      db,
-      newPrompt.text_zh,
-      true,
-      replyToken,
-      householdId,
-      "skip",
-      replyTargetId
-    )
+    await sendReply(newPrompt.text_zh, true, "skip")
     safeLog({ type: "mom_skip_requested" })
     return
   }
 
   if (session && intent === "DECLINE" && session.state === "ASKED") {
     await repo.updateSessionState(db, session.id, "DECLINED")
-    await pushToMomWithAlert(
-      env,
-      db,
-      "沒關係，今天不想說也可以，早點休息 🌙 明天見喔",
-      false,
-      replyToken,
-      householdId,
-      "decline",
-      replyTargetId
-    )
+    await sendReply("沒關係，今天不想說也可以，早點休息 🌙 明天見喔", false, "decline")
     safeLog({ type: "mom_declined" })
     return
   }
 
-  // 攔截「點歌」自主功能意圖。使用隨機音樂題目作為歌曲發送給長輩。
   if (intent === "MUSIC") {
-    // 為了避免點歌之後長輩下一句普通對話被誤判為對今日每日問題的回答，
-    // 如果當前 Session 處於進行中狀態 (ASKED/FOLLOWED_UP)，我們自動將其轉為婉拒 (DECLINED) 狀態。
-    if (session && (session.state === "ASKED" || session.state === "FOLLOWED_UP")) {
-      await repo.updateSessionState(db, session.id, "DECLINED")
-      safeLog({ type: "session_declined_by_music", detail: String(session.id) })
-    }
+    await declineActiveSession(db, session, "music")
     const prompt = await repo.pickRandomPromptByCategory(db, "music")
     if (prompt) {
-      // Quick Reply 只會跟著最後一則 bot 訊息，不會像 Rich Menu 常駐；群組需要每次重新掛上。
-      await pushToMomWithAlert(
-        env,
-        db,
-        prompt.text_zh,
-        true,
-        replyToken,
-        householdId,
-        "music",
-        replyTargetId
-      )
+      await sendReply(prompt.text_zh, true, "music")
       safeLog({ type: "mom_music_requested", detail: String(prompt.id) })
     } else {
-      await pushToMomWithAlert(
-        env,
-        db,
-        "抱歉，目前找不到可用的老歌 🎵",
-        true,
-        replyToken,
-        householdId,
-        "music_empty",
-        replyTargetId
-      )
+      await sendReply("抱歉，目前找不到可用的老歌 🎵", true, "music_empty")
     }
     return
   }
 
-  // 攔截「聊天」自主功能意圖。發送親切的對話開場引導，並合成語音。
   if (intent === "CHAT") {
-    // 為了避免點擊聊天按鈕開啟閒聊後，長輩的對話被誤判為對今日每日出題的回答，
-    // 如果當前 Session 處於進行中狀態 (ASKED/FOLLOWED_UP)，我們自動將其轉為婉拒 (DECLINED) 狀態，
-    // 使後續對話能正確路由到 freeChat 自由聊天流程。
-    if (session && (session.state === "ASKED" || session.state === "FOLLOWED_UP")) {
-      await repo.updateSessionState(db, session.id, "DECLINED")
-      safeLog({ type: "session_declined_by_chat", detail: String(session.id) })
-    }
-    const greeting = "好呀，想和我聊些什麼呢？用說的也可以喔！🌼"
-    await pushToMomWithAlert(
-      env,
-      db,
-      greeting,
-      true,
-      replyToken,
-      householdId,
-      "chat",
-      replyTargetId
-    )
+    await declineActiveSession(db, session, "chat")
+    await sendReply("好呀，想和我聊些什麼呢？用說的也可以喔！🌼", true, "chat")
     safeLog({ type: "mom_chat_requested" })
     return
   }
 
-  // 攔截「聽經」自主功能意圖。使用隨機經典與 Gemini Flash 對生老病死進行溫暖解釋。
-  if (intent === "SUTRA") {
-    // 為了避免聽經之後長輩下一句普通對話被誤判為對今日每日問題的回答，
-    // 如果當前 Session 處於進行中狀態 (ASKED/FOLLOWED_UP)，我們自動將其轉為婉拒 (DECLINED) 狀態，
-    // 使後續對話能正確路由到 freeChat 自由聊天流程。
-    if (session && (session.state === "ASKED" || session.state === "FOLLOWED_UP")) {
-      await repo.updateSessionState(db, session.id, "DECLINED")
-      safeLog({ type: "session_declined_by_sutra", detail: String(session.id) })
-    }
-    const sutraName = pickRandomSutra()
-    const reply = await generateSutraReply(env, db, sutraName, householdId)
-    await recordExchange(db, SUTRA_LABEL, reply, householdId)
-    // 聽經常是媽媽需要安定時連續使用；群組沒有 rich menu，所以回覆後也保留 quick reply。
-    await pushToMomWithAlert(env, db, reply, true, replyToken, householdId, "sutra", replyTargetId)
-    safeLog({ type: "mom_sutra_requested", detail: sutraName })
-    return
-  }
+  if (intent === "SUTRA" || intent === "QURAN" || intent === "BIBLE") {
+    const tag = intent.toLowerCase() as "sutra" | "quran" | "bible"
+    await declineActiveSession(db, session, tag)
+    const [label, detail, reply] =
+      intent === "SUTRA"
+        ? await (async () => {
+            const name = pickRandomSutra()
+            return [SUTRA_LABEL, name, await generateSutraReply(env, db, name, householdId)]
+          })()
+        : intent === "QURAN"
+          ? await (async () => {
+              const v = pickRandomQuranVerse()
+              return [QURAN_LABEL, v.id, await generateQuranReply(env, db, v, householdId)]
+            })()
+          : await (async () => {
+              const v = pickRandomBibleVerse()
+              return [BIBLE_LABEL, v.id, await generateBibleReply(env, db, v, householdId)]
+            })()
 
-  // 攔截「古蘭經的安慰」自主功能意圖。使用固定經文庫中的日常安定經文與 Gemini Flash 生成陪伴短文。
-  if (intent === "QURAN") {
-    // 邏輯與「聽經」對稱：避免古蘭經陪伴之後長輩下一句普通對話被誤判為對今日每日問題的回答。
-    if (session && (session.state === "ASKED" || session.state === "FOLLOWED_UP")) {
-      await repo.updateSessionState(db, session.id, "DECLINED")
-      safeLog({ type: "session_declined_by_quran", detail: String(session.id) })
-    }
-    const verse = pickRandomQuranVerse()
-    const reply = await generateQuranReply(env, db, verse, householdId)
-    await recordExchange(db, QURAN_LABEL, reply, householdId)
-    await pushToMomWithAlert(env, db, reply, true, replyToken, householdId, "quran", replyTargetId)
-    safeLog({ type: "mom_quran_requested", detail: verse.id })
-    return
-  }
-
-  if (intent === "BIBLE") {
-    // 點進經文陪伴後的下一句通常是感受，不應被當成尚未回答的每日題目。
-    if (session && (session.state === "ASKED" || session.state === "FOLLOWED_UP")) {
-      await repo.updateSessionState(db, session.id, "DECLINED")
-      safeLog({ type: "session_declined_by_bible", detail: String(session.id) })
-    }
-    const verse = pickRandomBibleVerse()
-    const reply = await generateBibleReply(env, db, verse, householdId)
-    await recordExchange(db, BIBLE_LABEL, reply, householdId)
-    await pushToMomWithAlert(env, db, reply, true, replyToken, householdId, "bible", replyTargetId)
-    safeLog({ type: "mom_bible_requested", detail: verse.id })
+    await recordExchange(db, label, reply, householdId)
+    await sendReply(reply, true, tag)
+    safeLog({ type: `mom_${tag}_requested`, detail })
     return
   }
 
   const content = await resolveMomContent(env, msg)
 
   if (detectElderDistressSignal(content.momText)) {
-    // 只記事件類型，不把長輩原文寫入 log；同步私訊告警給照護者，不中斷小花田對長輩的溫柔回覆。
+    // 只記事件類型，不把長輩原文寫入 log；同步私訊照護者，不中斷對長輩的溫柔回覆。
     safeLog({ type: "elder_distress_signal_detected" })
     await sendOpsAlert(
       "長輩剛剛傳來可能需要立即關心的訊息（疑似身體不適或情緒低落），請盡快聯絡確認 💛",
       env,
       householdId
     )
+  }
+
+  const completeSessionTurn = async (stage: "follow_up" | "closing", reply: string) => {
+    await recordExchange(db, content.momText, reply, householdId)
+    await sendReply(reply, false, stage)
+    await forwardAnswerToSon(env, db, householdId, msg, content)
   }
 
   if (session && intent === "ANSWER") {
@@ -573,47 +426,31 @@ export const handleMomMessage = async (
         prompt?.follow_up_zh ??
         CANNED_CHAT_REPLY
 
-      await recordExchange(db, content.momText, reply, householdId)
-      await pushToMomWithAlert(
-        env,
-        db,
-        reply,
-        false,
-        replyToken,
-        householdId,
-        "follow_up",
-        replyTargetId
-      )
-      await forwardAnswerToSon(env, db, householdId, msg, content)
+      await completeSessionTurn("follow_up", reply)
       return
     }
 
     if (nextState === "DONE" && session.state !== "DONE") {
       await repo.updateSessionState(db, session.id, "DONE")
-
       const reply =
         (await generateMomReply(env, db, {
           mode: "closing",
           momText: content.momText,
           householdId
         })) ?? CANNED_THANKS
-
-      await recordExchange(db, content.momText, reply, householdId)
-      await pushToMomWithAlert(
-        env,
-        db,
-        reply,
-        false,
-        replyToken,
-        householdId,
-        "closing",
-        replyTargetId
-      )
-      await forwardAnswerToSon(env, db, householdId, msg, content)
+      await completeSessionTurn("closing", reply)
       return
     }
   }
 
   // 沒有進行中的題目（尚未出題、已完成、已婉拒、暫停中）→ 自由聊天
-  await freeChat(env, db, msg, content, replyToken, householdId, replyTargetId)
+  const reply =
+    (await generateMomReply(env, db, { mode: "chat", momText: content.momText, householdId })) ??
+    CANNED_CHAT_REPLY
+  await recordExchange(db, content.momText, reply, householdId)
+  await sendReply(reply, true, "free_chat")
+  if (msg.kind === "voice" && msg.voiceRefId && typeof msg.durationMs === "number") {
+    await forwardAnswerToSon(env, db, householdId, msg, content)
+  }
+  safeLog({ type: "free_chat_replied" })
 }

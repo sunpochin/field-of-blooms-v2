@@ -169,12 +169,9 @@ describe("dual-layer per-household settings (Option A + Option B) & isolation", 
     expect(hh2.daytimeCheckInHours).toEqual([8, 13])
   })
 
-  it("falls back to Option A config when settings_json column is missing or NULL", async () => {
+  it("falls back to Option A config when households row is missing or settings_json is NULL", async () => {
     const fake = new FakeD1()
-    fake.simulateMissingSettingsColumn = true
-    fake.addHousehold({ id: 1 })
-    fake.addHousehold({ id: 2 })
-
+    // 尚未建立 households 列時，寫入會暫存於 config 表
     await repo.setHouseholdSettings(asD1(fake), 2, {
       elderProfileHint: "愛種花的爺爺",
       enableMealCheckIn: false,
@@ -187,13 +184,13 @@ describe("dual-layer per-household settings (Option A + Option B) & isolation", 
     expect(hh2.enableMealCheckIn).toBe(false)
     expect(hh2.daytimeCheckInHours).toEqual([13])
 
-    // 就算欄位存在但值為 NULL，仍會退回 config 的舊資料
-    fake.simulateMissingSettingsColumn = false
+    // 建立 households 列但 settings_json 為 NULL 時，仍安全退回讀取 config 的既有設定
+    fake.addHousehold({ id: 2, settings_json: null })
     const loaded = await repo.getHouseholdSettings(asD1(fake), 2)
     expect(loaded.elderProfileHint).toBe("愛種花的爺爺")
   })
 
-  it("batch-hydrates listActiveHouseholdSettings across Option A and Option B without N+1", async () => {
+  it("batch-hydrates listActiveHouseholdSettings across settings_json and config fallback without N+1", async () => {
     const fake = new FakeD1()
     fake.addHousehold({
       id: 1,
@@ -212,12 +209,6 @@ describe("dual-layer per-household settings (Option A + Option B) & isolation", 
     expect(active[0]!.settings.gatheringPlaceName).toBe("陽光據點")
     expect(active[1]!.settings.enableGatheringReminder).toBe(true)
     expect(active[1]!.settings.gatheringWeekdays).toEqual([5])
-
-    // 模擬遠端尚未跑 migration 0009 的狀態
-    fake.simulateMissingSettingsColumn = true
-    const activeFallback = await repo.listActiveHouseholdSettings(asD1(fake))
-    expect(activeFallback.map((h) => h.householdId)).toEqual([1, 2])
-    expect(activeFallback[1]!.settings.gatheringWeekdays).toEqual([5])
   })
 
   it("handles malformed settings JSON gracefully without throwing", async () => {
