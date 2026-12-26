@@ -433,19 +433,18 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
             autoGainControl: true
           }
         });
-        // 若等待權限期間使用者已掛斷或重開新通話，立即釋放麥克風並中止。
+        // 若等待權限或載入 Worklet 期間使用者已掛斷或重開新通話，只釋放這次的 local stream，不可呼叫全域 stopMicCapture() 誤砍新通話的麥克風。
         if (attemptId !== callAttemptId) {
           stream.getTracks().forEach(function (t) { t.stop(); });
           return false;
         }
-        stopMicCapture();
-        micStream = stream;
-        micSource = audioCtx.createMediaStreamSource(micStream);
+        var source = audioCtx.createMediaStreamSource(stream);
         var inputRate = audioCtx.sampleRate;
         var buffered = [];
         var minSamples = Math.floor(inputRate * 0.1);
 
         var pushChunk = function (samples) {
+          if (attemptId !== callAttemptId) return;
           for (var i = 0; i < samples.length; i++) buffered.push(samples[i]);
           if (buffered.length >= minSamples && callWs && callWs.readyState === 1) {
             var arr = new Float32Array(buffered);
@@ -456,6 +455,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         };
 
         if (audioCtx.audioWorklet && window.Blob) {
+          var blobUrl = null;
           try {
             var workletCode =
               "class FobMicProcessor extends AudioWorkletProcessor {" +
@@ -466,25 +466,35 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
               "  }" +
               "}" +
               "registerProcessor('fob-mic-processor', FobMicProcessor);";
-            var blobUrl = URL.createObjectURL(new Blob([workletCode], { type: "application/javascript" }));
+            blobUrl = URL.createObjectURL(new Blob([workletCode], { type: "application/javascript" }));
             await audioCtx.audioWorklet.addModule(blobUrl);
-            URL.revokeObjectURL(blobUrl);
             if (attemptId !== callAttemptId) {
-              stopMicCapture();
+              try { source.disconnect(); } catch (e) {}
+              stream.getTracks().forEach(function (t) { t.stop(); });
               return false;
             }
+            stopMicCapture();
+            micStream = stream;
+            micSource = source;
             micWorkletNode = new AudioWorkletNode(audioCtx, "fob-mic-processor");
             micWorkletNode.port.onmessage = function (ev) { pushChunk(ev.data); };
             micSource.connect(micWorkletNode);
             micWorkletNode.connect(audioCtx.destination);
             return true;
-          } catch (e) {}
+          } catch (e) {
+          } finally {
+            if (blobUrl) URL.revokeObjectURL(blobUrl);
+          }
         }
 
         if (attemptId !== callAttemptId) {
-          stopMicCapture();
+          try { source.disconnect(); } catch (e) {}
+          stream.getTracks().forEach(function (t) { t.stop(); });
           return false;
         }
+        stopMicCapture();
+        micStream = stream;
+        micSource = source;
         micScriptNode = audioCtx.createScriptProcessor(4096, 1, 1);
         micScriptNode.onaudioprocess = function (ev) {
           pushChunk(ev.inputBuffer.getChannelData(0));
@@ -594,7 +604,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
           await ensureAudioContext();
           var micOk = await startMicCapture(attemptId);
           if (!micOk || attemptId !== callAttemptId) {
-            stopMicCapture();
+            if (attemptId === callAttemptId) stopMicCapture();
             return;
           }
         } catch (err) {
