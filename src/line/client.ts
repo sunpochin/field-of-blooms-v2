@@ -9,76 +9,45 @@ const LINE_PUSH_ENDPOINT = "https://api.line.me/v2/bot/message/push"
 const LINE_REPLY_ENDPOINT = "https://api.line.me/v2/bot/message/reply"
 const LINE_CONTENT_ENDPOINT = "https://api-data.line.me/v2/bot/message"
 
-// 統一檢查並記錄 LINE API 非 2xx 狀態碼（不記錄訊息內容或 userId），避免靜默吞掉 400/429 錯誤。
-const checkLineOk = (response: Response, endpoint: string): boolean => {
-  if (!response.ok) {
-    safeLog({ type: "line_api_error", detail: endpoint, status: response.status })
-    return false
-  }
-  return true
-}
-
-export const pushText = async (
-  userId: string,
-  text: string,
-  channelAccessToken: string,
-  quickReply?: LineQuickReplyItem[]
-): Promise<boolean> => {
-  const response = await fetch(LINE_PUSH_ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${channelAccessToken}`
-    },
-    body: JSON.stringify({
-      to: userId,
-      messages: [
-        {
-          type: "text",
-          text,
-          ...(quickReply ? { quickReply: { items: quickReply } } : {})
-        }
-      ]
-    })
-  })
-
-  return checkLineOk(response, "push_text")
-}
-
-export const replyText = async (
-  replyToken: string,
-  text: string,
-  channelAccessToken: string,
-  quickReply?: LineQuickReplyItem[]
-): Promise<boolean> => {
-  const response = await fetch(LINE_REPLY_ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${channelAccessToken}`
-    },
-    body: JSON.stringify({
-      replyToken,
-      messages: [
-        {
-          type: "text",
-          text,
-          ...(quickReply ? { quickReply: { items: quickReply } } : {})
-        }
-      ]
-    })
-  })
-
-  return checkLineOk(response, "reply_text")
-}
-
 export interface VoiceAttachment {
   url: string
   durationMs: number
 }
 
-// 文字＋語音一次送出（給媽媽的訊息標配：看或聽她自己選）。
-// quickReply 掛在最後一則（語音）上，LINE 只顯示最後一則訊息的快速回覆。
+export interface FetchedAudio {
+  bytes: ArrayBuffer
+  mimeType: string
+}
+
+// 統一執行 LINE Messaging JSON POST 並記錄非 2xx 狀態碼（不記內容或 userId），避免靜默吞掉 400/429 錯誤。
+const postLineJson = async (
+  endpoint: string,
+  channelAccessToken: string,
+  payload: Record<string, unknown>,
+  label: string
+): Promise<boolean> => {
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${channelAccessToken}`
+    },
+    body: JSON.stringify(payload)
+  })
+  if (!response.ok) {
+    safeLog({ type: "line_api_error", detail: label, status: response.status })
+    return false
+  }
+  return true
+}
+
+const buildTextMessage = (text: string, quickReply?: LineQuickReplyItem[]) => ({
+  type: "text",
+  text,
+  ...(quickReply ? { quickReply: { items: quickReply } } : {})
+})
+
+// 文字＋語音一次送出；quickReply 掛在最後一則（語音）上，因 LINE 只顯示最後一則訊息的快速回覆。
 const buildTextWithAudioMessages = (
   text: string,
   voice: VoiceAttachment,
@@ -94,85 +63,86 @@ const buildTextWithAudioMessages = (
   }
 ]
 
-export const pushTextWithAudio = async (
+export const pushText = (
+  userId: string,
+  text: string,
+  channelAccessToken: string,
+  quickReply?: LineQuickReplyItem[]
+): Promise<boolean> =>
+  postLineJson(
+    LINE_PUSH_ENDPOINT,
+    channelAccessToken,
+    { to: userId, messages: [buildTextMessage(text, quickReply)] },
+    "push_text"
+  )
+
+export const replyText = (
+  replyToken: string,
+  text: string,
+  channelAccessToken: string,
+  quickReply?: LineQuickReplyItem[]
+): Promise<boolean> =>
+  postLineJson(
+    LINE_REPLY_ENDPOINT,
+    channelAccessToken,
+    { replyToken, messages: [buildTextMessage(text, quickReply)] },
+    "reply_text"
+  )
+
+export const pushTextWithAudio = (
   userId: string,
   text: string,
   voice: VoiceAttachment,
   channelAccessToken: string,
   quickReply?: LineQuickReplyItem[]
-): Promise<boolean> => {
-  const response = await fetch(LINE_PUSH_ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${channelAccessToken}`
-    },
-    body: JSON.stringify({
-      to: userId,
-      messages: buildTextWithAudioMessages(text, voice, quickReply)
-    })
-  })
+): Promise<boolean> =>
+  postLineJson(
+    LINE_PUSH_ENDPOINT,
+    channelAccessToken,
+    { to: userId, messages: buildTextWithAudioMessages(text, voice, quickReply) },
+    "push_text_audio"
+  )
 
-  return checkLineOk(response, "push_text_audio")
-}
-
-export const replyTextWithAudio = async (
+export const replyTextWithAudio = (
   replyToken: string,
   text: string,
   voice: VoiceAttachment,
   channelAccessToken: string,
   quickReply?: LineQuickReplyItem[]
-): Promise<boolean> => {
-  const response = await fetch(LINE_REPLY_ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${channelAccessToken}`
-    },
-    body: JSON.stringify({
-      replyToken,
-      messages: buildTextWithAudioMessages(text, voice, quickReply)
-    })
-  })
+): Promise<boolean> =>
+  postLineJson(
+    LINE_REPLY_ENDPOINT,
+    channelAccessToken,
+    { replyToken, messages: buildTextWithAudioMessages(text, voice, quickReply) },
+    "reply_text_audio"
+  )
 
-  return checkLineOk(response, "reply_text_audio")
-}
-
-// LINE 圖片訊息需要 originalContentUrl 與 previewImageUrl；
-// 照片題的圖檔不大，兩者用同一張圖已足夠（省一次縮圖處理）。
-export const pushImage = async (
+// 照片題圖檔不大，originalContentUrl 與 previewImageUrl 共用同一張圖以省去額外縮圖處理。
+export const pushImage = (
   userId: string,
   imageUrl: string,
   channelAccessToken: string
-): Promise<boolean> => {
-  const response = await fetch(LINE_PUSH_ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${channelAccessToken}`
-    },
-    body: JSON.stringify({
+): Promise<boolean> =>
+  postLineJson(
+    LINE_PUSH_ENDPOINT,
+    channelAccessToken,
+    {
       to: userId,
       messages: [{ type: "image", originalContentUrl: imageUrl, previewImageUrl: imageUrl }]
-    })
-  })
+    },
+    "push_image"
+  )
 
-  return checkLineOk(response, "push_image")
-}
-
-export const pushAudio = async (
+export const pushAudio = (
   userId: string,
   audioUrl: string,
   durationMs: number,
   channelAccessToken: string
-): Promise<boolean> => {
-  const response = await fetch(LINE_PUSH_ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${channelAccessToken}`
-    },
-    body: JSON.stringify({
+): Promise<boolean> =>
+  postLineJson(
+    LINE_PUSH_ENDPOINT,
+    channelAccessToken,
+    {
       to: userId,
       messages: [
         {
@@ -181,16 +151,9 @@ export const pushAudio = async (
           duration: Math.max(1, Math.round(durationMs))
         }
       ]
-    })
-  })
-
-  return checkLineOk(response, "push_audio")
-}
-
-export interface FetchedAudio {
-  bytes: ArrayBuffer
-  mimeType: string
-}
+    },
+    "push_audio"
+  )
 
 export const fetchAudioContent = async (
   messageId: string,

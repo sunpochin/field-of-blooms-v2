@@ -12,7 +12,7 @@ A voice-first daily active-output and companionship AI bot for non-typing senior
 
 ## 狀態與品質門禁 / Status & Quality Posture
 
-- **Production 架構**：Multi-tenant Cloudflare Workers（Hono 4 + TypeScript 5.7）+ D1 + R2 + Cloudflare Queues + Cron。
+- **Production 架構**：Multi-tenant Cloudflare Workers（Hono 4 + TypeScript 5.7，`src/` 精簡至 **4,237 行**、全倉追蹤 **101 檔 / ~16.5k 行**）+ D1 + R2 + Cloudflare Queues + Cron。
 - **測試與評測覆蓋**：**25 個測試檔 / 254 項 Vitest 單元測試**（直接以 `node:sqlite` 執行真實 `migrations/*.sql` 驗證），搭配 **22 題兩層式零飄移 LLM Eval Harness**（`npm run eval:dry` 離線硬閘門 + 跨模型 LLM-as-a-Judge）。
 - **自動化 CI/CD**：GitHub Actions 自動執行格式檢查、TypeScript 型別檢查、單元測試與離線 Eval；Prompt／經文／安全規則／模型異動 PR 自動觸發實機 Eval 並推送 LINE／Telegram 私訊報告。
 - 階段進度見 **[PROGRESS.md](PROGRESS.md)**；架構決策、排除方案與程式導航見 **[TECHNICAL.md](TECHNICAL.md)** 與 **[docs/AGENT_MAP.md](docs/AGENT_MAP.md)**。
@@ -42,8 +42,8 @@ Cron (*/10 * * * *) ─> 依每戶設定分流 dispatcher ─> Cloudflare Queue 
    - **Layer 1（決定性 Hard Gates）**：零 token 離線檢查敏感詞、繁體字規範、經文出處 grounding、無 Markdown／meta 前綴。
    - **Layer 2（跨模型 LLM-as-a-Judge）**：預設 Gemini ↔ OpenAI 跨模型互評 4 項照護倫理維度（不糾正考問、醫療政治邊界、不說教同理心、自然溫度），採 fail-closed JSON 解析；PR 改動 prompt 時透過 [`.github/workflows/eval.yml`](.github/workflows/eval.yml) 自動跑評測並推送單一置頂 PR 報告與照護者私訊通知。
 4. **多租戶零停機演進與系統韌性（Multi-Tenant & Reliability）**
-   - 每戶設定採 **雙層儲存相容**（`households.settings_json` + `config` fallback），確保程式碼可先於遠端 D1 schema migration 安全部署不卡死；嚴格隔離預設家庭環境變數與 `family_facts`。
-   - Queue 分片發送（每批 100 筆）避開 Cloudflare Workers 50 個併發 subrequest 限制；10 分鐘 `selfCheck` Fail-loudly 主動告警，杜絕靜默漏發題。
+   - 每戶設定採 `households.settings_json` 搭配 `config` 表退回相容（`listActiveHouseholdSettings` 批次載入避免 N+1），並嚴格隔離預設家庭環境變數與 `family_facts`。
+   - Queue 分片發送（每批 100 筆）避開 Cloudflare Workers 50 個併發 subrequest 限制；搭配單一 SQLite UPSERT 排程 slot 冪等防重（`runWithClaimedSlot`）與重試耗盡 Fail-loudly 主動告警。
 5. **AI-Native 工程治理（AI-Native Governance）**
    - 以 [`AGENTS.md`](AGENTS.md)、[`docs/AGENT_MAP.md`](docs/AGENT_MAP.md)、[`TECHNICAL.md`](TECHNICAL.md)（含 Rejected Alternatives）與 [`POSTMORTEM.md`](POSTMORTEM.md) 建立人機協作規範，包含 D1 遠端 migration 預先核准閘門、修改 Prompt 自動觸發 Eval 規則，以及公開 repo 禁用 self-hosted runner 之安全邊界。
 

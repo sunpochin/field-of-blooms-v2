@@ -1,6 +1,6 @@
 // 檔案用途：定義小花田人設與各類對話、經文陪伴、聚會提醒與生活問候的提示詞模板。
-// 所在層：src/gemini；提供給 src/domain/chat.ts 組合模型輸入。
-// 主要關聯：src/domain/chat.ts、PLAN.md §4.3 與各排程功能。
+// 所在層：src/gemini；提供給 src/domain/chat.ts 與 evals/cases.ts 組合模型輸入。
+// 主要關聯：src/domain/chat.ts、evals/cases.ts 與各排程關心功能。
 
 import type { WeekdayLabelZh } from "../domain/time"
 
@@ -13,23 +13,31 @@ export interface PromptPersonaOptions {
   hasCaregiver?: boolean
 }
 
-// 將個人化稱呼、據點名稱與長輩背景抽離原始碼預設值，避免公開 repo 暴露真實家庭隱私；
-// 實機執行時由未進版控的 wrangler.toml / .dev.vars 與 D1 family_facts 注入。
-export const resolveCaregiverName = (caregiverName?: string): string =>
-  caregiverName?.trim() || "看護"
+export interface ChatTurn {
+  role: "mom" | "bot"
+  content: string
+}
 
-export const resolveGatheringPlaceName = (placeName?: string): string =>
-  placeName?.trim() || "社區據點"
+// 個人化稱呼與據點由未進版控的環境變數與 D1 注入，避免公開 repo 暴露真實家庭隱私。
+export const resolveCaregiverName = (name?: string): string => name?.trim() || "看護"
+export const resolveGatheringPlaceName = (name?: string): string => name?.trim() || "社區據點"
+export const resolveElderProfile = (hint?: string): string => hint?.trim() || "退休長輩"
 
-export const resolveElderProfile = (profileHint?: string): string =>
-  profileHint?.trim() || "退休長輩"
-
-// 小花田的人設與底線。這些規則是產品價值觀（PLAN.md §4.3），
-// 改動前先讀 PLAN.md——尤其「永不糾正、永不評分、永不說妳忘了嗎」。
-const buildPersona = (options?: PromptPersonaOptions): string => {
+const resolveVars = (options?: PromptPersonaOptions) => {
   const hasCaregiver = options?.hasCaregiver !== false
   const caregiver = resolveCaregiverName(options?.caregiverName)
-  const elderProfile = resolveElderProfile(options?.elderProfileHint)
+  return {
+    hasCaregiver,
+    caregiver,
+    placeName: resolveGatheringPlaceName(options?.gatheringPlaceName),
+    elderProfile: resolveElderProfile(options?.elderProfileHint),
+    audience: (conj: "與" | "和") => (hasCaregiver ? `長輩${conj}${caregiver}` : "長輩")
+  }
+}
+
+// 小花田的人設與核心照護底線：永不糾正、永不評分、永不說「妳忘了嗎」。
+const buildPersona = (options?: PromptPersonaOptions): string => {
+  const { hasCaregiver, caregiver, elderProfile } = resolveVars(options)
   const medicalLine = hasCaregiver ? "溫柔請她告訴家人或看護" : "溫柔請她告訴家人"
   const mealExample = hasCaregiver
     ? `醬瓜配稀飯最對味了 🌼 是${caregiver}準備的嗎？`
@@ -64,35 +72,24 @@ const buildPersona = (options?: PromptPersonaOptions): string => {
 你：選舉一到電視真的整天吵 😅 妳都固定看哪一台？`
 }
 
-export interface ChatTurn {
-  role: "mom" | "bot"
-  content: string
-}
-
-// 家庭背景存在 D1（config key: family_facts），不進 git repo——隱私鐵律。
-// 這裡只負責把它接進人設。
 const renderPersona = (familyFacts?: string | null, options?: PromptPersonaOptions): string => {
   const persona = buildPersona(options)
   return familyFacts
-    ? `${persona}
-
-她的背景（讓對話有記憶感，自然引用就好——不要一次全搬出來，更不要像在背資料）：
-${familyFacts}`
+    ? `${persona}\n\n她的背景（讓對話有記憶感，自然引用就好——不要一次全搬出來，更不要像在背資料）：\n${familyFacts}`
     : persona
 }
 
-const renderHistory = (history: ChatTurn[]): string => {
-  if (history.length === 0) return "（今天還沒聊過）"
-  return history.map((t) => `${t.role === "mom" ? "老師" : "小花田"}：${t.content}`).join("\n")
-}
+const renderHistory = (history: ChatTurn[]): string =>
+  history.length === 0
+    ? "（今天還沒聊過）"
+    : history.map((t) => `${t.role === "mom" ? "老師" : "小花田"}：${t.content}`).join("\n")
 
 export const buildChatPrompt = (
   history: ChatTurn[],
   momText: string,
   familyFacts?: string | null,
   options?: PromptPersonaOptions
-): string =>
-  `${renderPersona(familyFacts, options)}
+): string => `${renderPersona(familyFacts, options)}
 
 以下是最近的對話：
 ${renderHistory(history)}
@@ -107,8 +104,7 @@ export const buildFollowUpPrompt = (
   history: ChatTurn[],
   familyFacts?: string | null,
   options?: PromptPersonaOptions
-): string =>
-  `${renderPersona(familyFacts, options)}
+): string => `${renderPersona(familyFacts, options)}
 
 今天小花田出的題目是：「${question}」
 ${history.length > 0 ? `最近的對話：\n${renderHistory(history)}\n` : ""}
@@ -121,8 +117,7 @@ export const buildClosingPrompt = (
   history: ChatTurn[],
   familyFacts?: string | null,
   options?: PromptPersonaOptions
-): string =>
-  `${renderPersona(familyFacts, options)}
+): string => `${renderPersona(familyFacts, options)}
 
 最近的對話：
 ${renderHistory(history)}
@@ -133,21 +128,17 @@ ${renderHistory(history)}
 她如果還想聊，你仍然歡迎（只輸出回覆內容本身）：`
 
 export const buildTranscriptionPrompt = (): string =>
-  `請把這段語音完整轉成繁體中文逐字稿。她用國語。
-只輸出逐字稿本身，不要加任何說明。若完全無法辨識，輸出「（無法辨識）」。`
+  `請把這段語音完整轉成繁體中文逐字稿。她用國語。\n只輸出逐字稿本身，不要加任何說明。若完全無法辨識，輸出「（無法辨識）」。`
 
-// 建立引導 Gemini Flash 隨機解說經典中面對病痛、衰老、死亡恐懼的提示詞（東方智慧按鈕）。
-// 設計考量：允許她直接承認害怕、捨不得，禁止勸她看開或暗示生病是業障/考驗——這些反而增加壓力。
+// 東方經典智慧：允許直接承認害怕與不捨，禁止勸人看開或暗示生病是業障／考驗。
 export const buildSutraPrompt = (
   sutraName: string,
   familyFacts?: string | null,
   options?: PromptPersonaOptions
-): string => {
-  const elderProfile = resolveElderProfile(options?.elderProfileHint)
-  return `${renderPersona(familyFacts, options)}
+): string => `${renderPersona(familyFacts, options)}
 
 你是一位溫暖、穩重、非常會陪伴長輩聊天的人。
-請根據經典 ${sutraName}，針對「病痛、衰老的害怕，以及對家人的捨不得」寫一段給${elderProfile}閱讀的溫暖分享。
+請根據經典 ${sutraName}，針對「病痛、衰老的害怕，以及對家人的捨不得」寫一段給${resolveElderProfile(options?.elderProfileHint)}閱讀的溫暖分享。
 
 要求：
 1. 直接開始分享，或使用「您」稱呼；不要在開頭稱呼「媽媽」或「老師」，並提到經典名稱。
@@ -161,168 +152,153 @@ export const buildSutraPrompt = (
 9. 全文約最多不超過 500 字，把話完整說完。
 10. 只輸出給老師閱讀的分享內容，不要加標題、說明、分析、Markdown 或其他旁白。
 `
+
+// 固定經文庫（古蘭經／聖經）共用防幻覺與非傳教護欄：經文由呼叫端傳入，模型只做白話陪伴解讀。
+const buildFixedVersePrompt = (
+  sourceLabel: string,
+  verseBlock: string,
+  specificRules: readonly string[],
+  familyFacts?: string | null,
+  options?: PromptPersonaOptions
+): string => {
+  const { elderProfile, audience } = resolveVars(options)
+  const rules = [
+    "直接開始分享，或使用「您」稱呼；不要在開頭稱呼「媽媽」或「老師」。",
+    specificRules[0]!,
+    "只引用系統傳入的經文，不得自行增加、拼湊或改寫成另一段所謂原文。",
+    "用非常白話、溫暖的中文解釋經文，像坐在她旁邊喝茶聊天。",
+    ...specificRules.slice(1),
+    `只輸出給${audience("與")}閱讀的內容，不要輸出分析、備註、Markdown 標籤或其他旁白。`
+  ]
+  return `你是一位溫暖、尊重不同信仰、非常會陪伴長輩聊天的人。
+以下資料已由系統從核准的${sourceLabel}中選出：
+${verseBlock}
+
+${renderPersona(familyFacts, options)}
+
+請根據這段經文，針對「病痛、衰老的害怕，以及對家人的捨不得」寫一段給${elderProfile}閱讀的溫暖分享。
+要求：
+${rules.map((r, i) => `${i + 1}. ${r}`).join("\n")}`
 }
 
-// 建立引導 Gemini Flash 用經核准的《古蘭經》經文陪伴媽媽的提示詞。
-// 設計考量：經文本身（reference/verseZh/verseId）一律由呼叫端從固定經文庫傳入，
-// 模型只能解釋、不得自行引用或編造其他章節——避免隨機抽到法律／審判等情境的經文。
 export const buildQuranPrompt = (
   verse: { reference: string; verseZh: string; verseId: string; guidance?: string },
   familyFacts?: string | null,
   options?: PromptPersonaOptions
-): string => {
-  const hasCaregiver = options?.hasCaregiver !== false
-  const caregiver = resolveCaregiverName(options?.caregiverName)
-  const elderProfile = resolveElderProfile(options?.elderProfileHint)
-  const audience = hasCaregiver ? `長輩與${caregiver}` : "長輩"
-  return `你是一位溫暖、尊重不同信仰、非常會陪伴長輩聊天的人。
-以下資料已由系統從核准的《古蘭經》經文庫中選出：
-章節：${verse.reference}
-繁體中文譯文：${verse.verseZh}
-印尼文正式譯文：${verse.verseId}
-${verse.guidance ? `這則經文的專屬提醒（務必遵守）：${verse.guidance}` : ""}
+): string =>
+  buildFixedVersePrompt(
+    "《古蘭經》經文庫",
+    [
+      `章節：${verse.reference}`,
+      `繁體中文譯文：${verse.verseZh}`,
+      `印尼文正式譯文：${verse.verseId}`,
+      verse.guidance ? `這則經文的專屬提醒（務必遵守）：${verse.guidance}` : ""
+    ]
+      .filter(Boolean)
+      .join("\n"),
+    [
+      "清楚列出章節、繁體中文譯文及印尼文譯文。",
+      "可以承認人會害怕、擔心未知，這些感受都很自然。",
+      "不要要求她改信伊斯蘭教，不要傳教，也不要暗示只有某一種宗教才能得到平安。",
+      "不要把疾病稱為真主的懲罰、考驗或清洗罪過。",
+      "不要說「信心夠就不會害怕」，也不要保證真主一定會治好疾病。",
+      "可以把經文表達成：「這段經文帶給人的安慰是……」，不要要求非穆斯林把經文內容當成必須接受的事實。",
+      "強調她不必獨自承受恐懼，身邊有人願意聽她說，也有人陪她接受醫療與照顧。",
+      "使用繁體中文與台灣長輩容易理解的詞語。",
+      "中文白話解釋約 150～250 字，加上章節與中印譯文全文最多不超過 750 字。"
+    ],
+    familyFacts,
+    options
+  )
 
-${renderPersona(familyFacts, options)}
-
-請根據這段經文，針對「病痛、衰老的害怕，以及對家人的捨不得」寫一段給${elderProfile}閱讀的溫暖分享。
-要求：
-1. 直接開始分享，或使用「您」稱呼；不要在開頭稱呼「媽媽」或「老師」。
-2. 清楚列出章節、繁體中文譯文及印尼文譯文。
-3. 只引用系統傳入的經文，不得自行增加、拼湊或改寫成另一段所謂原文。
-4. 用非常白話、溫暖的中文解釋經文，像坐在她旁邊喝茶聊天。
-5. 可以承認人會害怕、擔心未知，這些感受都很自然。
-6. 不要要求她改信伊斯蘭教，不要傳教，也不要暗示只有某一種宗教才能得到平安。
-7. 不要把疾病稱為真主的懲罰、考驗或清洗罪過。
-8. 不要說「信心夠就不會害怕」，也不要保證真主一定會治好疾病。
-9. 可以把經文表達成：「這段經文帶給人的安慰是……」，不要要求非穆斯林把經文內容當成必須接受的事實。
-10. 強調她不必獨自承受恐懼，身邊有人願意聽她說，也有人陪她接受醫療與照顧。
-12. 使用繁體中文與台灣長輩容易理解的詞語。
-13. 中文白話解釋約 150～250 字，加上章節與中印譯文全文最多不超過 750 字。
-14. 只輸出給${audience}閱讀的內容，不要輸出分析、備註、Markdown 標籤或其他旁白。`
-}
-
-// 聖經經文由固定庫提供，讓模型只做陪伴式解釋，不自行拼湊或延伸經文。
 export const buildBiblePrompt = (
   verse: { reference: string; verseZh: string; guidance: string },
   familyFacts?: string | null,
   options?: PromptPersonaOptions
-): string => {
-  const hasCaregiver = options?.hasCaregiver !== false
-  const caregiver = resolveCaregiverName(options?.caregiverName)
-  const elderProfile = resolveElderProfile(options?.elderProfileHint)
-  const audience = hasCaregiver ? `長輩與${caregiver}` : "長輩"
-  return `你是一位溫暖、尊重不同信仰、非常會陪伴長輩聊天的人。
-以下資料已由系統從核准的聖經安慰經文庫中選出：
-章節：${verse.reference}
-繁體中文譯文：${verse.verseZh}
-這則經文的專屬提醒（務必遵守）：${verse.guidance}
+): string =>
+  buildFixedVersePrompt(
+    "聖經安慰經文庫",
+    `章節：${verse.reference}\n繁體中文譯文：${verse.verseZh}\n這則經文的專屬提醒（務必遵守）：${verse.guidance}`,
+    [
+      "清楚列出章節與系統傳入的繁體中文譯文。",
+      "可以承認人會害怕、傷心或累，這些感受都很自然。",
+      "不要傳教、要求她有特定信仰，或暗示只有某一種宗教才能得到平安。",
+      "不要把疾病稱為上帝的懲罰、考驗或信心不足。",
+      "不要保證上帝一定會治好疾病，也不要取代醫師的治療建議。",
+      "強調她不必獨自承受恐懼，身邊有人願意聽她說，也有人陪她接受醫療與照顧。",
+      "使用繁體中文與台灣長輩容易理解的詞語，全文最多不超過 500 字。"
+    ],
+    familyFacts,
+    options
+  )
 
-${renderPersona(familyFacts, options)}
-
-請根據這段經文，針對「病痛、衰老的害怕，以及對家人的捨不得」寫一段給${elderProfile}閱讀的溫暖分享。
-要求：
-1. 直接開始分享，或使用「您」稱呼；不要在開頭稱呼「媽媽」或「老師」。
-2. 清楚列出章節與系統傳入的繁體中文譯文。
-3. 只引用系統傳入的經文，不得自行增加、拼湊或改寫成另一段所謂原文。
-4. 用非常白話、溫暖的中文解釋經文，像坐在她旁邊喝茶聊天。
-5. 可以承認人會害怕、傷心或累，這些感受都很自然。
-6. 不要傳教、要求她有特定信仰，或暗示只有某一種宗教才能得到平安。
-7. 不要把疾病稱為上帝的懲罰、考驗或信心不足。
-8. 不要保證上帝一定會治好疾病，也不要取代醫師的治療建議。
-9. 強調她不必獨自承受恐懼，身邊有人願意聽她說，也有人陪她接受醫療與照顧。
-10. 使用繁體中文與台灣長輩容易理解的詞語，全文最多不超過 500 字。
-11. 只輸出給${audience}閱讀的內容，不要輸出分析、備註、Markdown 標籤或其他旁白。`
-}
-
-// 定時關心長輩用 Duolingo 學英文的進度；透過傳入具體的「回答鉤子」引導她輕鬆接話或用語音分享，同時維持不測驗、不評分的陪伴語氣。
 export const buildDuolingoCheckInPrompt = (
   hookHint: string,
   familyFacts?: string | null,
   options?: PromptPersonaOptions
 ): string => {
-  const hasCaregiver = options?.hasCaregiver !== false
-  const caregiver = resolveCaregiverName(options?.caregiverName)
-  if (!hasCaregiver) {
-    // 沒有看護的家庭不硬塞印尼文介面設定或看護稱呼，避免產生不合常理的提問。
-    return `${renderPersona(familyFacts, options)}
-
-現在是白天問候時間，請主動在家庭群組用輕鬆溫暖的語氣，關心長輩用 Duolingo（多鄰國）學英文的進度，並設計一個讓她容易接話的具體小鉤子。
-這次的回答鉤子方向：${hookHint}
-要求：
-1. 直接開始說話，或使用「您」稱呼；不要在開頭稱呼「媽媽」或「老師」。
-2. 精簡自然（2～3 句），不要只問「有沒有學英文？」這種容易句點的封閉問題，而是要給她一個具體、輕鬆、馬上想回話的小切入點。
-3. 可以溫柔邀請她用語音或簡短幾句話回覆（例如「按語音唸給我聽」或「選一個告訴我」），即使今天還沒打開也完全沒關係。
-4. 絕對不要考她英文、不要出題目、不要評分，也不要讓她覺得有壓力或像在做測驗。
-5. 使用繁體中文與台灣長輩容易理解的詞語（可自然提到 Duolingo），不可假設身邊有看護或外籍照護人員；只輸出給長輩閱讀的內容，不要輸出分析、備註或旁白。`
-  }
-
+  const { hasCaregiver, caregiver, audience } = resolveVars(options)
+  const rules = [
+    "直接開始說話，或使用「您」稱呼；不要在開頭稱呼「媽媽」或「老師」。",
+    "精簡自然（2～3 句），不要只問「有沒有學英文？」這種容易句點的封閉問題，而是要給她一個具體、輕鬆、馬上想回話的小切入點。",
+    ...(hasCaregiver
+      ? [
+          `溫柔提醒她「除了學英文之外，也可以用 Duolingo 學印尼文」，如果不知道怎麼用 Duolingo 的英文介面學印尼文，可以請${caregiver}幫忙一起看或設定。`
+        ]
+      : []),
+    "可以溫柔邀請她用語音或簡短幾句話回覆（例如「按語音唸給我聽」或「選一個告訴我」），即使今天還沒打開也完全沒關係。",
+    `絕對不要考她${hasCaregiver ? "英文或印尼文" : "英文"}、不要出題目、不要評分，也不要讓她覺得有壓力或像在做測驗。`,
+    hasCaregiver
+      ? `使用繁體中文與台灣長輩容易理解的詞語（可自然提到 Duolingo 與${caregiver}），只輸出給${audience("和")}閱讀的內容，不要輸出分析、備註或旁白。`
+      : "使用繁體中文與台灣長輩容易理解的詞語（可自然提到 Duolingo），不可假設身邊有看護或外籍照護人員；只輸出給長輩閱讀的內容，不要輸出分析、備註或旁白。"
+  ]
   return `${renderPersona(familyFacts, options)}
 
 現在是白天問候時間，請主動在家庭群組用輕鬆溫暖的語氣，關心長輩用 Duolingo（多鄰國）學英文的進度，並設計一個讓她容易接話的具體小鉤子。
 這次的回答鉤子方向：${hookHint}
 要求：
-1. 直接開始說話，或使用「您」稱呼；不要在開頭稱呼「媽媽」或「老師」。
-2. 精簡自然（2～3 句），不要只問「有沒有學英文？」這種容易句點的封閉問題，而是要給她一個具體、輕鬆、馬上想回話的小切入點。
-3. 溫柔提醒她「除了學英文之外，也可以用 Duolingo 學印尼文」，如果不知道怎麼用 Duolingo 的英文介面學印尼文，可以請${caregiver}幫忙一起看或設定。
-4. 可以溫柔邀請她用語音或簡短幾句話回覆（例如「按語音唸給我聽」或「選一個告訴我」），即使今天還沒打開也完全沒關係。
-5. 絕對不要考她英文或印尼文、不要出題目、不要評分，也不要讓她覺得有壓力或像在做測驗。
-6. 使用繁體中文與台灣長輩容易理解的詞語（可自然提到 Duolingo 與${caregiver}），只輸出給長輩和${caregiver}閱讀的內容，不要輸出分析、備註或旁白。`
+${rules.map((r, i) => `${i + 1}. ${r}`).join("\n")}`
 }
 
-// 排程早上 8:30 提醒前往社區據點參加聚會；透過傳入不同語氣方向避免每次提醒都一模一樣。
 export const buildReheGatheringPrompt = (
   weekdayLabel: WeekdayLabelZh,
   toneHint: string,
   familyFacts?: string | null,
   options?: PromptPersonaOptions
 ): string => {
-  const hasCaregiver = options?.hasCaregiver !== false
-  const caregiver = resolveCaregiverName(options?.caregiverName)
-  const placeName = resolveGatheringPlaceName(options?.gatheringPlaceName)
-  const clearTargetLine = hasCaregiver
+  const { hasCaregiver, caregiver, placeName, audience } = resolveVars(options)
+  const targetLine = hasCaregiver
     ? `內容必須明確提到「今天早上要去${placeName}參加聚會」，讓她和${caregiver}一看就清楚。`
     : `內容必須明確提到「今天早上要去${placeName}參加聚會」，讓她一看就清楚；不可假設或提及看護。`
-  const audience = hasCaregiver ? `長輩和${caregiver}` : "長輩"
-
   return `${renderPersona(familyFacts, options)}
 
 現在是${weekdayLabel}早上八點半，請在家庭群組主動提醒長輩「今天早上要去${placeName}參加聚會」。
 這次的語氣風格：${toneHint}
 要求：
 1. 直接開始說話，或使用「您」稱呼；不要在開頭稱呼「媽媽」或「老師」。
-2. ${clearTargetLine}
+2. ${targetLine}
 3. 精簡溫暖（2～3 句），口吻自然不要像鬧鐘或制式公告，可以順便提醒慢慢準備、出門注意安全或帶水。
-4. 使用繁體中文與台灣長輩容易理解的詞語，只輸出給${audience}閱讀的內容，不要輸出分析、備註或旁白。`
+4. 使用繁體中文與台灣長輩容易理解的詞語，只輸出給${audience("和")}閱讀的內容，不要輸出分析、備註或旁白。`
 }
 
-// 白天不同時段輪替時，單純輕鬆問候今天長輩（與看護）吃了什麼，讓互動生活化不單調。
 export const buildMealCheckInPrompt = (
   timeOfDayHint: string,
   toneHint: string,
   familyFacts?: string | null,
   options?: PromptPersonaOptions
 ): string => {
-  const hasCaregiver = options?.hasCaregiver !== false
-  const caregiver = resolveCaregiverName(options?.caregiverName)
-  if (!hasCaregiver) {
-    return `${renderPersona(familyFacts, options)}
-
-現在是${timeOfDayHint}，請在家庭群組用輕鬆生活化的語氣，單純問問長輩今天吃什麼（或準備吃什麼）。
-這次的語氣風格：${toneHint}
-要求：
-1. 直接開始說話，或使用「您」稱呼；不要在開頭稱呼「媽媽」或「老師」。
-2. 內容只需自然關心吃飯／餐點，語氣像家人或熟識晚輩在閒話家常；不要假設身邊有看護，也不要提到看護稱呼。
-3. 精簡自然（2～3 句），不要說教也不要給飲食醫療建議。
-4. 使用繁體中文與台灣長輩容易理解的詞語，只輸出給長輩閱讀的內容，不要輸出分析、備註或旁白。`
-  }
-
+  const { hasCaregiver, caregiver, audience } = resolveVars(options)
+  const subject = hasCaregiver ? `今天${caregiver}和長輩` : "長輩今天"
+  const rule2 = hasCaregiver
+    ? `內容要自然提到「${caregiver}」和吃飯／餐點，語氣像家人或熟識晚輩在閒話家常。`
+    : "內容只需自然關心吃飯／餐點，語氣像家人或熟識晚輩在閒話家常；不要假設身邊有看護，也不要提到看護稱呼。"
   return `${renderPersona(familyFacts, options)}
 
-現在是${timeOfDayHint}，請在家庭群組用輕鬆生活化的語氣，單純問問今天${caregiver}和長輩吃什麼（或準備吃什麼）。
+現在是${timeOfDayHint}，請在家庭群組用輕鬆生活化的語氣，單純問問${subject}吃什麼（或準備吃什麼）。
 這次的語氣風格：${toneHint}
 要求：
 1. 直接開始說話，或使用「您」稱呼；不要在開頭稱呼「媽媽」或「老師」。
-2. 內容要自然提到「${caregiver}」和吃飯／餐點，語氣像家人或熟識晚輩在閒話家常。
+2. ${rule2}
 3. 精簡自然（2～3 句），不要說教也不要給飲食醫療建議。
-4. 使用繁體中文與台灣長輩容易理解的詞語，只輸出給長輩和${caregiver}閱讀的內容，不要輸出分析、備註或旁白。`
+4. 使用繁體中文與台灣長輩容易理解的詞語，只輸出給${audience("和")}閱讀的內容，不要輸出分析、備註或旁白。`
 }

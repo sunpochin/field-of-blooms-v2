@@ -85,6 +85,7 @@
         音箱要成立必須換 streaming TTS 或 Live API（或大幅縮短回覆），先擱置；相關 spike 碼已於 Plan 1 Phase 1 自 `main` 移除（保留於 Git 歷史）。**
 - [x] Plan 1 Phase 1 結構瘦身（2026-12-26）：移除死排程碼、擱置音箱 spike、暫停中的 Worker Telegram 通道與過時計畫文件，保留 Eval CI Telegram 通知。
 - [x] Plan 1 Phase 2 結構瘦身（2026-12-26）：改以真實 `node:sqlite` 執行 `migrations/*.sql` 取代 regex `FakeD1`、移除過重開發依賴（`sharp`、`@vitest/coverage-v8`、`husky`、`lint-staged`）並壓縮 `evals/` 重複樣板（維持 25 檔 / 254 tests 與 22 題 Eval 全數通過）。
+- [x] Plan 1 Phase 3 核心無損去重複（2026-12-26）：收斂 `repo.ts` 過時 pre-0007/0009 schema 例外分支與排程 slot 搶佔樣板、統一 `chat.ts` / `prompt.ts` 生成與敏感詞防線管線及通道轉接層（`src/` 由 4,930 行降至 4,237 行，全倉自 23,510 行降至 ~16.5k 行，零現役功能犧牲）。
 - [x] 孫輩／親戚加入家人信箱（`FAMILY_LINE_USER_IDS` / `FAMILY_TELEGRAM_CHAT_IDS` 白名單）(2026-07-07)
 
 ## 設計鐵律（不隨進度變）

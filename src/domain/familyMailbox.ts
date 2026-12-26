@@ -27,20 +27,8 @@ const parseIdList = (value?: string): string[] =>
 
 // 家人信箱不是 admin 權限：只允許「轉話給媽媽」，不能操作暫停/出題等指令。
 // 兒子仍是內建成員，孫輩／親戚則用 FAMILY_LINE_USER_IDS 白名單逐一開通，避免陌生人傳話進來。
-export const isFamilyMailboxSender = (env: Env, channel: "line", senderId: string): boolean => {
-  if (isSonSender(env, channel, senderId)) return true
-  const extraIds = parseIdList(env.FAMILY_LINE_USER_IDS)
-  return extraIds.includes(senderId)
-}
-
-export const familyMailboxSenderLabel = (
-  env: Env,
-  channel: "line",
-  senderId: string
-): "兒子" | "家人" | null => {
-  if (isSonSender(env, channel, senderId)) return "兒子"
-  return isFamilyMailboxSender(env, channel, senderId) ? "家人" : null
-}
+export const isFamilyMailboxSender = (env: Env, channel: "line", senderId: string): boolean =>
+  isSonSender(env, channel, senderId) || parseIdList(env.FAMILY_LINE_USER_IDS).includes(senderId)
 
 export interface FamilyMailboxMessage {
   channel: "line"

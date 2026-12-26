@@ -9,8 +9,7 @@ import { pushToMom } from "../domain/dailyFlow"
 import { currentWeekdayTaipei, weekdayLabelTaipei } from "../domain/time"
 import { safeLog } from "../privacy/logGuard"
 
-// 主動推送只針對已由 webhook 記錄綁定的家庭群組發送；
-// 若群組尚未記錄、家庭被暫停或該戶已停用據點聚會提醒，則靜默跳過，絕不退回個人私聊。
+// 主動推送只針對已綁定的家庭群組發送；未綁定、暫停或該戶停用聚會提醒時靜默跳過。
 export const sendReheGatheringReminder = async (
   env: Env,
   db: D1Database,
@@ -27,36 +26,28 @@ export const sendReheGatheringReminder = async (
     return
   }
 
-  if (slotKey) {
-    const claimed = await repo.tryClaimSlot(db, "rehe_gathering", slotKey, householdId)
-    if (!claimed) {
-      safeLog({ type: "rehe_gathering_skipped_duplicate_slot", detail: slotKey })
-      return
-    }
-  }
-
   const weekdayLabel = weekdayLabelTaipei(weekday)
-  let message: string
-  try {
-    message = await generateReheGatheringReminder(env, db, weekdayLabel, householdId)
-    // 第四個參數為 true，保留訊息下方的經文與聊天快速回覆按鈕。
-    const results = await pushToMom(env, db, message, true, undefined, householdId)
-    if (!results.some(Boolean)) {
-      safeLog({ type: "rehe_gathering_push_failed", detail: weekdayLabel })
-      throw new Error(`reheGathering push failed: ${weekdayLabel}`)
+  let sentMessage = ""
+  const ran = await repo.runWithClaimedSlot(
+    db,
+    "rehe_gathering",
+    householdId,
+    slotKey,
+    async () => {
+      sentMessage = await generateReheGatheringReminder(env, db, weekdayLabel, householdId)
+      const results = await pushToMom(env, db, sentMessage, true, undefined, householdId)
+      if (!results.some(Boolean)) {
+        safeLog({ type: "rehe_gathering_push_failed", detail: weekdayLabel })
+        throw new Error(`reheGathering push failed: ${weekdayLabel}`)
+      }
     }
-  } catch (error) {
-    if (slotKey) {
-      await repo.releaseClaimedSlot(db, "rehe_gathering", slotKey, householdId)
-    }
-    throw error
-  }
+  )
+  if (!ran) return
 
   try {
-    await repo.addChatTurn(db, "bot", message, householdId)
+    await repo.addChatTurn(db, "bot", sentMessage, householdId)
   } catch {
     safeLog({ type: "rehe_gathering_post_write_failed", detail: weekdayLabel })
   }
-
   safeLog({ type: "rehe_gathering_sent", detail: weekdayLabel })
 }
