@@ -51,11 +51,11 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       font-family: -apple-system, BlinkMacSystemFont, "Noto Sans TC", "PingFang TC", sans-serif;
     }
     body.ringing {
-      animation: pulseBg 1.2s ease-in-out infinite;
+      animation: pulseBg 1s ease-in-out infinite;
     }
     @keyframes pulseBg {
       0%, 100% { background: #eef9f0; }
-      50% { background: #cdecd6; }
+      50% { background: #b7e7c7; }
     }
     .shell {
       min-height: 100vh;
@@ -83,6 +83,17 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       background: var(--card);
       border: 2px solid var(--border);
       font-weight: 600;
+    }
+    .pill.audio-ok {
+      background: var(--green-light);
+      color: var(--green);
+      border-color: #b7dfc4;
+    }
+    .pill.audio-warn {
+      background: #fef3c7;
+      color: var(--amber);
+      border-color: #f59e0b;
+      cursor: pointer;
     }
     .dot {
       width: 14px;
@@ -189,6 +200,18 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       0%, 100% { transform: scale(1); }
       50% { transform: scale(1.08); }
     }
+    /* 來電時讓電話圖示左右搖晃，讓長輩在客廳遠處一眼就知道電話在響。 */
+    #panelRinging .wave {
+      animation: ringShake 0.75s ease-in-out infinite;
+    }
+    @keyframes ringShake {
+      0%, 100% { transform: scale(1) rotate(0deg); }
+      15% { transform: scale(1.1) rotate(-14deg); }
+      30% { transform: scale(1.1) rotate(14deg); }
+      45% { transform: scale(1.1) rotate(-10deg); }
+      60% { transform: scale(1.1) rotate(10deg); }
+      75% { transform: scale(1.04) rotate(0deg); }
+    }
   </style>
 </head>
 <body>
@@ -198,13 +221,13 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         <span id="connDot" class="dot"></span>
         <span id="connText">正在連線…</span>
       </div>
-      <div class="pill" id="audioUnlockBadge">聲音未解鎖</div>
+      <div class="pill audio-warn" id="audioUnlockBadge" role="button" tabindex="0">🔇 點一下開啟聲音</div>
     </div>
 
     <section id="panelStandby" class="panel active">
       <div class="avatar">🌼</div>
       <h1 class="headline">小花田待命中</h1>
-      <p class="subtext">平時放在客廳桌上看著就好，想聊天時隨時按下面綠色大按鈕。</p>
+      <p id="standbySubtext" class="subtext">平時放在客廳桌上看著就好，想聊天時隨時按下面綠色大按鈕。</p>
       <button id="btnCallOut" class="btn btn-primary" type="button">📞 主動打給小花田</button>
       <button id="btnTestSound" class="btn btn-small" type="button">🔔 測試鈴聲 / 開啟聲音</button>
     </section>
@@ -255,11 +278,13 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       var connDot = document.getElementById("connDot");
       var connText = document.getElementById("connText");
       var audioUnlockBadge = document.getElementById("audioUnlockBadge");
+      var standbySubtext = document.getElementById("standbySubtext");
       var ringReasonEl = document.getElementById("ringReason");
       var callStatusTitle = document.getElementById("callStatusTitle");
       var callTimerEl = document.getElementById("callTimer");
       var errorMessageEl = document.getElementById("errorMessage");
       var latencyBadge = document.getElementById("latencyBadge");
+      var DEFAULT_STANDBY_SUBTEXT = "平時放在客廳桌上看著就好，想聊天時隨時按下面綠色大按鈕。";
 
       var panels = {
         standby: document.getElementById("panelStandby"),
@@ -278,6 +303,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       var wakeLock = null;
       var btnCallOut = document.getElementById("btnCallOut");
       var btnAnswer = document.getElementById("btnAnswer");
+      var btnTestSound = document.getElementById("btnTestSound");
 
       var audioCtx = null;
       var micStream = null;
@@ -287,8 +313,16 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       var nextPlayTime = 0;
       var activePlaybackSources = [];
       var ringtoneTimer = null;
+      var ringTimeoutTimer = null;
+      var ringPreviewActive = false;
+      var activeRingControllers = [];
       var callTimerInterval = null;
       var callStartedAt = 0;
+
+      // 經典雙音電話鈴聲節奏（響 0.65s + 停 0.20s + 響 0.65s，每 3 秒循環），90 秒未接自動回待機並提示未接來電。
+      var RING_CYCLE_MS = 3000;
+      var DEFAULT_RING_TIMEOUT_MS = 90000;
+      var PREVIEW_RING_CYCLES = 3;
 
       function showPanel(name) {
         document.body.classList.toggle("ringing", name === "ringing");
@@ -315,44 +349,182 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         if (document.visibilityState === "visible") requestWakeLock();
       });
 
+      function syncAudioBadge() {
+        var unlocked = Boolean(audioCtx && audioCtx.state === "running");
+        audioUnlockBadge.className = "pill " + (unlocked ? "audio-ok" : "audio-warn");
+        audioUnlockBadge.textContent = unlocked ? "🔊 聲音已開啟" : "🔇 點一下開啟聲音";
+      }
+
       function ensureAudioContext() {
         if (!audioCtx) {
           var Ctx = window.AudioContext || window.webkitAudioContext;
           audioCtx = new Ctx();
+          audioCtx.onstatechange = syncAudioBadge;
+          // 播放 1 sample 靜音緩衝區，滿足 iOS/iPadOS Safari 首次互動後解鎖音訊硬體的要求。
+          try {
+            var silent = audioCtx.createBuffer(1, 1, 22050);
+            var src = audioCtx.createBufferSource();
+            src.buffer = silent;
+            src.connect(audioCtx.destination);
+            src.start(0);
+          } catch (e) {}
         }
-        if (audioCtx.state === "suspended") {
-          return audioCtx.resume().then(function () {
-            audioUnlockBadge.textContent = "聲音已開啟";
-          });
+        if (audioCtx.state !== "running") {
+          return audioCtx
+            .resume()
+            .then(function () {
+              syncAudioBadge();
+            })
+            .catch(function () {
+              syncAudioBadge();
+            });
         }
-        audioUnlockBadge.textContent = "聲音已開啟";
+        syncAudioBadge();
         return Promise.resolve();
       }
 
-      function playSingleChime() {
+      // 在瀏覽器允許的任意第一次觸碰螢幕時就順便解鎖聲音，避免長輩忘了先按測試鈕而來電無聲。
+      document.addEventListener(
+        "pointerdown",
+        function () {
+          ensureAudioContext().then(function () {
+            if (panels.ringing.classList.contains("active") && ringtoneTimer && activeRingControllers.length === 0) {
+              playPhoneRingCycle();
+            }
+          });
+        },
+        { passive: true }
+      );
+
+      function playPhoneRingCycle() {
         if (!audioCtx || audioCtx.state !== "running") return;
-        var now = audioCtx.currentTime;
-        [523.25, 659.25].forEach(function (freq, idx) {
-          var osc = audioCtx.createOscillator();
-          var gain = audioCtx.createGain();
-          osc.type = "sine";
-          osc.frequency.value = freq;
-          gain.gain.setValueAtTime(0.001, now + idx * 0.18);
-          gain.gain.exponentialRampToValueAtTime(0.18, now + idx * 0.18 + 0.03);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.18 + 0.45);
-          osc.connect(gain);
-          gain.connect(audioCtx.destination);
-          osc.start(now + idx * 0.18);
-          osc.stop(now + idx * 0.18 + 0.48);
-        });
+        var baseTime = audioCtx.currentTime + 0.02;
+        var masterGain = audioCtx.createGain();
+        masterGain.gain.setValueAtTime(1, baseTime);
+        masterGain.connect(audioCtx.destination);
+
+        var nodes = [];
+        var stopped = false;
+
+        // 採用 440+480Hz 傳統話機基頻疊加 880+960Hz 高八度泛音並以 18Hz 振鈴調變：
+        // 平板小喇叭對 500Hz 以下出力有限且長輩對高頻/低頻敏感度不同，加上泛音與抖動能模擬清亮「鈴鈴鈴」機械鈴聲。
+        function scheduleRingBurst(startOffset, duration) {
+          var t0 = baseTime + startOffset;
+          var t1 = t0 + duration;
+
+          var envGain = audioCtx.createGain();
+          envGain.gain.setValueAtTime(0.0001, t0);
+          envGain.gain.linearRampToValueAtTime(0.75, t0 + 0.02);
+          envGain.gain.setValueAtTime(0.75, Math.max(t0 + 0.02, t1 - 0.03));
+          envGain.gain.linearRampToValueAtTime(0.0001, t1);
+          envGain.connect(masterGain);
+
+          var tremoloGain = audioCtx.createGain();
+          tremoloGain.gain.setValueAtTime(0.65, t0);
+          tremoloGain.connect(envGain);
+
+          var lfo = audioCtx.createOscillator();
+          var lfoDepth = audioCtx.createGain();
+          lfo.type = "sine";
+          lfo.frequency.value = 18;
+          lfoDepth.gain.value = 0.35;
+          lfo.connect(lfoDepth);
+          lfoDepth.connect(tremoloGain.gain);
+          lfo.start(t0);
+          lfo.stop(t1 + 0.02);
+          nodes.push(lfo);
+
+          [
+            [440, 0.26],
+            [480, 0.26],
+            [880, 0.20],
+            [960, 0.18]
+          ].forEach(function (pair) {
+            var osc = audioCtx.createOscillator();
+            var toneGain = audioCtx.createGain();
+            osc.type = "sine";
+            osc.frequency.value = pair[0];
+            toneGain.gain.value = pair[1];
+            osc.connect(toneGain);
+            toneGain.connect(tremoloGain);
+            osc.start(t0);
+            osc.stop(t1 + 0.02);
+            nodes.push(osc);
+          });
+        }
+
+        // 「鈴鈴鈴— 鈴鈴鈴—」兩段式來電鈴聲，貼近台灣市內家用電話聽覺習慣。
+        scheduleRingBurst(0, 0.65);
+        scheduleRingBurst(0.85, 0.65);
+
+        try {
+          if (navigator.vibrate) navigator.vibrate([650, 200, 650]);
+        } catch (e) {}
+
+        var controller = {
+          stop: function () {
+            if (stopped) return;
+            stopped = true;
+            try {
+              var now = audioCtx ? audioCtx.currentTime : 0;
+              masterGain.gain.cancelScheduledValues(now);
+              masterGain.gain.setValueAtTime(masterGain.gain.value, now);
+              masterGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.015);
+              nodes.forEach(function (n) {
+                try { n.stop(now + 0.02); } catch (e) {}
+              });
+              setTimeout(function () {
+                try { masterGain.disconnect(); } catch (e) {}
+              }, 40);
+            } catch (e) {}
+          }
+        };
+        activeRingControllers.push(controller);
+        setTimeout(function () {
+          activeRingControllers = activeRingControllers.filter(function (c) {
+            return c !== controller;
+          });
+          if (!stopped) {
+            try { masterGain.disconnect(); } catch (e) {}
+          }
+        }, 1650);
       }
 
-      function startRingtone() {
+      function startRingtone(timeoutMs) {
         stopRingtone();
-        ensureAudioContext().then(playSingleChime).catch(function () {});
+        var maxMs =
+          typeof timeoutMs === "number" && timeoutMs >= 5000
+            ? timeoutMs
+            : DEFAULT_RING_TIMEOUT_MS;
+
+        ensureAudioContext()
+          .then(function () {
+            if (ringtoneTimer) playPhoneRingCycle();
+          })
+          .catch(function () {
+            syncAudioBadge();
+          });
+
         ringtoneTimer = setInterval(function () {
-          playSingleChime();
-        }, 2200);
+          ensureAudioContext()
+            .then(function () {
+              if (ringtoneTimer) playPhoneRingCycle();
+            })
+            .catch(function () {
+              syncAudioBadge();
+            });
+        }, RING_CYCLE_MS);
+
+        ringTimeoutTimer = setTimeout(function () {
+          stopRingtone();
+          currentRingCallId = "";
+          var nowDate = new Date();
+          var hh = String(nowDate.getHours()).padStart(2, "0");
+          var mm = String(nowDate.getMinutes()).padStart(2, "0");
+          standbySubtext.textContent =
+            "剛剛 " + hh + ":" + mm + " 小花田有打電話來喔，想聊天隨時按下面綠色大按鈕！";
+          showPanel("standby");
+        }, maxMs);
       }
 
       function stopRingtone() {
@@ -360,6 +532,50 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
           clearInterval(ringtoneTimer);
           ringtoneTimer = null;
         }
+        if (ringTimeoutTimer) {
+          clearTimeout(ringTimeoutTimer);
+          ringTimeoutTimer = null;
+        }
+        ringPreviewActive = false;
+        btnTestSound.textContent = "🔔 測試鈴聲 / 開啟聲音";
+        // 接聽或掛斷當下必須立刻切斷進行中的振盪器，避免殘留鈴聲被麥克風收進並覆蓋小花田開場白。
+        activeRingControllers.forEach(function (controller) {
+          controller.stop();
+        });
+        activeRingControllers = [];
+        try {
+          if (navigator.vibrate) navigator.vibrate(0);
+        } catch (e) {}
+      }
+
+      function toggleRingtonePreview() {
+        if (ringPreviewActive) {
+          stopRingtone();
+          return;
+        }
+        stopRingtone();
+        ringPreviewActive = true;
+        btnTestSound.textContent = "🔕 停止測試鈴聲";
+        var cyclesPlayed = 0;
+        var runCycle = function () {
+          cyclesPlayed++;
+          ensureAudioContext()
+            .then(function () {
+              if (ringPreviewActive) playPhoneRingCycle();
+            })
+            .catch(function () {
+              syncAudioBadge();
+            });
+        };
+        runCycle();
+        ringtoneTimer = setInterval(function () {
+          if (!ringPreviewActive || cyclesPlayed >= PREVIEW_RING_CYCLES) {
+            stopRingtone();
+            return;
+          }
+          runCycle();
+        }, RING_CYCLE_MS);
+        requestWakeLock();
       }
 
       function flushPlayback() {
@@ -568,9 +784,10 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
             var msg = JSON.parse(ev.data);
             if (msg.type === "incoming_call" && !callWs && !callStarting) {
               currentRingCallId = msg.callId || "";
+              standbySubtext.textContent = DEFAULT_STANDBY_SUBTEXT;
               ringReasonEl.textContent = msg.reason || "小花田想跟您說說話";
               showPanel("ringing");
-              startRingtone();
+              startRingtone(msg.ringTimeoutMs);
             } else if ((msg.type === "call_answered" || msg.type === "call_declined") && !callWs && !callStarting) {
               stopRingtone();
               showPanel("standby");
@@ -594,6 +811,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         callStarting = true;
         btnCallOut.disabled = true;
         btnAnswer.disabled = true;
+        standbySubtext.textContent = DEFAULT_STANDBY_SUBTEXT;
         stopRingtone();
         showPanel("inCall");
         callStatusTitle.textContent = "正在接通小花田…";
@@ -681,9 +899,16 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         showPanel("standby");
       }
 
-      document.getElementById("btnTestSound").addEventListener("click", function () {
-        ensureAudioContext().then(playSingleChime).catch(function () {});
-        requestWakeLock();
+      document.getElementById("btnTestSound").addEventListener("click", toggleRingtonePreview);
+
+      audioUnlockBadge.addEventListener("click", function () {
+        ensureAudioContext().then(requestWakeLock);
+      });
+      audioUnlockBadge.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          ensureAudioContext().then(requestWakeLock);
+        }
       });
 
       document.getElementById("btnCallOut").addEventListener("click", function () {

@@ -162,6 +162,7 @@ Built an end-to-end real-time bidirectional voice call subsystem (`VoiceCallRoom
 2. **Care Safety & Multi-Tenant Auth (`src/routes/voiceCall.ts`, `src/routes/voiceCallPage.ts`)**:
    - Fail-closed `VOICE_CALL_TOKEN` auth (constant-time comparison + per-household HMAC derivation for `household >= 2`), `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
    - Live user transcripts are checked against `detectElderDistressSignal` for immediate private caregiver LINE alerts and persisted to D1 `chat_turns` without logging raw speech text.
+   - Incoming calls play a continuous classic dual-tone telephone ringtone (`440+480Hz` with `880+960Hz` harmonics and `18Hz` bell flutter in a 3-second double-ring cycle) for up to `90s` (`PENDING_RING_TTL_MS`), stopping oscillators immediately on answer/decline and providing a continuous 3-cycle preview toggle.
 3. **Rejected Alternatives**:
    - Keeping the serial HTTP STT→LLM→TTS pipeline (20.4s P50 latency is unusable for voice).
    - Direct overseas Twilio PSTN dialing as primary channel (triggers mandatory Taiwan 7-second anti-scam voice warning on mobile phones and incurs per-minute voice charges).
@@ -175,13 +176,14 @@ Built an end-to-end real-time bidirectional voice call subsystem (`VoiceCallRoom
    - 接聽後建立出站 WebSocket 連向 Gemini Live API（`BidiGenerateContent`、Leda 原生語音、API Key 嚴格留存雲端），支援 16kHz 收音 / 24kHz 播放、長輩插話 **Barge-in（`interrupted`）** 立即清音與 **TTFA 首字音訊延遲遙測**，並設 **3 分鐘硬熔斷＋60 秒無聲逾時** 防止出站 WebSocket 長駐計費。
 2. **照護安全與多租戶隔離（`src/routes/voiceCall.ts`、`src/routes/voiceCallPage.ts`）**：
    - Fail-closed `VOICE_CALL_TOKEN` 密碼驗證（常數時間比對，第 2 戶以上強制使用各戶 HMAC 衍生密碼）；通話轉錄即時掃描 `detectElderDistressSignal` 紅旗詞私訊照護者，並寫回 D1 `chat_turns` 短期記憶（日誌嚴禁印出原文）。
+   - 來電響鈴採用純 Web Audio 合成的傳統電話雙音連續鈴聲（`440+480Hz` 疊加 `880+960Hz` 泛音與 `18Hz` 振鈴調變，每 3 秒「鈴鈴鈴— 鈴鈴鈴—」循環），最長響鈴 90 秒（與 `PENDING_RING_TTL_MS` 同步）讓長輩不疾不徐走到客廳接聽，接聽或拒接時立即切斷振盪器並支援連續測試預覽切換。
 3. **排除方案**：
    - 沿用三段串行 HTTP 語音管線（20.4 秒延遲無法自然對話）。
    - 直接採用海外 Twilio 外撥台灣手機（受台灣電信境外來電強制 7 秒防詐語音警示干擾且有通話費）。
 
 ### 小朋友版
 
-以前小花田寄語音信給媽媽，如果媽媽沒打開手機就聽不到；現在我們在客廳放了一台專屬平板，像一台真的綠色電話機！平常它安靜省電地在桌邊等，時間到或家人傳「打電話」時就會叮咚響起來，媽媽只要按一下大大的綠色「接聽小花田」，就能像講電話一樣直接跟小花田一來一往聊天，就算講到一半插話小花田也會馬上停下來聽她說；萬一聽到她說跌倒或不舒服，還會立刻偷偷私訊通知家人，而且講滿 3 分鐘會自動提醒掛斷休息喔！
+以前小花田寄語音信給媽媽，如果媽媽沒打開手機就聽不到；現在我們在客廳放了一台專屬平板，像一台真的綠色電話機！平常它安靜省電地在桌邊等，時間到或家人傳「打電話」時，就會像家裡的傳統電話一樣「鈴鈴鈴— 鈴鈴鈴—」響個不停（最多會響 90 秒，讓媽媽慢慢走過來不用趕），媽媽只要按一下大大的綠色「接聽小花田」，鈴聲會馬上停下來並接通聊天，就算講到一半插話小花田也會馬上停下來聽她說；萬一聽到她說跌倒或不舒服，還會立刻偷偷私訊通知家人，而且講滿 3 分鐘會自動提醒掛斷休息喔！
 
 ## 2026-12-26 — 每日樓下大廳散步與具體是非題照護關心
 
