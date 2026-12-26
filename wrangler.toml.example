@@ -12,6 +12,7 @@ GEMINI_TEXT_MODEL = "gemini-2.5-flash"
 GEMINI_AUDIO_MODEL = "gemini-2.5-flash"
 GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
 GEMINI_TTS_VOICE = "Leda"
+GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-latest"
 # 經文解釋（心經／古蘭經按鈕）改用 GPT；Gemini 選項保留，OPENAI_API_KEY 空著即可切回。
 OPENAI_TEXT_MODEL = "gpt-5.4-mini"
 # R2 公開讀取網址（請替換為您自己的 R2 public domain 或自訂網域）
@@ -63,6 +64,15 @@ migrations_dir = "migrations"
 binding = "VOICE_BUCKET"
 bucket_name = "field-of-blooms-voice"
 
+# 即時語音通話房間 Durable Object（待機 WebSocket Hibernation + 雙向即時音訊橋接）：
+[[durable_objects.bindings]]
+name = "VOICE_CALL_ROOM"
+class_name = "VoiceCallRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["VoiceCallRoom"]
+
 # Secrets 一律用 `wrangler secret put <NAME>` 設定，絕不寫進 repo：
 #   LINE_CHANNEL_SECRET / LINE_CHANNEL_ACCESS_TOKEN
 #   LINE_GROUP_ID（家庭 LINE 群組 target ID）
@@ -70,3 +80,4 @@ bucket_name = "field-of-blooms-voice"
 #   MOM_LINE_USER_IDS（可選，多個長輩 LINE user ID 以逗號分隔）
 #   SON_LINE_USER_ID
 #   ADMIN_LINE_USER_IDS
+#   VOICE_CALL_TOKEN（客廳平板 /call 與 /call/ws 專屬連線密碼）

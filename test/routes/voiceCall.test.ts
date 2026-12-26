@@ -1,0 +1,96 @@
+// 檔案用途：測試客廳平板語音通話頁路由（/call、/call/manifest.webmanifest 與 /call/ws）的密碼驗證與 Durable Object 轉發。
+// 所在層：test/routes；驗證 fail-closed 安全邊界、快取標頭與多租戶衍生密碼。
+// 主要關聯：src/routes/voiceCall.ts、src/voice/liveProtocol.ts。
+
+import { describe, expect, it, vi } from "vitest"
+import { voiceCallRoute } from "../../src/routes/voiceCall"
+import { deriveHouseholdVoiceToken } from "../../src/voice/liveProtocol"
+import type { Env } from "../../src/config/env"
+
+const makeEnv = (overrides: Partial<Env> = {}): Env =>
+  ({
+    VOICE_CALL_TOKEN: "tablet-secret",
+    VOICE_CALL_ROOM: {
+      idFromName: vi.fn((name: string) => name as unknown as DurableObjectId),
+      get: vi.fn(() => ({
+        fetch: vi.fn(async (req: Request) => new Response(`proxied:${req.url}`, { status: 200 }))
+      }))
+    } as unknown as DurableObjectNamespace,
+    ...overrides
+  }) as unknown as Env
+
+describe("voiceCallRoute", () => {
+  it("serves PWA manifest with no-store cache headers", async () => {
+    const res = await voiceCallRoute.request("/call/manifest.webmanifest", {}, makeEnv())
+    expect(res.status).toBe(200)
+    expect(res.headers.get("Content-Type")).toContain("application/manifest+json")
+    expect(await res.text()).toContain("小花田電話")
+  })
+
+  it("fails closed on /call when token is missing or invalid", async () => {
+    const unsetRes = await voiceCallRoute.request(
+      "/call?token=abc",
+      {},
+      makeEnv({ VOICE_CALL_TOKEN: undefined })
+    )
+    expect(unsetRes.status).toBe(503)
+
+    const badRes = await voiceCallRoute.request("/call?token=wrong", {}, makeEnv())
+    expect(badRes.status).toBe(401)
+
+    const hh2MasterRes = await voiceCallRoute.request(
+      "/call?token=tablet-secret&household=2",
+      {},
+      makeEnv()
+    )
+    expect(hh2MasterRes.status).toBe(401)
+  })
+
+  it("renders high-contrast elder PWA HTML when token is valid", async () => {
+    const res = await voiceCallRoute.request("/call?token=tablet-secret&household=1", {}, makeEnv())
+    expect(res.status).toBe(200)
+    expect(res.headers.get("Cache-Control")).toBe("no-store")
+    expect(res.headers.get("Referrer-Policy")).toBe("no-referrer")
+    const html = await res.text()
+    expect(html).toContain("小花田待命中")
+    expect(html).toContain("接聽小花田")
+
+    const hh2Token = await deriveHouseholdVoiceToken("tablet-secret", 2)
+    const hh2Res = await voiceCallRoute.request(
+      `/call?token=${hh2Token}&household=2`,
+      {},
+      makeEnv()
+    )
+    expect(hh2Res.status).toBe(200)
+  })
+
+  it("validates token and proxies /call/ws to household Durable Object", async () => {
+    const badWs = await voiceCallRoute.request("/call/ws?token=wrong", {}, makeEnv())
+    expect(badWs.status).toBe(401)
+
+    const env = makeEnv()
+    const okWs = await voiceCallRoute.request(
+      "/call/ws?mode=call&household=1&token=tablet-secret&callId=c-99",
+      { headers: { Upgrade: "websocket" } },
+      env
+    )
+    expect(okWs.status).toBe(200)
+    expect(await okWs.text()).toBe(
+      "proxied:https://voice-room.internal/ws?mode=call&household=1&callId=c-99"
+    )
+
+    const invalidHhWs = await voiceCallRoute.request(
+      "/call/ws?household=0&token=tablet-secret",
+      { headers: { Upgrade: "websocket" } },
+      env
+    )
+    expect(invalidHhWs.status).toBe(401)
+
+    const missingBindingWs = await voiceCallRoute.request(
+      "/call/ws?household=1&token=tablet-secret",
+      { headers: { Upgrade: "websocket" } },
+      makeEnv({ VOICE_CALL_ROOM: undefined })
+    )
+    expect(missingBindingWs.status).toBe(503)
+  })
+})

@@ -58,7 +58,8 @@ Cron ─> 排程 dispatcher ─> Cloudflare Queue ─> 據點提醒／日間關�
 - [`src/gemini/`](../src/gemini/)：Gemini API client、提示詞、型別與敏感內容防護邊界。
 - [`src/openai/`](../src/openai/)：OpenAI client；經文解釋等流程的模型轉接。
 - [`src/line/`](../src/line/)：LINE signature、事件解析、訊息發送與 Rich Menu。
-- [`src/voice/`](../src/voice/)：語音轉發與 TTS 相關流程。
+- [`src/voice/`](../src/voice/)：語音轉發、TTS 與即時語音通話 Durable Object（`VoiceCallRoom`、`liveProtocol`）。
+- [`src/routes/voiceCall.ts`](../src/routes/voiceCall.ts) 與 [`src/routes/voiceCallPage.ts`](../src/routes/voiceCallPage.ts)：客廳平板響鈴 PWA 頁面與 WebSocket 升級路由。
 - [`src/privacy/`](../src/privacy/)：敏感詞過濾與安全 log；任何 log／PII 修改都要連同測試檢查。
 - [`src/ops/alert.ts`](../src/ops/alert.ts)：營運告警；入口或排程錯誤處理修改時一併確認告警是否仍會送達。
 - [`wrangler.toml.example`](../wrangler.toml.example)：Worker、D1、R2、Queue、Cron 與公開 vars 的部署設定範本（實機 `wrangler.toml` 已列入 `.gitignore`）。

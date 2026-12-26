@@ -1,0 +1,175 @@
+// 檔案用途：封裝 Gemini Multimodal Live API WebSocket 協議格式、二進位幀解碼與語音頁 HMAC Token 驗證。
+// 所在層：src/voice；純函式模組，供 VoiceCallRoom Durable Object、語音路由與單元測試共用。
+// 主要關聯：src/voice/voiceCallRoom.ts、src/routes/voiceCall.ts 與 test/voice/liveProtocol.test.ts。
+
+export const DEFAULT_GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-latest"
+export const DEFAULT_VOICE_CALL_MAX_DURATION_MS = 180_000
+export const DEFAULT_VOICE_CALL_IDLE_TIMEOUT_MS = 60_000
+export const GEMINI_LIVE_WS_BASE =
+  "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+
+export const buildGeminiLiveUrl = (apiKey: string): string =>
+  `${GEMINI_LIVE_WS_BASE}?key=${encodeURIComponent(apiKey)}`
+
+export const buildGeminiLiveSetupMessage = (options: {
+  model: string
+  voiceName: string
+  systemInstruction: string
+}) => ({
+  setup: {
+    model: options.model.startsWith("models/") ? options.model : `models/${options.model}`,
+    generationConfig: {
+      responseModalities: ["AUDIO"],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: options.voiceName
+          }
+        }
+      }
+    },
+    systemInstruction: {
+      parts: [{ text: options.systemInstruction }]
+    },
+    // 開啟即時語音雙向轉錄，讓通話結束／斷句時能寫回 D1 記憶並即時掃描高風險照護紅旗詞。
+    inputAudioTranscription: {},
+    outputAudioTranscription: {}
+  }
+})
+
+export const buildGeminiLiveClientGreeting = (greetingText: string) => ({
+  clientContent: {
+    turns: [{ role: "user", parts: [{ text: greetingText }] }],
+    turnComplete: true
+  }
+})
+
+export const buildGeminiLiveAudioChunk = (base64Pcm16k: string) => ({
+  realtimeInput: {
+    audio: {
+      mimeType: "audio/pcm;rate=16000",
+      data: base64Pcm16k
+    }
+  }
+})
+
+const utf8Decoder = new TextDecoder()
+
+// Gemini Live API 常以二進位 Blob 或 ArrayBuffer 傳送 JSON 幀；若只處理 string 會整段漏接音訊與轉錄。
+export const decodeWsPayloadText = async (data: unknown): Promise<string | null> => {
+  if (typeof data === "string") return data
+  if (data instanceof ArrayBuffer) return utf8Decoder.decode(new Uint8Array(data))
+  if (ArrayBuffer.isView(data)) {
+    return utf8Decoder.decode(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
+  }
+  if (typeof Blob !== "undefined" && data instanceof Blob) {
+    return data.text()
+  }
+  return null
+}
+
+export type ParsedGeminiLiveEvent =
+  | { kind: "invalid" }
+  | {
+      kind: "event"
+      setupComplete: boolean
+      audioChunks: string[]
+      interrupted: boolean
+      turnComplete: boolean
+      inputTranscript?: string
+      outputTranscript?: string
+    }
+
+interface GeminiLiveRawPayload {
+  setupComplete?: unknown
+  serverContent?: {
+    interrupted?: boolean
+    turnComplete?: boolean
+    inputTranscription?: { text?: string }
+    outputTranscription?: { text?: string }
+    modelTurn?: {
+      parts?: Array<{
+        inlineData?: { mimeType?: string; data?: string }
+      }>
+    }
+  }
+}
+
+export const parseGeminiLiveServerMessage = (rawText: string): ParsedGeminiLiveEvent => {
+  let parsed: GeminiLiveRawPayload
+  try {
+    parsed = JSON.parse(rawText) as GeminiLiveRawPayload
+  } catch {
+    return { kind: "invalid" }
+  }
+  if (!parsed || typeof parsed !== "object") return { kind: "invalid" }
+
+  const sc = parsed.serverContent
+  const audioChunks: string[] = []
+  for (const part of sc?.modelTurn?.parts ?? []) {
+    const inline = part?.inlineData
+    if (
+      inline?.data &&
+      typeof inline.data === "string" &&
+      (!inline.mimeType || inline.mimeType.startsWith("audio/pcm"))
+    ) {
+      audioChunks.push(inline.data)
+    }
+  }
+
+  return {
+    kind: "event",
+    setupComplete: parsed.setupComplete !== undefined,
+    audioChunks,
+    interrupted: Boolean(sc?.interrupted),
+    turnComplete: Boolean(sc?.turnComplete),
+    inputTranscript:
+      typeof sc?.inputTranscription?.text === "string" ? sc.inputTranscription.text : undefined,
+    outputTranscript:
+      typeof sc?.outputTranscription?.text === "string" ? sc.outputTranscription.text : undefined
+  }
+}
+
+const utf8Encoder = new TextEncoder()
+
+// 常數時間字串比對，避免平板連線密碼驗證受 timing side-channel 推測。
+const timingSafeEqualStr = (a: string, b: string): boolean => {
+  const aBytes = utf8Encoder.encode(a)
+  const bBytes = utf8Encoder.encode(b)
+  let diff = aBytes.length ^ bBytes.length
+  const maxLen = Math.max(aBytes.length, bBytes.length)
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0)
+  }
+  return diff === 0
+}
+
+export const deriveHouseholdVoiceToken = async (
+  secret: string,
+  householdId: number
+): Promise<string> => {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    utf8Encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  )
+  const sig = await crypto.subtle.sign("HMAC", key, utf8Encoder.encode(`household:${householdId}`))
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("")
+}
+
+// Fail-closed：未設定 VOICE_CALL_TOKEN 或來訪未帶密碼一律拒絕；第 1 戶接受主密碼或衍生密碼，其餘家庭僅接受該戶專屬 HMAC 衍生密碼。
+export const verifyVoiceCallToken = async (
+  provided: string | null | undefined,
+  expectedSecret: string | undefined,
+  householdId: number
+): Promise<boolean> => {
+  const secret = expectedSecret?.trim()
+  const token = provided?.trim()
+  if (!secret || !token || !Number.isInteger(householdId) || householdId < 1) return false
+
+  if (householdId === 1 && timingSafeEqualStr(token, secret)) return true
+  const derived = await deriveHouseholdVoiceToken(secret, householdId)
+  return timingSafeEqualStr(token, derived)
+}

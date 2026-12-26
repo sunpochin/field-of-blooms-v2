@@ -6,6 +6,8 @@ import { Hono } from "hono"
 import type { Env, HouseholdTaskAction, TaskQueueMessage } from "./config/env"
 import { webhookLineRoute } from "./routes/webhookLine"
 import { healthRoute } from "./routes/health"
+import { voiceCallRoute } from "./routes/voiceCall"
+export { VoiceCallRoom } from "./voice/voiceCallRoom"
 import { sendWeeklyDigest } from "./scheduled/weeklyDigest"
 import { sendReheGatheringReminder } from "./scheduled/reheGathering"
 import { hasEnabledDaytimeCheckIn, sendDaytimeCheckIn } from "./scheduled/daytimeCheckIn"
@@ -27,6 +29,7 @@ import { sendOpsAlert } from "./ops/alert"
 const app = new Hono<{ Bindings: Env }>()
 app.route("/", webhookLineRoute)
 app.route("/", healthRoute)
+app.route("/", voiceCallRoute)
 
 const WEEKLY_DIGEST_HOUR = 20
 const WEEKLY_DIGEST_WEEKDAY = 0 // Sunday

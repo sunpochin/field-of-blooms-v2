@@ -83,15 +83,23 @@ const callExplanationModel = (env: Env, prompt: string, logLabel: string) =>
       })
 
 // 嚴格隔離每戶人設：只有預設家庭 (1) 才允許退回共用 env 設定，第 2 戶以上退回中性預設。
-const loadPersona = async (env: Env, db: D1Database, householdId: number): Promise<PersonaCtx> => {
+export const loadHouseholdPersonaOptions = async (
+  env: Env,
+  db: D1Database,
+  householdId: number
+): Promise<PromptPersonaOptions> => {
   const s = await repo.getHouseholdSettings(db, householdId)
   const isDefault = householdId === repo.DEFAULT_HOUSEHOLD_ID
-  const options: PromptPersonaOptions = {
+  return {
     caregiverName: s.caregiverName ?? (isDefault ? env.CAREGIVER_NAME : undefined),
     gatheringPlaceName: s.gatheringPlaceName ?? (isDefault ? env.GATHERING_PLACE_NAME : undefined),
     elderProfileHint: s.elderProfileHint ?? (isDefault ? env.ELDER_PROFILE_HINT : undefined),
     hasCaregiver: s.hasCaregiver
   }
+}
+
+const loadPersona = async (env: Env, db: D1Database, householdId: number): Promise<PersonaCtx> => {
+  const options = await loadHouseholdPersonaOptions(env, db, householdId)
   return {
     options,
     hasCaregiver: options.hasCaregiver !== false,

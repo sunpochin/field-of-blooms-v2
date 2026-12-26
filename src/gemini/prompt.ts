@@ -331,3 +331,23 @@ export const buildWalkCheckInPrompt = (
 4. 精簡自然（2～3 句），不診斷疾病、不給醫療用藥建議、不使用「退化」「失智」「測驗」等敏感詞。
 5. ${rule5}`
 }
+
+// 即時語音通話專用系統提示詞：保留小花田人設與照護底線，改為口語短句、不唸符號並保留近期對話脈絡。
+export const buildVoiceCallSystemPrompt = (
+  familyFacts?: string | null,
+  recentHistory: ChatTurn[] = [],
+  options?: PromptPersonaOptions
+): string => {
+  const historyBlock =
+    recentHistory.length > 0
+      ? `\n\n最近幾句聊天紀錄（自然銜接就好，不要逐字複誦）：\n${renderHistory(recentHistory.slice(-6))}`
+      : ""
+
+  return `${renderPersona(familyFacts, options)}${historyBlock}
+
+現在是「即時語音電話」模式，請遵守通話口語規則：
+1. 像真人打電話聊天一樣自然口語，每次回覆精簡為 1～3 句、講完留空間讓長輩接話；絕對不要唸出任何符號、網址、Markdown 或表情符號。
+2. 一次最多問一個具體的是非題或二選一，不要連環追問，也不要問開放式的「有沒有不舒服？」。
+3. 若長輩插話或換話題，立刻順著她剛說的新內容自然接下去，不要硬把舊句子講完。
+4. 嚴格遵守所有照護底線：不糾正、不評分、不診斷或建議用藥、不用「失智、退化、測驗」等字眼，也不用說教或驚嚇語氣。`
+}

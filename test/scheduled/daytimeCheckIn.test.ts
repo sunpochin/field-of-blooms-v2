@@ -221,4 +221,25 @@ describe("sendDaytimeCheckIn", () => {
     expect(dailyFlow.pushToMom).not.toHaveBeenCalled()
     expect(await repo.getLastSentSlot(asD1(fake), "daytime_checkin", 2)).toBeNull()
   })
+
+  it("rings VOICE_CALL_ROOM best-effort after sending a walk check-in without failing LINE delivery", async () => {
+    const fake = new FakeD1()
+    await repo.setLineGroupId(asD1(fake), "GROUP_1")
+    await repo.setLastDaytimeReminder(asD1(fake), "meal", 1)
+    const ringFetch = vi.fn().mockRejectedValueOnce(new Error("DO unreachable"))
+    const envWithDo = {
+      ...baseEnv,
+      VOICE_CALL_ROOM: {
+        idFromName: vi.fn((n: string) => n as unknown as DurableObjectId),
+        get: vi.fn(() => ({ fetch: ringFetch }))
+      } as unknown as DurableObjectNamespace
+    }
+
+    await expect(
+      sendDaytimeCheckIn(envWithDo, asD1(fake), 1, 16, "2026-07-06T16:00")
+    ).resolves.toBeUndefined()
+    expect(dailyFlow.pushToMom).toHaveBeenCalledOnce()
+    expect(ringFetch).toHaveBeenCalledOnce()
+    expect(await repo.getLastDaytimeReminder(asD1(fake), 1)).toBe("walk")
+  })
 })
