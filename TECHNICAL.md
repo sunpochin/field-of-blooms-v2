@@ -40,6 +40,7 @@ Cloudflare Cron (*/10 * * * *)
 | **兩層零飄移 LLM Eval** | `evals/cases.ts` 直接引用線上 `src/gemini/prompt.ts` 與 `sensitiveFilter.ts`（22 題合成案例，含跨戶防洩漏 `forbiddenSubstrings`）；Layer 1 離線決定性硬閘門 + Layer 2 跨模型 LLM-as-a-Judge（fail-closed JSON）。PR 改動 prompt 時透過 `.github/workflows/eval.yml` 自動跑實機評測、比對基準線並發送 LINE／Telegram 私訊通知。 | 重度外部 eval 框架（增加依賴與 prompt 漂移風險）；或使用 self-hosted runner 跑公開 repo PR（有任意程式碼執行風險）。 |
 | **音箱延遲 Spike Go/No-Go** | 曾實作 `POST /speaker/v1/turn`（HMAC）與 `speaker-latency.ts` 於 production 實測 `n=10`：e2e **P50=20.4s / P95=23.7s**（TTS 10.5s ＞ Chat 7.2s ＞ STT 2.5s，TTS timeout 1/10）。依數據果斷**擱置**並於 Plan 1 Phase 1 移出主線。 | 維持三段串行架構硬推硬體音箱（延遲遠高於對話體驗底線）。 |
 | **Open-Source Hygiene** | `wrangler.toml` 與 `.dev.vars` 列入 `.gitignore`；個人化稱呼與據點透過 `CAREGIVER_NAME`、`GATHERING_PLACE_NAME`、`ELDER_PROFILE_HINT` 注入；公開測試與 Eval 一律使用去識別化合成資料。 | 將舊私有儲存庫直接轉公開（歷史 commit 含真實 ID 與家庭細節）。 |
+| **輕量 PR 審查與合併閘門 (`reviewlatch.json`)** | 根目錄僅放無註解純政策檔 `reviewlatch.json`（鎖定 `baseBranches: ["main"]`、`releaseBranches: []`、GitHub Actions `test` `appId: 15368`、`chatgpt-codex-connector[bot]` `codex` 審查證據與 `squash` 合併），並由 `package.json` 的 `pr:status`、`pr:threads`、`pr:merge`、`agy:review-post` 直接呼叫 `$PATH` 上的共用 `reviewlatch` CLI。`eval` 因有 `paths:` 過濾不列入 `requiredChecks`，以免非 prompt PR 卡死。 | 複製整包 `vendor/reviewlatch` 原始碼進專案（違背方案 1 零冗餘瘦身原則）；或在公開 `package.json` 硬編本機個人家目錄絕對路徑。 |
 
 ## 2026-12-26 — Plan 1 Phase 1 結構瘦身（移除死碼、已停用通道與歷史日記）
 

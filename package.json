@@ -19,7 +19,11 @@
     "richmenu:generate-image": "tsx scripts/generate-richmenu-image.ts",
     "richmenu:setup": "tsx scripts/setup-line-richmenu.ts",
     "db:migrate:local": "wrangler d1 migrations apply field-of-blooms --local",
-    "db:migrate:remote": "wrangler d1 migrations apply field-of-blooms --remote"
+    "db:migrate:remote": "wrangler d1 migrations apply field-of-blooms --remote",
+    "pr:status": "reviewlatch status --repo sunpochin/field-of-blooms-v2 --config reviewlatch.json",
+    "pr:threads": "reviewlatch threads --repo sunpochin/field-of-blooms-v2 --config reviewlatch.json",
+    "pr:merge": "reviewlatch merge --repo sunpochin/field-of-blooms-v2 --config reviewlatch.json",
+    "agy:review-post": "reviewlatch review-post --repo sunpochin/field-of-blooms-v2"
   },
   "dependencies": {
     "hono": "^4.6.14"
