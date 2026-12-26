@@ -9,15 +9,6 @@ import type { Env, TaskQueueMessage } from "../src/config/env"
 vi.mock("../src/scheduled/weeklyDigest", () => ({
   sendWeeklyDigest: vi.fn().mockResolvedValue(undefined)
 }))
-vi.mock("../src/scheduled/bibleWisdom", () => ({
-  sendBibleWisdom: vi.fn().mockResolvedValue(undefined)
-}))
-vi.mock("../src/scheduled/quranWisdom", () => ({
-  sendQuranWisdom: vi.fn().mockResolvedValue(undefined)
-}))
-vi.mock("../src/scheduled/duolingoCheckIn", () => ({
-  sendDuolingoCheckIn: vi.fn().mockResolvedValue(undefined)
-}))
 vi.mock("../src/scheduled/reheGathering", () => ({
   sendReheGatheringReminder: vi.fn().mockResolvedValue(undefined)
 }))
@@ -33,9 +24,6 @@ vi.mock("../src/ops/alert", () => ({ sendOpsAlert: vi.fn().mockResolvedValue(und
 const workerModule = await import("../src/index")
 const { runScheduled } = workerModule
 const digestModule = await import("../src/scheduled/weeklyDigest")
-const bibleWisdomModule = await import("../src/scheduled/bibleWisdom")
-const quranWisdomModule = await import("../src/scheduled/quranWisdom")
-const duolingoCheckInModule = await import("../src/scheduled/duolingoCheckIn")
 const reheGatheringModule = await import("../src/scheduled/reheGathering")
 const daytimeCheckInModule = await import("../src/scheduled/daytimeCheckIn")
 const opsAlert = await import("../src/ops/alert")
@@ -189,9 +177,6 @@ describe("runScheduled — 每 10 分鐘一次的 dispatcher 只負責 Queue fan
     expect(digestModule.sendWeeklyDigest).not.toHaveBeenCalled()
     expect(reheGatheringModule.sendReheGatheringReminder).not.toHaveBeenCalled()
     expect(daytimeCheckInModule.sendDaytimeCheckIn).not.toHaveBeenCalled()
-    expect(duolingoCheckInModule.sendDuolingoCheckIn).not.toHaveBeenCalled()
-    expect(quranWisdomModule.sendQuranWisdom).not.toHaveBeenCalled()
-    expect(bibleWisdomModule.sendBibleWisdom).not.toHaveBeenCalled()
   })
 })
 
@@ -267,64 +252,20 @@ describe("queue consumer", () => {
     )
   })
 
-  it("dispatches backward-compatible Duolingo check-in messages", async () => {
-    const message = {
+  it("acknowledges unrecognized legacy queue actions without retrying or failing the batch", async () => {
+    vi.clearAllMocks()
+    const legacy = {
       body: { action: "sendDuolingoCheckIn", householdId: 7 },
-      ack: vi.fn()
+      ack: vi.fn(),
+      retry: vi.fn()
     }
     await workerModule.default.queue(
-      { messages: [message] } as unknown as MessageBatch<{
-        action: "sendDuolingoCheckIn"
-        householdId: number
-      }>,
+      { messages: [legacy] } as unknown as MessageBatch<TaskQueueMessage>,
       { DB: {} as D1Database } as Env
     )
-    expect(duolingoCheckInModule.sendDuolingoCheckIn).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      7
-    )
-    expect(message.ack).toHaveBeenCalledOnce()
-  })
-
-  it("dispatches backward-compatible quran wisdom messages", async () => {
-    const message = {
-      body: { action: "sendQuranWisdom", householdId: 7 },
-      ack: vi.fn()
-    }
-    await workerModule.default.queue(
-      { messages: [message] } as unknown as MessageBatch<{
-        action: "sendQuranWisdom"
-        householdId: number
-      }>,
-      { DB: {} as D1Database } as Env
-    )
-    expect(quranWisdomModule.sendQuranWisdom).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      7
-    )
-    expect(message.ack).toHaveBeenCalledOnce()
-  })
-
-  it("dispatches backward-compatible bible wisdom messages", async () => {
-    const message = {
-      body: { action: "sendBibleWisdom", householdId: 7 },
-      ack: vi.fn()
-    }
-    await workerModule.default.queue(
-      { messages: [message] } as unknown as MessageBatch<{
-        action: "sendBibleWisdom"
-        householdId: number
-      }>,
-      { DB: {} as D1Database } as Env
-    )
-    expect(bibleWisdomModule.sendBibleWisdom).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      7
-    )
-    expect(message.ack).toHaveBeenCalledOnce()
+    expect(legacy.ack).toHaveBeenCalledOnce()
+    expect(legacy.retry).not.toHaveBeenCalled()
+    expect(opsAlert.sendOpsAlert).not.toHaveBeenCalled()
   })
 
   it("dispatches all scheduled fan-out actions", async () => {

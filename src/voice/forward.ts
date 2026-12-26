@@ -1,5 +1,5 @@
 // 檔案用途：下載媽媽的語音、保存至 R2，並轉送給照護者。
-// 所在層：src/voice；承接 LINE／Telegram 語音來源與 LINE 群組通知。
+// 所在層：src/voice；承接 LINE 語音來源與 LINE 群組／私聊通知。
 // 主要關聯：src/domain/dailyFlow.ts、src/line/client.ts、src/db/repo.ts 與 R2 binding。
 
 import type { Env } from "../config/env"
@@ -8,7 +8,6 @@ import {
   pushAudio as linePushAudio,
   pushText as linePushText
 } from "../line/client"
-import { fetchVoiceContent } from "../telegram/client"
 import { sendOpsAlert } from "../ops/alert"
 import { safeLog } from "../privacy/logGuard"
 import { todayDateStr } from "../domain/time"
@@ -16,8 +15,8 @@ import * as repo from "../db/repo"
 import { getCaregiverLineTargetIds } from "../domain/memberDelivery"
 
 export interface VoiceSource {
-  channel: "line" | "telegram"
-  refId: string // LINE messageId 或 Telegram file_id
+  channel: "line"
+  refId: string // LINE messageId
   durationMs: number
 }
 
@@ -79,10 +78,7 @@ export const forwardVoiceToSon = async (
   if (!source) return
 
   const fetched =
-    prefetched ??
-    (source.channel === "line"
-      ? await fetchAudioContent(source.refId, env.LINE_CHANNEL_ACCESS_TOKEN)
-      : await fetchVoiceContent(source.refId, env.TELEGRAM_BOT_TOKEN))
+    prefetched ?? (await fetchAudioContent(source.refId, env.LINE_CHANNEL_ACCESS_TOKEN))
 
   if (!fetched) {
     safeLog({ type: "voice_forward_fetch_failed", detail: source.channel })
@@ -98,9 +94,8 @@ export const forwardVoiceToSon = async (
     return
   }
 
-  const ext = source.channel === "line" ? "m4a" : "ogg"
   // 加上隨機 UUID 防止僅靠時間戳被枚舉下載，也避免同一毫秒併發寫入互相覆蓋。
-  const key = `voice/${todayDateStr()}-${Date.now()}-${crypto.randomUUID()}.${ext}`
+  const key = `voice/${todayDateStr()}-${Date.now()}-${crypto.randomUUID()}.m4a`
 
   try {
     await env.VOICE_BUCKET.put(key, fetched.bytes, {

@@ -1,24 +1,23 @@
 // 檔案用途：處理家人傳話與語音信箱，把白名單家人的內容轉交給長輩。
-// 所在層：src/domain；承接 LINE／Telegram webhook 的家人訊息並使用照護通知目標。
+// 所在層：src/domain；承接 LINE webhook 的家人訊息並使用照護通知目標。
 // 主要關聯：src/domain/dailyFlow.ts、src/domain/memberDelivery.ts、src/voice/forward.ts。
 
 import type { Env } from "../config/env"
 import { fetchAudioContent, pushAudio as linePushAudio, replyText } from "../line/client"
-import { fetchVoiceContent } from "../telegram/client"
 import { pushToMom } from "./dailyFlow"
 import { safeLog } from "../privacy/logGuard"
 import { sendOpsAlert } from "../ops/alert"
 import { todayDateStr } from "./time"
 import * as repo from "../db/repo"
-import { getElderDeliveryTarget, isTelegramNotificationsEnabled } from "./memberDelivery"
+import { getElderDeliveryTarget } from "./memberDelivery"
 import { lineQuickReply } from "./dailyFlow"
 
 // 家人語音信箱（主幹三）：小花田是橋，不是終點。
 // 兒子傳語音/文字給 bot → 小花田轉交媽媽；她的回覆本來就會轉回兒子，雙向閉環。
 // 測試期 MOM==SON 時媽媽流程優先接管，信箱自動安靜（見 routes 的分流順序）。
 
-export const isSonSender = (env: Env, channel: "line" | "telegram", senderId: string): boolean =>
-  channel === "line" ? senderId === env.SON_LINE_USER_ID : senderId === env.SON_TELEGRAM_CHAT_ID
+export const isSonSender = (env: Env, _channel: "line", senderId: string): boolean =>
+  senderId === env.SON_LINE_USER_ID
 
 const parseIdList = (value?: string): string[] =>
   (value ?? "")
@@ -27,23 +26,16 @@ const parseIdList = (value?: string): string[] =>
     .filter(Boolean)
 
 // 家人信箱不是 admin 權限：只允許「轉話給媽媽」，不能操作暫停/出題等指令。
-// 兒子仍是內建成員，孫輩／親戚則用 FAMILY_* 白名單逐一開通，避免陌生人傳話進來。
-export const isFamilyMailboxSender = (
-  env: Env,
-  channel: "line" | "telegram",
-  senderId: string
-): boolean => {
+// 兒子仍是內建成員，孫輩／親戚則用 FAMILY_LINE_USER_IDS 白名單逐一開通，避免陌生人傳話進來。
+export const isFamilyMailboxSender = (env: Env, channel: "line", senderId: string): boolean => {
   if (isSonSender(env, channel, senderId)) return true
-  const extraIds =
-    channel === "line"
-      ? parseIdList(env.FAMILY_LINE_USER_IDS)
-      : parseIdList(env.FAMILY_TELEGRAM_CHAT_IDS)
+  const extraIds = parseIdList(env.FAMILY_LINE_USER_IDS)
   return extraIds.includes(senderId)
 }
 
 export const familyMailboxSenderLabel = (
   env: Env,
-  channel: "line" | "telegram",
+  channel: "line",
   senderId: string
 ): "兒子" | "家人" | null => {
   if (isSonSender(env, channel, senderId)) return "兒子"
@@ -51,7 +43,7 @@ export const familyMailboxSenderLabel = (
 }
 
 export interface FamilyMailboxMessage {
-  channel: "line" | "telegram"
+  channel: "line"
   kind: "text" | "voice"
   senderLabel?: string
   text?: string
@@ -62,7 +54,7 @@ export interface FamilyMailboxMessage {
 }
 
 const replyInGroup = async (env: Env, msg: FamilyMailboxMessage): Promise<void> => {
-  if (msg.channel !== "line" || msg.lineChatType !== "group" || !msg.lineReplyToken) return
+  if (msg.lineChatType !== "group" || !msg.lineReplyToken) return
 
   // 群組沒有 Rich Menu；用這次事件的 reply token 回一個確認，才能讓按鈕附在群組訊息上。
   await replyText(
@@ -93,51 +85,6 @@ const relayVoiceToMom = async (
   householdId = repo.DEFAULT_HOUSEHOLD_ID
 ): Promise<void> => {
   if (!msg.voiceRefId) return
-
-  if (msg.channel === "telegram") {
-    if (!isTelegramNotificationsEnabled(env)) return
-    const fetched = await fetchVoiceContent(msg.voiceRefId, env.TELEGRAM_BOT_TOKEN)
-    if (!fetched) {
-      safeLog({ type: "mailbox_voice_fetch_failed", detail: "telegram" })
-      await sendOpsAlert("你傳給媽媽的 Telegram 語音下載失敗，這次沒有送達", env, householdId)
-      return
-    }
-
-    if (!env.VOICE_BUCKET || !env.VOICE_PUBLIC_BASE_URL) {
-      safeLog({ type: "mailbox_voice_no_bucket", detail: "telegram" })
-      await sendOpsAlert("R2 未設定，你傳給媽媽的 Telegram 語音沒有送達", env, householdId)
-      return
-    }
-
-    // 加上隨機 UUID 防止公開 R2 網址遭時間戳枚舉或併發覆蓋。
-    const key = `mailbox/${todayDateStr()}-${Date.now()}-${crypto.randomUUID()}.ogg`
-    try {
-      await env.VOICE_BUCKET.put(key, fetched.bytes, {
-        httpMetadata: { contentType: fetched.mimeType }
-      })
-    } catch {
-      safeLog({ type: "mailbox_voice_r2_put_failed", detail: "telegram" })
-      await sendOpsAlert("你傳給媽媽的 Telegram 語音存檔失敗，這次沒有送達", env, householdId)
-      return
-    }
-
-    // Telegram voice 是 ogg，LINE 不保證能播放這種格式；先把可點開的 R2 連結送進群組。
-    await pushToMom(
-      env,
-      db,
-      `${msg.senderLabel ?? "兒子"}傳話給妳 💌 我把語音放好了，點這裡聽聽看：\n${env.VOICE_PUBLIC_BASE_URL}/${key}`,
-      false,
-      undefined,
-      householdId
-    )
-    safeLog({ type: "mailbox_voice_relayed", detail: "telegram_to_line_link", status: 200 })
-    return
-  }
-
-  if (msg.channel !== "line" || !msg.voiceRefId) {
-    safeLog({ type: "mailbox_voice_unsupported_channel" })
-    return
-  }
 
   const fetched = await fetchAudioContent(msg.voiceRefId, env.LINE_CHANNEL_ACCESS_TOKEN)
   if (!fetched) {

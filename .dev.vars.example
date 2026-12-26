@@ -2,20 +2,12 @@
 LINE_CHANNEL_SECRET=
 LINE_CHANNEL_ACCESS_TOKEN=
 
-# Telegram Bot API
-TELEGRAM_BOT_TOKEN=
-# 自訂字串，設定 webhook 時帶入 secret_token 參數，驗證來源請求
-TELEGRAM_WEBHOOK_SECRET=
-
-# 收件人 id／chat id（長輩與家屬皆雙通道；看護不需操作流程，見 PLAN.md §7.2）
+# 收件人 userId（長輩與家屬；看護不需操作流程）
 MOM_LINE_USER_ID=
-MOM_TELEGRAM_CHAT_ID=
 SON_LINE_USER_ID=
-SON_TELEGRAM_CHAT_ID=
 
-# Admin 指令白名單（兒子的 LINE userId／Telegram chat id，逗號分隔）
+# Admin 指令白名單（兒子的 LINE userId，逗號分隔）
 ADMIN_LINE_USER_IDS=
-ADMIN_TELEGRAM_CHAT_IDS=
 
 # Gemini 可選；缺 API key 時聊天／TTS 會退回安全保底，不阻斷主流程。
 GEMINI_API_KEY=
@@ -29,10 +21,14 @@ GEMINI_TTS_VOICE=
 OPENAI_API_KEY=
 OPENAI_TEXT_MODEL=
 
-# R2 公開讀取網址，供 LINE/Telegram 播放語音檔。
+# R2 公開讀取網址，供 LINE 播放語音檔。
 VOICE_PUBLIC_BASE_URL=
 
 # 個人化稱呼與據點名稱（未設定時預設為「看護」「社區據點」「退休長輩」）
 CAREGIVER_NAME=
 GATHERING_PLACE_NAME=
 ELDER_PROFILE_HINT=
+
+# Eval 通知（可選；僅供本機執行 `evals/run.ts --notify-telegram` 使用，Worker 主程式不使用）
+TELEGRAM_BOT_TOKEN=
+SON_TELEGRAM_CHAT_ID=

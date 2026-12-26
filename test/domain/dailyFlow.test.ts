@@ -1,6 +1,6 @@
 // 檔案用途：驗證每日出題、長輩回覆與照護通知的核心流程。
 // 所在層：test/domain；以 FakeD1 與外部服務 mock 覆蓋 domain 行為。
-// 主要關聯：src/domain/dailyFlow.ts、src/line/client.ts、src/telegram/client.ts。
+// 主要關聯：src/domain/dailyFlow.ts、src/line/client.ts。
 
 import { describe, expect, it, vi, beforeEach } from "vitest"
 import { FakeD1 } from "../testUtils/fakeD1"
@@ -15,12 +15,6 @@ vi.mock("../../src/line/client", () => ({
   pushTextWithAudio: vi.fn().mockResolvedValue(true),
   replyTextWithAudio: vi.fn().mockResolvedValue(true),
   fetchAudioContent: vi.fn().mockResolvedValue(null)
-}))
-vi.mock("../../src/telegram/client", () => ({
-  sendMessage: vi.fn().mockResolvedValue(true),
-  sendVoice: vi.fn().mockResolvedValue(true),
-  sendPhoto: vi.fn().mockResolvedValue(true),
-  fetchVoiceContent: vi.fn().mockResolvedValue(null)
 }))
 vi.mock("../../src/ops/alert", () => ({
   sendOpsAlert: vi.fn().mockResolvedValue(undefined)
@@ -59,7 +53,6 @@ vi.mock("../../src/domain/chat", () => ({
 const { askToday, handleMomMessage, resendToday, pushToMom } =
   await import("../../src/domain/dailyFlow")
 const lineClient = await import("../../src/line/client")
-const telegramClient = await import("../../src/telegram/client")
 const opsAlert = await import("../../src/ops/alert")
 const voiceForward = await import("../../src/voice/forward")
 const chat = await import("../../src/domain/chat")
@@ -72,13 +65,9 @@ const baseEnv: Env = {
   VOICE_BUCKET: undefined as unknown as R2Bucket,
   LINE_CHANNEL_SECRET: "secret",
   LINE_CHANNEL_ACCESS_TOKEN: "line-token",
-  TELEGRAM_BOT_TOKEN: "tg-token",
-  TELEGRAM_WEBHOOK_SECRET: "tg-secret",
   MOM_LINE_USER_ID: "MOM_LINE",
   LINE_GROUP_ID: "LINE_GROUP",
-  MOM_TELEGRAM_CHAT_ID: "MOM_TG",
-  SON_LINE_USER_ID: "SON_LINE",
-  SON_TELEGRAM_CHAT_ID: "SON_TG"
+  SON_LINE_USER_ID: "SON_LINE"
 }
 
 describe("askToday", () => {
@@ -129,15 +118,12 @@ describe("askToday", () => {
       expect.stringContaining("已送出"),
       "line-token"
     )
-    // 暫停 Telegram 主動通知，避免同一份照護訊息繼續送到舊 bot。
-    expect(telegramClient.sendMessage).not.toHaveBeenCalled()
   })
 
   it("uses short LINE quick reply labels while preserving full command text", async () => {
     fake.addPrompt({ text_zh: "想吃蛋餅還是豆漿？" })
-    const lineOnlyEnv = { ...baseEnv, MOM_TELEGRAM_CHAT_ID: "" }
 
-    await askToday(lineOnlyEnv, asD1(fake))
+    await askToday(baseEnv, asD1(fake))
 
     // LINE quick reply 不能調字級；短 label 是給長輩辨識，完整 text 才是後台分類依據。
     expect(lineClient.pushText).toHaveBeenCalledWith(
@@ -176,7 +162,6 @@ describe("askToday", () => {
     await askToday(baseEnv, asD1(fake))
 
     expect(lineClient.pushImage).not.toHaveBeenCalled()
-    expect(telegramClient.sendPhoto).not.toHaveBeenCalled()
   })
 
   it("is idempotent: a second call the same day does not re-ask", async () => {
@@ -238,7 +223,6 @@ describe("handleMomMessage", () => {
       expect.stringContaining("蛋餅"),
       "line-token"
     )
-    expect(telegramClient.sendMessage).not.toHaveBeenCalled()
   })
 
   it("second answer -> DONE, sends the fixed thank-you", async () => {
@@ -302,10 +286,10 @@ describe("handleMomMessage", () => {
   })
 
   it("voice answer forwards via the voice pipeline with the right source", async () => {
-    await handleMomMessage(baseEnv, asD1(fake), "MOM_TG", {
-      channel: "telegram",
+    await handleMomMessage(baseEnv, asD1(fake), "MOM_LINE", {
+      channel: "line",
       kind: "voice",
-      voiceRefId: "file-123",
+      voiceRefId: "msg-123",
       durationMs: 15000
     })
 
@@ -313,7 +297,7 @@ describe("handleMomMessage", () => {
       baseEnv,
       expect.anything(),
       1,
-      { channel: "telegram", refId: "file-123", durationMs: 15000 },
+      { channel: "line", refId: "msg-123", durationMs: 15000 },
       undefined
     )
   })
@@ -370,8 +354,6 @@ describe("handleMomMessage", () => {
       "line-token",
       expect.any(Array)
     )
-    // 因為帶有 lineReplyToken，需驗證 Telegram 語音被正確抑止
-    expect(telegramClient.sendVoice).not.toHaveBeenCalled()
     expect(lineClient.replyText).not.toHaveBeenCalled()
   })
 
@@ -454,12 +436,9 @@ describe("handleMomMessage", () => {
       "line-token",
       expect.any(Array)
     )
-
-    // 因為帶有 lineReplyToken，需驗證 Telegram 通知被正確抑止
-    expect(telegramClient.sendMessage).not.toHaveBeenCalled()
   })
 
-  // 測試收到「聊天」按鈕回傳文字時，是否會將進行中的 Session 標記為婉拒 (DECLINED)，且不向 Telegram 發送重複通知
+  // 測試收到「聊天」按鈕回傳文字時，是否會將進行中的 Session 標記為婉拒 (DECLINED)
   it("intercepts CHAT intent -> sends welcoming greeting and changes the session state to DECLINED", async () => {
     await handleMomMessage(baseEnv, asD1(fake), "MOM_LINE", {
       channel: "line",
@@ -478,9 +457,6 @@ describe("handleMomMessage", () => {
       "line-token",
       expect.any(Array)
     )
-
-    // 因為帶有 lineReplyToken，需驗證 Telegram 通知被正確抑止
-    expect(telegramClient.sendMessage).not.toHaveBeenCalled()
   })
 
   // 測試收到「🌿 東方智慧」按鈕回傳文字時，是否會隨機抽經典並呼叫 Gemini 回覆，同時將進行中的 Session 標記為婉拒 (DECLINED)
@@ -506,9 +482,6 @@ describe("handleMomMessage", () => {
       "line-token",
       expect.any(Array)
     )
-
-    // 因為帶有 lineReplyToken，需驗證 Telegram 通知被正確抑止
-    expect(telegramClient.sendMessage).not.toHaveBeenCalled()
   })
 
   // 測試收到「🌙 古蘭經的安慰」按鈕回傳文字時，是否會隨機抽經文並呼叫 Gemini 回覆，同時將進行中的 Session 標記為婉拒 (DECLINED)
@@ -539,9 +512,6 @@ describe("handleMomMessage", () => {
       "line-token",
       expect.any(Array)
     )
-
-    // 因為帶有 lineReplyToken，需驗證 Telegram 通知被正確抑止
-    expect(telegramClient.sendMessage).not.toHaveBeenCalled()
   })
 
   it("intercepts BIBLE intent -> sends warm Bible verse explanation and changes the session state to DECLINED", async () => {

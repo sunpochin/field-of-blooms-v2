@@ -1,7 +1,7 @@
 <!--
 檔案用途：追蹤 field-of-blooms 的階段進度、已落地功能、實測數據與設計鐵律。
 所在層：repository root；作為產品與工程進度的活紀錄，實作細節以 src/ 與 TECHNICAL.md 為準。
-主要關聯：README.md、PLAN.md、TECHNICAL.md 與 evals/。
+主要關聯：README.md、TECHNICAL.md 與 evals/。
 -->
 
 # PROGRESS.md — 小花田進度儀表板
@@ -21,7 +21,7 @@
 - [x] Fail loudly：出題後 10 分鐘自我檢查，失敗告警兒子；所有失敗路徑都有 ops alert
 - [x] Fail loudly：Worker scheduled 總入口失敗也會告警，不只寫 log (2026-07-07)
 - [x] Scheduler 防呆：D1 時間設定若被手動寫壞，回預設時間而不是靜默停擺 (2026-07-07)
-- [x] CI 前置：tsc + vitest（隨功能擴充持續成長，目前已達 36 檔 / 306 tests）＋兩層式 LLM Eval，部署前全綠
+- [x] CI 前置：tsc + vitest（隨功能擴充與 Phase 1 結構瘦身後，目前為 25 檔 / 254 tests）＋兩層式 LLM Eval，部署前全綠
 
 ### 每日流程
 - [x] 每天 10:00 出題（時間可用指令改）、VIP household 才排提醒任務、週日 20:00 週摘要
@@ -78,13 +78,12 @@
       不設自動刪除——老照片要長期留著）。**待匯入真實家庭老照片實測**。
 - [x] 週摘要匯出：`週摘要匯出` 指令產生只含參與率的 Markdown（供家屬自行留存長期參與趨勢，不做診斷推論）(2026-07-07)
 - [ ] 音箱形態：同一個腦接客廳音箱，零 UI 零按鍵（終極型態）
-  - [x] 延遲極限 spike（2026-07-07）：`POST /speaker/v1/turn` device API（HMAC 認證、
-        回傳每段耗時）＋ `npm run speaker:latency` Mac 量測腳本（sox 錄音 → 打 N 次 →
-        p50/p95 報表）。防重放未做（spike 限定）。
+  - [x] 延遲極限 spike（2026-07-07）：曾以 `POST /speaker/v1/turn` 與 `speaker-latency.ts` 量測 Mac 錄音往返延遲。
         **實測結果（2026-07-07，production，n=10）**：e2e p50=20.4s / p95=23.7s，
         瓶頸全在 Gemini（TTS p50=10.5s＞chat 7.2s＞STT 2.5s），網路＋R2 只佔 ~0.3s；
         TTS 失敗率 1/10（15s timeout）。**結論：現行三段串行管線做不到對話級延遲，
-        音箱要成立必須換 streaming TTS 或 Live API（或大幅縮短回覆），先擱置。**
+        音箱要成立必須換 streaming TTS 或 Live API（或大幅縮短回覆），先擱置；相關 spike 碼已於 Plan 1 Phase 1 自 `main` 移除（保留於 Git 歷史）。**
+- [x] Plan 1 Phase 1 結構瘦身（2026-12-26）：移除死排程碼、擱置音箱 spike、暫停中的 Worker Telegram 通道與過時計畫文件，保留 Eval CI Telegram 通知。
 - [x] 孫輩／親戚加入家人信箱（`FAMILY_LINE_USER_IDS` / `FAMILY_TELEGRAM_CHAT_IDS` 白名單）(2026-07-07)
 
 ## 設計鐵律（不隨進度變）

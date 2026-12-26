@@ -76,7 +76,7 @@ describe("getParticipationStats", () => {
     await repo.updateSessionState(asD1(fake), day1, "DONE")
 
     const day2 = await repo.createSession(asD1(fake), "2026-07-02", prompt.id)
-    await repo.recordAnswer(asD1(fake), day2, "telegram", "voice", 40)
+    await repo.recordAnswer(asD1(fake), day2, "line", "voice", 40)
     await repo.updateSessionState(asD1(fake), day2, "DONE")
 
     const day3 = await repo.createSession(asD1(fake), "2026-07-03", prompt.id)

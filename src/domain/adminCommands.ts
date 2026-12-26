@@ -1,5 +1,5 @@
 // 檔案用途：解析與執行照護者／管理員白名單指令（狀態、暫停、出題、群組綁定與參與統計）。
-// 所在層：src/domain；由 LINE／Telegram webhook 在一般對話分流前呼叫。
+// 所在層：src/domain；由 LINE webhook 在一般對話分流前呼叫。
 // 主要關聯：src/db/repo.ts、src/domain/dailyFlow.ts 與 src/domain/participationSummary.ts。
 
 import type { Env } from "../config/env"
@@ -17,12 +17,8 @@ const parseIdList = (raw: string | undefined): string[] =>
     .map((id) => id.trim())
     .filter(Boolean)
 
-export const isAdmin = (env: Env, channel: "line" | "telegram", senderId: string): boolean => {
-  if (channel === "line") {
-    const whitelist = parseIdList(env.ADMIN_LINE_USER_IDS ?? env.SON_LINE_USER_ID)
-    return whitelist.includes(senderId)
-  }
-  const whitelist = parseIdList(env.ADMIN_TELEGRAM_CHAT_IDS ?? env.SON_TELEGRAM_CHAT_ID)
+export const isAdmin = (env: Env, _channel: "line", senderId: string): boolean => {
+  const whitelist = parseIdList(env.ADMIN_LINE_USER_IDS ?? env.SON_LINE_USER_ID)
   return whitelist.includes(senderId)
 }
 
@@ -37,7 +33,7 @@ const parseHourCommand = (text: string, keyword: string): number | null => {
 export const handleAdminCommand = async (
   env: Env,
   db: D1Database,
-  channel: "line" | "telegram",
+  channel: "line",
   senderId: string,
   text: string,
   options: { householdId?: number; canAdmin?: boolean; lineGroupId?: string } = {}

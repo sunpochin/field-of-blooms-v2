@@ -14,8 +14,6 @@ GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
 GEMINI_TTS_VOICE = "Leda"
 # 經文解釋（心經／古蘭經按鈕）改用 GPT；Gemini 選項保留，OPENAI_API_KEY 空著即可切回。
 OPENAI_TEXT_MODEL = "gpt-5.4-mini"
-# 驗證 LINE 群組送達期間，可暫停 Telegram 輸出；恢復時改成 "true"。
-TELEGRAM_NOTIFICATIONS_ENABLED = "false"
 # R2 公開讀取網址（請替換為您自己的 R2 public domain 或自訂網域）
 VOICE_PUBLIC_BASE_URL = "https://<your-r2-public-domain>"
 # 個人化照護與行程文案參數（公開 repo 僅放通用預設值；實際稱呼請填於未進版控的 wrangler.toml 或 .dev.vars）
@@ -68,9 +66,7 @@ bucket_name = "field-of-blooms-voice"
 # Secrets 一律用 `wrangler secret put <NAME>` 設定，絕不寫進 repo：
 #   LINE_CHANNEL_SECRET / LINE_CHANNEL_ACCESS_TOKEN
 #   LINE_GROUP_ID（家庭 LINE 群組 target ID）
-#   TELEGRAM_BOT_TOKEN / TELEGRAM_WEBHOOK_SECRET
-#   MOM_LINE_USER_ID / MOM_TELEGRAM_CHAT_ID
+#   MOM_LINE_USER_ID
 #   MOM_LINE_USER_IDS（可選，多個長輩 LINE user ID 以逗號分隔）
-#   SON_LINE_USER_ID / SON_TELEGRAM_CHAT_ID
-#   ADMIN_LINE_USER_IDS / ADMIN_TELEGRAM_CHAT_IDS
-#   SPEAKER_DEVICE_SECRET（音箱 spike device API；未設定時端點回 404）
+#   SON_LINE_USER_ID
+#   ADMIN_LINE_USER_IDS
