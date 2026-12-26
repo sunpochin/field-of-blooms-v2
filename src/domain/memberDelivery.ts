@@ -9,9 +9,6 @@ export interface ElderDeliveryTarget {
   lineTargetId: string | null
 }
 
-export const isTelegramNotificationsEnabled = (env: Env): boolean =>
-  env.TELEGRAM_NOTIFICATIONS_ENABLED !== "false"
-
 export const getElderDeliveryTarget = async (
   db: D1Database,
   env: Env,

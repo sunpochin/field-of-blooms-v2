@@ -5,13 +5,8 @@
 import { Hono } from "hono"
 import type { Env, TaskQueueMessage } from "./config/env"
 import { webhookLineRoute } from "./routes/webhookLine"
-import { webhookTelegramRoute } from "./routes/webhookTelegram"
 import { healthRoute } from "./routes/health"
-import { speakerTurnRoute } from "./routes/speakerTurn"
 import { sendWeeklyDigest } from "./scheduled/weeklyDigest"
-import { sendBibleWisdom } from "./scheduled/bibleWisdom"
-import { sendQuranWisdom } from "./scheduled/quranWisdom"
-import { sendDuolingoCheckIn } from "./scheduled/duolingoCheckIn"
 import { sendReheGatheringReminder } from "./scheduled/reheGathering"
 import { hasEnabledDaytimeCheckIn, sendDaytimeCheckIn } from "./scheduled/daytimeCheckIn"
 import {
@@ -31,9 +26,7 @@ import { sendOpsAlert } from "./ops/alert"
 
 const app = new Hono<{ Bindings: Env }>()
 app.route("/", webhookLineRoute)
-app.route("/", webhookTelegramRoute)
 app.route("/", healthRoute)
-app.route("/", speakerTurnRoute)
 
 const WEEKLY_DIGEST_HOUR = 20
 const WEEKLY_DIGEST_WEEKDAY = 0 // Sunday
@@ -184,18 +177,12 @@ export default {
             message.body.hour,
             message.body.slotKey
           )
-        } else if (message.body.action === "sendDuolingoCheckIn") {
-          // 保留歷史隊列訊息相容性，若有未處理完的 Duolingo 任務仍可安全消費
-          await sendDuolingoCheckIn(env, env.DB, message.body.householdId)
-        } else if (message.body.action === "sendQuranWisdom") {
-          // 保留歷史隊列訊息相容性，若有未處理完的古蘭經任務仍可安全消費
-          await sendQuranWisdom(env, env.DB, message.body.householdId)
-        } else if (message.body.action === "sendBibleWisdom") {
-          // 保留歷史隊列訊息相容性，若有未處理完的聖經任務仍可安全消費
-          await sendBibleWisdom(env, env.DB, message.body.householdId)
-        } else {
+        } else if (message.body.action === "purgeOldChatTurns") {
           // 清理不是家庭任務；放進同一條 Queue，可確保 cron 本身仍維持很薄。
           await purgeOldChatTurns(env.DB)
+        } else {
+          // 舊版本遺留或無法辨識的佇列任務直接記錄並 ack，避免停用動作在 Queue 中無限重試與告警。
+          safeLog({ type: "queue_unknown_action", detail: String(message.body.action) })
         }
         message.ack()
       } catch {

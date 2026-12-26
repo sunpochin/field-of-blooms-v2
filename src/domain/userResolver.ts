@@ -1,7 +1,11 @@
+// 檔案用途：解析 LINE 傳入訊息的家庭歸屬、角色與管理員權限。
+// 所在層：src/domain；提供 LINE webhook 分流前查詢 D1 members 與預設家庭 fallback。
+// 主要關聯：src/routes/webhookLine.ts、src/db/repo.ts 與 src/config/env.ts。
+
 import type { Env } from "../config/env"
 import * as repo from "../db/repo"
 
-export type IdentityChannel = "line" | "telegram"
+export type IdentityChannel = "line"
 export type ResolvedRole = "elder" | "caregiver" | "family"
 
 export interface ResolvedIdentity {
@@ -36,26 +40,14 @@ export const resolveIdentity = async (
   }
 
   // fallback 只服務預設家庭：讓 migration 前後都能收訊，但不把新家庭藏在 secrets 裡。
-  if (
-    channel === "line" &&
-    [env.MOM_LINE_USER_ID, ...parseIdList(env.MOM_LINE_USER_IDS)].includes(senderId)
-  ) {
+  if ([env.MOM_LINE_USER_ID, ...parseIdList(env.MOM_LINE_USER_IDS)].includes(senderId)) {
     return fallback("elder", "媽媽", false)
   }
-  if (channel === "telegram" && senderId === env.MOM_TELEGRAM_CHAT_ID) {
-    return fallback("elder", "媽媽", false)
-  }
-  if (channel === "line" && senderId === env.SON_LINE_USER_ID) {
-    return fallback("caregiver", "兒子", true)
-  }
-  if (channel === "telegram" && senderId === env.SON_TELEGRAM_CHAT_ID) {
+  if (senderId === env.SON_LINE_USER_ID) {
     return fallback("caregiver", "兒子", true)
   }
 
-  const familyIds =
-    channel === "line"
-      ? parseIdList(env.FAMILY_LINE_USER_IDS)
-      : parseIdList(env.FAMILY_TELEGRAM_CHAT_IDS)
+  const familyIds = parseIdList(env.FAMILY_LINE_USER_IDS)
   return familyIds.includes(senderId) ? fallback("family", "家人", false) : null
 }
 

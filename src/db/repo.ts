@@ -6,7 +6,7 @@ import { daysAgoDateStr } from "../domain/time"
 import { safeLog } from "../privacy/logGuard"
 
 export type SessionState = "ASKED" | "ANSWERED" | "FOLLOWED_UP" | "DONE" | "DECLINED"
-export type AnswerChannel = "line" | "telegram"
+export type AnswerChannel = "line"
 export type AnswerType = "voice" | "text" | "sticker" | "photo"
 
 export interface PromptRow {
@@ -119,15 +119,6 @@ export const getLastSentSlot = async (
   jobKey: string,
   householdId = DEFAULT_HOUSEHOLD_ID
 ): Promise<string | null> => getConfig(db, lastSentSlotConfigKey(jobKey, householdId))
-
-export const setLastSentSlot = async (
-  db: D1Database,
-  jobKey: string,
-  slotKey: string,
-  householdId = DEFAULT_HOUSEHOLD_ID
-): Promise<void> => {
-  await setConfig(db, lastSentSlotConfigKey(jobKey, householdId), slotKey)
-}
 
 // 用單一 SQLite UPSERT 原子搶佔排程 slot（只有原本值不同時才算搶佔成功），
 // 防止同一個時段的兩個併發 Queue 任務同時通過檢查造成重複推播。
@@ -450,13 +441,12 @@ export const listMembersByRole = async (
 
 export const findMemberByChannel = async (
   db: D1Database,
-  channel: "line" | "telegram",
+  _channel: "line",
   senderId: string
 ): Promise<MemberRow | null> => {
-  const column = channel === "line" ? "line_user_id" : "telegram_chat_id"
   try {
     const row = await db
-      .prepare(`SELECT * FROM members WHERE ${column} = ? ORDER BY id LIMIT 1`)
+      .prepare("SELECT * FROM members WHERE line_user_id = ? ORDER BY id LIMIT 1")
       .bind(senderId)
       .first<MemberRow>()
     return row ?? null
@@ -501,73 +491,6 @@ export const setHouseholdAskHour = async (
   }
   // 舊單戶 schema 沒有 households.ask_hour，只能寫回 config，避免舊部署無法調整時間。
   await setConfig(db, "ask_hour", String(askHour))
-}
-
-export const listVipReminderHouseholdIdsByHour = async (
-  db: D1Database,
-  hour: number
-): Promise<number[]> => {
-  try {
-    const result = await db
-      .prepare(
-        `SELECT id FROM households
-         WHERE reminder_enabled = 1
-           AND paused = 0
-           AND reminder_hour = ?
-         ORDER BY id`
-      )
-      .bind(hour)
-      .all<{ id: number }>()
-    return (result.results ?? []).map((row) => row.id)
-  } catch (error) {
-    // TODO1 會先於 migration 上線；households 尚未建立時不排提醒，避免半套部署讓 cron 整點失敗。
-    if (isMissingHouseholdsTable(error)) return []
-    throw error
-  }
-}
-
-export const listAskHouseholdIdsByHour = async (
-  db: D1Database,
-  hour: number
-): Promise<number[]> => {
-  try {
-    const result = await db
-      .prepare(
-        `SELECT id FROM households
-         WHERE paused = 0
-           AND ask_hour = ?
-         ORDER BY id`
-      )
-      .bind(hour)
-      .all<{ id: number }>()
-    return (result.results ?? []).map((row) => row.id)
-  } catch (error) {
-    if (isMissingHouseholdsTable(error)) {
-      const raw = await getConfig(db, "ask_hour")
-      const parsed = raw === null ? 10 : Number(raw)
-      const legacyHour = Number.isInteger(parsed) && parsed >= 0 && parsed <= 23 ? parsed : 10
-      // 舊 schema 沒有 households.ask_hour，只能依舊 config 判斷預設家庭，避免每個整點都出題。
-      return legacyHour === hour ? [DEFAULT_HOUSEHOLD_ID] : []
-    }
-    throw error
-  }
-}
-
-export const listActiveHouseholdIds = async (db: D1Database): Promise<number[]> => {
-  try {
-    const result = await db
-      .prepare(
-        `SELECT id FROM households
-         WHERE paused = 0
-         ORDER BY id`
-      )
-      .all<{ id: number }>()
-    return (result.results ?? []).map((row) => row.id)
-  } catch (error) {
-    // 週摘要在舊單戶 schema 仍要送出，避免 migration 順序影響照護者摘要。
-    if (isMissingHouseholdsTable(error)) return [DEFAULT_HOUSEHOLD_ID]
-    throw error
-  }
 }
 
 export const listActiveHouseholdSettings = async (
@@ -718,15 +641,6 @@ export const getSessionByDate = async (
   db
     .prepare("SELECT * FROM sessions WHERE household_id = ? AND date = ?")
     .bind(householdId, date)
-    .first<SessionRow>()
-
-export const getLatestSession = async (
-  db: D1Database,
-  householdId = DEFAULT_HOUSEHOLD_ID
-): Promise<SessionRow | null> =>
-  db
-    .prepare("SELECT * FROM sessions WHERE household_id = ? ORDER BY id DESC LIMIT 1")
-    .bind(householdId)
     .first<SessionRow>()
 
 export const updateSessionState = async (

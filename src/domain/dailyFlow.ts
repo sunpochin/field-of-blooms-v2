@@ -1,5 +1,5 @@
 // 檔案用途：實作每日出題、長輩回覆、聊天與家人通知的核心業務流程。
-// 所在層：src/domain；協調 D1、LINE／Telegram 轉接層、語音與模型服務。
+// 所在層：src/domain；協調 D1、LINE 轉接層、語音與模型服務。
 // 主要關聯：src/routes/、src/scheduled/、src/db/repo.ts 與 src/domain/memberDelivery.ts。
 
 import type { Env } from "../config/env"
@@ -13,7 +13,6 @@ import {
   fetchAudioContent
 } from "../line/client"
 import { synthesizeToR2 } from "../voice/tts"
-import { fetchVoiceContent } from "../telegram/client"
 import { sendOpsAlert } from "../ops/alert"
 import { safeLog } from "../privacy/logGuard"
 import { todayDateStr } from "./time"
@@ -173,7 +172,6 @@ const pushPhotoIfAny = async (
   if (!imageUrl) return
   try {
     const elder = await getElderDeliveryTarget(db, env, householdId)
-    // 照片也要先進 LINE 群組，否則文字到了但照片仍留在已暫停的 Telegram。
     if (elder.lineTargetId)
       await linePushImage(elder.lineTargetId, imageUrl, env.LINE_CHANNEL_ACCESS_TOKEN)
   } catch (error) {
@@ -271,7 +269,7 @@ export const resendToday = async (
 }
 
 export interface IncomingMomMessage {
-  channel: "line" | "telegram"
+  channel: "line"
   kind: "text" | "voice" | "other"
   text?: string
   voiceRefId?: string
@@ -281,15 +279,10 @@ export interface IncomingMomMessage {
   lineReplyTargetId?: string
 }
 
-export const isMomSender = (env: Env, channel: "line" | "telegram", senderId: string): boolean =>
-  channel === "line"
-    ? [env.MOM_LINE_USER_ID, ...(env.MOM_LINE_USER_IDS ?? "").split(",")].some(
-        (id) => id.trim() === senderId
-      )
-    : senderId === env.MOM_TELEGRAM_CHAT_ID
-
-const isFromMom = (env: Env, msg: IncomingMomMessage, senderId: string): boolean =>
-  isMomSender(env, msg.channel, senderId)
+const isFromMom = (env: Env, senderId: string): boolean =>
+  [env.MOM_LINE_USER_ID, ...(env.MOM_LINE_USER_IDS ?? "").split(",")].some(
+    (id) => id.trim() === senderId
+  )
 
 interface ResolvedContent {
   momText: string // 聊天上下文用：文字原文或語音逐字稿
@@ -304,10 +297,7 @@ const resolveMomContent = async (env: Env, msg: IncomingMomMessage): Promise<Res
   }
 
   if (msg.kind === "voice" && msg.voiceRefId) {
-    const fetched =
-      msg.channel === "line"
-        ? await fetchAudioContent(msg.voiceRefId, env.LINE_CHANNEL_ACCESS_TOKEN)
-        : await fetchVoiceContent(msg.voiceRefId, env.TELEGRAM_BOT_TOKEN)
+    const fetched = await fetchAudioContent(msg.voiceRefId, env.LINE_CHANNEL_ACCESS_TOKEN)
 
     if (!fetched) return { momText: VOICE_PLACEHOLDER, prefetchedVoice: null, transcript: null }
 
@@ -397,10 +387,10 @@ export const handleMomMessage = async (
   identityVerified = false
 ): Promise<void> => {
   // DB resolver 已確認角色時不要再用 MOM_* secrets 擋掉新家庭；舊直呼路徑才保留環境變數防線。
-  if (!identityVerified && !isFromMom(env, msg, senderId)) return
+  if (!identityVerified && !isFromMom(env, senderId)) return
 
-  const replyToken = msg.channel === "line" ? msg.lineReplyToken : undefined
-  const replyTargetId = msg.channel === "line" ? msg.lineReplyTargetId : undefined
+  const replyToken = msg.lineReplyToken
+  const replyTargetId = msg.lineReplyTargetId
   const intent = classifyIntent(msg.kind === "text" ? msg.text : undefined)
 
   // 「暫停」只停自動出題，不停聊天——她主動開口時小花田永遠在。

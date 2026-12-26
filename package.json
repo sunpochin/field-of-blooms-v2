@@ -17,8 +17,6 @@
     "eval:check": "tsx evals/run.ts --auto-baseline",
     "eval:scripture": "tsx evals/run.ts --category scripture --auto-baseline",
     "eval:baseline": "tsx evals/run.ts --save evals/baselines/default.json",
-    "telegram:setup": "node scripts/setup-telegram-webhook.mjs",
-    "speaker:latency": "tsx scripts/speaker-latency.ts",
     "richmenu:generate-image": "tsx scripts/generate-richmenu-image.ts",
     "richmenu:setup": "tsx scripts/setup-line-richmenu.ts",
     "db:migrate:local": "wrangler d1 migrations apply field-of-blooms --local",

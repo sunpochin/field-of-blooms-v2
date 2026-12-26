@@ -13,11 +13,6 @@ vi.mock("../../src/line/client", () => ({
   pushAudio: vi.fn().mockResolvedValue(true),
   fetchAudioContent: vi.fn().mockResolvedValue(null)
 }))
-vi.mock("../../src/telegram/client", () => ({
-  sendMessage: vi.fn().mockResolvedValue(true),
-  sendVoice: vi.fn().mockResolvedValue(true),
-  fetchVoiceContent: vi.fn().mockResolvedValue(null)
-}))
 
 const { handleAdminCommand, isAdmin } = await import("../../src/domain/adminCommands")
 
@@ -28,12 +23,8 @@ const baseEnv: Env = {
   VOICE_BUCKET: undefined as unknown as R2Bucket,
   LINE_CHANNEL_SECRET: "secret",
   LINE_CHANNEL_ACCESS_TOKEN: "line-token",
-  TELEGRAM_BOT_TOKEN: "tg-token",
-  TELEGRAM_WEBHOOK_SECRET: "tg-secret",
   MOM_LINE_USER_ID: "MOM_LINE",
-  MOM_TELEGRAM_CHAT_ID: "MOM_TG",
-  SON_LINE_USER_ID: "SON_LINE",
-  SON_TELEGRAM_CHAT_ID: "SON_TG"
+  SON_LINE_USER_ID: "SON_LINE"
 }
 
 describe("isAdmin", () => {

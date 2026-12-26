@@ -7,11 +7,8 @@ const asD1 = (fake: FakeD1) => fake as unknown as D1Database
 
 const baseEnv = {
   MOM_LINE_USER_ID: "MOM_LINE",
-  MOM_TELEGRAM_CHAT_ID: "MOM_TG",
   SON_LINE_USER_ID: "SON_LINE",
-  SON_TELEGRAM_CHAT_ID: "SON_TG",
-  FAMILY_LINE_USER_IDS: "AUNT_LINE",
-  FAMILY_TELEGRAM_CHAT_IDS: "AUNT_TG"
+  FAMILY_LINE_USER_IDS: "AUNT_LINE"
 } as Env
 
 describe("resolveIdentity", () => {
@@ -38,7 +35,7 @@ describe("resolveIdentity", () => {
   })
 
   it("falls back to the default household for legacy secrets", async () => {
-    const identity = await resolveIdentity(baseEnv, asD1(new FakeD1()), "telegram", "SON_TG")
+    const identity = await resolveIdentity(baseEnv, asD1(new FakeD1()), "line", "SON_LINE")
 
     expect(identity).toEqual({
       householdId: 1,

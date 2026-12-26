@@ -6,7 +6,6 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { callGemini } from "../src/gemini/client"
 import { callOpenAi } from "../src/openai/client"
-import { sendMessage as sendTelegramMessage } from "../src/telegram/client"
 import { EVAL_CASES } from "./cases"
 import { parseCliArgs, resolveBaselineChoice, type CliOptions } from "./cli"
 import { runDeterministicGraders } from "./graders"
@@ -22,6 +21,20 @@ import type { CaseEvalResult, EvalCase, EvalReport } from "./types"
 
 // 與 src/domain/chat.ts 的 CHAT_MAX_OUTPUT_TOKENS 對齊，避免動態思考耗盡 token 造成回覆被腰斬
 const TARGET_MAX_OUTPUT_TOKENS = 8192
+
+// Worker 主程式已移除暫停中的 Telegram 通道，評測通知獨立內聯最小 sendMessage 避免反向依賴 src/。
+const sendTelegramMessage = async (
+  chatId: string,
+  text: string,
+  botToken: string
+): Promise<boolean> => {
+  const response = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, text: text.slice(0, 4050) })
+  })
+  return response.ok
+}
 
 // 本機執行若沒有預先匯出環境變數，自動補讀未進版控的 .dev.vars（不覆蓋已存在環境變數，絕不印出金鑰）
 const loadLocalDevVars = (filePath: string): void => {

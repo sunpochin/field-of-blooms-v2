@@ -15,13 +15,9 @@ const baseEnv: Env = {
   VOICE_BUCKET: undefined as unknown as R2Bucket,
   LINE_CHANNEL_SECRET: "secret",
   LINE_CHANNEL_ACCESS_TOKEN: "line-token",
-  TELEGRAM_BOT_TOKEN: "tg-token",
-  TELEGRAM_WEBHOOK_SECRET: "tg-secret",
   MOM_LINE_USER_ID: "MOM_LINE",
   LINE_GROUP_ID: "LINE_GROUP",
-  MOM_TELEGRAM_CHAT_ID: "MOM_TG",
-  SON_LINE_USER_ID: "SON_LINE",
-  SON_TELEGRAM_CHAT_ID: "SON_TG"
+  SON_LINE_USER_ID: "SON_LINE"
 }
 
 describe("sendOpsAlert — 告警優先私訊照護者", () => {
