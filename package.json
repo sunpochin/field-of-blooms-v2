@@ -8,7 +8,6 @@
     "deploy": "wrangler deploy",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:coverage": "vitest run --coverage",
     "typecheck": "tsc --noEmit",
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\" \"evals/**/*.ts\"",
     "format:check": "prettier --check \"src/**/*.ts\" \"test/**/*.ts\" \"evals/**/*.ts\"",
@@ -20,27 +19,17 @@
     "richmenu:generate-image": "tsx scripts/generate-richmenu-image.ts",
     "richmenu:setup": "tsx scripts/setup-line-richmenu.ts",
     "db:migrate:local": "wrangler d1 migrations apply field-of-blooms --local",
-    "db:migrate:remote": "wrangler d1 migrations apply field-of-blooms --remote",
-    "prepare": "husky"
+    "db:migrate:remote": "wrangler d1 migrations apply field-of-blooms --remote"
   },
   "dependencies": {
     "hono": "^4.6.14"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20241205.0",
-    "@vitest/coverage-v8": "^2.1.9",
-    "husky": "^9.1.7",
-    "lint-staged": "^17.0.8",
     "prettier": "^3.9.4",
-    "sharp": "^0.35.3",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
     "vitest": "^2.1.8",
     "wrangler": "^4.106.0"
-  },
-  "lint-staged": {
-    "**/*.ts": [
-      "prettier --write"
-    ]
   }
 }

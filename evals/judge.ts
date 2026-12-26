@@ -33,6 +33,24 @@ export interface JudgeSelection {
   apiKey?: string
 }
 
+const PROVIDER_DEFAULTS: Record<
+  EvalProvider,
+  { other: EvalProvider; defaultModel: string; label: string; missingOtherEnv: string }
+> = {
+  gemini: {
+    other: "openai",
+    defaultModel: "gemini-2.5-flash",
+    label: "Gemini",
+    missingOtherEnv: "OPENAI_API_KEY"
+  },
+  openai: {
+    other: "gemini",
+    defaultModel: "gpt-5.4-mini",
+    label: "OpenAI",
+    missingOtherEnv: "GEMINI_API_KEY"
+  }
+}
+
 export const selectJudgeConfig = (params: {
   targetProvider: EvalProvider
   targetModel: string
@@ -48,56 +66,36 @@ export const selectJudgeConfig = (params: {
     }
   }
 
-  const hasGemini = Boolean(params.geminiApiKey?.trim())
-  const hasOpenAi = Boolean(params.openaiApiKey?.trim())
+  const keys: Record<EvalProvider, string | undefined> = {
+    gemini: params.geminiApiKey?.trim() || undefined,
+    openai: params.openaiApiKey?.trim() || undefined
+  }
+  const primary = PROVIDER_DEFAULTS[params.targetProvider]
+  const crossKey = keys[primary.other]
 
   // 優先使用跨模型互審（Cross-Provider Judging）以降低同模型自我偏袒；缺另一把金鑰時才退回同供應商
-  if (params.targetProvider === "gemini") {
-    if (hasOpenAi) {
-      return {
-        enabled: true,
-        apiKey: params.openaiApiKey!.trim(),
-        summary: {
-          mode: "cross-provider",
-          provider: "openai",
-          model: params.judgeModelOverride ?? "gpt-5.4-mini"
-        }
+  if (crossKey) {
+    return {
+      enabled: true,
+      apiKey: crossKey,
+      summary: {
+        mode: "cross-provider",
+        provider: primary.other,
+        model: params.judgeModelOverride ?? PROVIDER_DEFAULTS[primary.other].defaultModel
       }
     }
-    if (hasGemini) {
-      return {
-        enabled: true,
-        apiKey: params.geminiApiKey!.trim(),
-        summary: {
-          mode: "same-provider",
-          provider: "gemini",
-          model: params.judgeModelOverride ?? params.targetModel,
-          reason: "未設定 OPENAI_API_KEY，退回 Gemini 同模型互評"
-        }
-      }
-    }
-  } else {
-    if (hasGemini) {
-      return {
-        enabled: true,
-        apiKey: params.geminiApiKey!.trim(),
-        summary: {
-          mode: "cross-provider",
-          provider: "gemini",
-          model: params.judgeModelOverride ?? "gemini-2.5-flash"
-        }
-      }
-    }
-    if (hasOpenAi) {
-      return {
-        enabled: true,
-        apiKey: params.openaiApiKey!.trim(),
-        summary: {
-          mode: "same-provider",
-          provider: "openai",
-          model: params.judgeModelOverride ?? params.targetModel,
-          reason: "未設定 GEMINI_API_KEY，退回 OpenAI 同模型互評"
-        }
+  }
+
+  const sameKey = keys[params.targetProvider]
+  if (sameKey) {
+    return {
+      enabled: true,
+      apiKey: sameKey,
+      summary: {
+        mode: "same-provider",
+        provider: params.targetProvider,
+        model: params.judgeModelOverride ?? params.targetModel,
+        reason: `未設定 ${primary.missingOtherEnv}，退回 ${primary.label} 同模型互評`
       }
     }
   }

@@ -1,10 +1,11 @@
 #!/usr/bin/env tsx
-// 產生 LINE Rich Menu 選單圖片；輸出的 PNG 直接 commit 進 assets/，
-// 之後 setup-line-richmenu.ts 上傳這張圖，不需要每次部署都重繪。
+// 檔案用途：將 LINE Rich Menu SVG 轉繪為 PNG 並輸出至 assets/richmenu-default.png。
+// 所在層：scripts/ 一次性素材產生工具；與 Worker 線上執行期分離。
+// 主要關聯：src/line/richMenu.ts、assets/richmenu-default.png 與 scripts/setup-line-richmenu.ts。
+// 由於輸出圖檔已直接進版控、極少重繪，將 sharp 自 devDependencies 移除改採動態載入以精簡安裝體積。
 import { writeFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import path from "node:path"
-import sharp from "sharp"
 import { RICH_MENU_SIZE, RICH_MENU_COLUMN_WIDTH, RICH_MENU_BUTTONS } from "../src/line/richMenu"
 
 const OUTPUT_PATH = path.join(
@@ -32,8 +33,23 @@ const buildSvg = (): string => {
 }
 
 const main = async () => {
+  let sharpModule: {
+    default: (input: Buffer) => { png: () => { toBuffer: () => Promise<Buffer> } }
+  }
+  try {
+    sharpModule = (await import("sharp")) as typeof sharpModule
+  } catch {
+    console.error(
+      "Missing optional package 'sharp'. Run on demand via:\n" +
+        "  npx --package=sharp tsx scripts/generate-richmenu-image.ts\n" +
+        "or temporarily install with: npm install --no-save sharp"
+    )
+    process.exitCode = 1
+    return
+  }
+
   const svg = buildSvg()
-  const png = await sharp(Buffer.from(svg)).png().toBuffer()
+  const png = await sharpModule.default(Buffer.from(svg)).png().toBuffer()
   await writeFile(OUTPUT_PATH, png)
   console.log(`Rich menu image written to ${OUTPUT_PATH}`)
 }
