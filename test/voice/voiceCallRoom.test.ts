@@ -176,7 +176,8 @@ describe("VoiceCallRoom Durable Object", () => {
     expect(await onlineRing.json()).toMatchObject({ delivered: 1 })
     expect(standbyServer.parsedSent().at(-1)).toMatchObject({
       type: "incoming_call",
-      reason: "下午散步關心"
+      reason: "下午散步關心",
+      ringTimeoutMs: 90_000
     })
   })
 
@@ -455,19 +456,45 @@ describe("VoiceCallRoom Durable Object", () => {
     )
     expect(standbyWs.parsedSent().at(-1)).toEqual({ type: "call_declined", callId })
 
-    // 再次響鈴但超過 60s TTL 後新連線不應收到過期來電
+    // 再次響鈴後在 90 秒 TTL 內重連應收到對應剩餘響鈴時間，超過 90 秒後則不應補推過期來電
     await room.fetch(
       new Request("https://voice-room.internal/internal/ring", {
         method: "POST",
         body: JSON.stringify({ reason: "會過期的鈴聲" })
       })
     )
-    clock += 61_000
+    clock += 30_000
     await room.fetch(
       new Request("https://voice-room.internal/ws?mode=standby&household=1", {
         headers: { Upgrade: "websocket" }
       })
     )
-    expect(pairs[1]!.server.parsedSent().map((m) => m.type)).toEqual(["ready"])
+    expect(pairs[1]!.server.parsedSent().at(-1)).toMatchObject({
+      type: "incoming_call",
+      reason: "會過期的鈴聲",
+      ringTimeoutMs: 60_000
+    })
+
+    // 超過 60 秒但仍在 90 秒寬限內仍會補推，讓長輩不必急著走動
+    clock += 31_000
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=standby&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    expect(pairs[2]!.server.parsedSent().at(-1)).toMatchObject({
+      type: "incoming_call",
+      reason: "會過期的鈴聲",
+      ringTimeoutMs: 29_000
+    })
+
+    // 超過 90 秒 TTL 後新連線不應收到過期來電
+    clock += 30_000
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=standby&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    expect(pairs[3]!.server.parsedSent().map((m) => m.type)).toEqual(["ready"])
   })
 })

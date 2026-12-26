@@ -54,6 +54,16 @@ describe("voiceCallRoute", () => {
     const html = await res.text()
     expect(html).toContain("小花田待命中")
     expect(html).toContain("接聽小花田")
+    // 確認連續傳統電話鈴聲與 90 秒自動逾時邏輯完整存在，且內聯 script 語法可正確編譯。
+    expect(html).toContain("RING_CYCLE_MS")
+    expect(html).toContain("DEFAULT_RING_TIMEOUT_MS")
+    expect(html).toContain("playPhoneRingCycle")
+    expect(html).toContain("stopRingtone")
+    expect(html).toContain("toggleRingtonePreview")
+    expect(html).toContain("ringShake")
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/)
+    expect(scriptMatch?.[1]).toBeTruthy()
+    expect(() => new Function(scriptMatch![1]!)).not.toThrow()
 
     const hh2Token = await deriveHouseholdVoiceToken("tablet-secret", 2)
     const hh2Res = await voiceCallRoute.request(

@@ -23,7 +23,8 @@ import {
 } from "./liveProtocol"
 
 const DEFAULT_TTS_VOICE = "Leda"
-const PENDING_RING_TTL_MS = 60_000
+// 保留 90 秒讓長輩從其他房間慢慢走到客廳平板接聽，避免急著起身跌倒或來不及接起。
+const PENDING_RING_TTL_MS = 90_000
 const PENDING_RING_STORAGE_KEY = "pendingRing"
 const DEFAULT_CALL_GREETING =
   "請以小花田的身分用一句溫暖親切的台語或國語習慣問候開場，跟她打聲招呼並問一個具體輕鬆的小問題。"
@@ -197,7 +198,12 @@ export class VoiceCallRoom implements DurableObject {
       const greetingPrompt = body.greetingPrompt?.trim() || DEFAULT_CALL_GREETING
       await this.savePendingRing({ callId, reason, greetingPrompt, ringingAt: this.now() })
 
-      const delivered = this.broadcastStandby({ type: "incoming_call", callId, reason })
+      const delivered = this.broadcastStandby({
+        type: "incoming_call",
+        callId,
+        reason,
+        ringTimeoutMs: PENDING_RING_TTL_MS
+      })
       safeLog({ type: "voice_call_ring_requested", status: delivered })
       return jsonResponse({ delivered, callId })
     }
@@ -228,10 +234,16 @@ export class VoiceCallRoom implements DurableObject {
         safeSendJson(server, { type: "ready", mode: "standby" })
         const freshRing = await this.loadFreshPendingRing()
         if (freshRing) {
+          // 重連補推時同步傳遞剩餘響鈴時間，避免平板端逾時與伺服器 TTL 脫節。
+          const remainingMs = Math.max(
+            5_000,
+            PENDING_RING_TTL_MS - Math.max(0, this.now() - freshRing.ringingAt)
+          )
           safeSendJson(server, {
             type: "incoming_call",
             callId: freshRing.callId,
-            reason: freshRing.reason
+            reason: freshRing.reason,
+            ringTimeoutMs: remainingMs
           })
         }
         return this.createWebSocketResponse(client)
