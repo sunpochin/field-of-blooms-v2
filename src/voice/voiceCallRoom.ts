@@ -1,6 +1,6 @@
-// 檔案用途：Cloudflare Durable Object 語音通話房間，負責客廳平板待機 Hibernation WebSocket、遠端響鈴廣播與 Gemini Live 雙向音訊橋接。
+// 檔案用途：Cloudflare Durable Object 語音通話房間，負責客廳平板待機 Hibernation WebSocket、遠端響鈴廣播、家人語音留言通知與 Gemini Live 雙向音訊橋接。
 // 所在層：src/voice；由 src/routes/voiceCall.ts 透過 VOICE_CALL_ROOM binding 調度，並於 src/index.ts 匯出類別。
-// 主要關聯：src/voice/liveProtocol.ts、src/gemini/prompt.ts、src/domain/chat.ts 與 src/privacy/sensitiveFilter.ts。
+// 主要關聯：src/voice/liveProtocol.ts、src/domain/familyMailbox.ts、src/gemini/prompt.ts、src/domain/chat.ts 與 src/privacy/sensitiveFilter.ts。
 
 import type { Env } from "../config/env"
 import * as repo from "../db/repo"
@@ -26,8 +26,23 @@ const DEFAULT_TTS_VOICE = "Leda"
 // 保留 90 秒讓長輩從其他房間慢慢走到客廳平板接聽，避免急著起身跌倒或來不及接起。
 const PENDING_RING_TTL_MS = 90_000
 const PENDING_RING_STORAGE_KEY = "pendingRing"
+// 家人語音留言保留 7 天未讀提示，避免平板斷線重連或長輩隔天看螢幕時錯過留言；實際 R2 音檔保留 90 天。
+const PENDING_MAILBOX_VOICE_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const PENDING_MAILBOX_VOICE_STORAGE_KEY = "pendingMailboxVoice"
+const DEFAULT_MAILBOX_SENDER_LABEL = "家人"
+// 僅放行親屬／角色稱謂放上常亮客廳平板，避免把 LINE ID、Email、電話或真實姓名暴露在公共空間螢幕。
+const KINSHIP_LABEL_PATTERN =
+  /^(?:[大小二三四五老表堂外內]?(?:兒子|女兒|孫子|孫女|孫輩|媳婦|女婿|哥哥|姐姐|姊姊|弟弟|妹妹|阿姨|叔叔|伯伯|姑姑|舅舅|爸爸|媽媽|阿公|阿嬤|老公|老婆|先生|太太|姪子|姪女|外甥|外甥女)|家人|親友|照護者|照顧者|看護)$/
 const DEFAULT_CALL_GREETING =
   "請以小花田的身分用一句溫暖親切的台語或國語習慣問候開場，跟她打聲招呼並問一個具體輕鬆的小問題。"
+
+export interface MailboxVoicePayload {
+  messageId: string
+  audioUrl: string
+  senderLabel?: string
+  durationMs?: number
+  sentAt?: number
+}
 
 export interface VoiceCallRoomDeps {
   createUpstreamSocket?: (url: string) => WebSocket
@@ -41,6 +56,15 @@ interface PendingRing {
   reason: string
   greetingPrompt: string
   ringingAt: number
+}
+
+interface PendingMailboxVoice {
+  householdId?: number
+  messageId: string
+  audioUrl: string
+  senderLabel: string
+  durationMs: number
+  sentAt: number
 }
 
 interface ActiveCallSession {
@@ -73,6 +97,35 @@ const parsePositiveInt = (raw: string | null | undefined, fallback: number): num
   if (!raw) return fallback
   const n = Number(raw)
   return Number.isInteger(n) && n >= 1 ? n : fallback
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+
+// 僅允許 http/https 音檔網址，避免異常資料把 javascript:/data: URL 推到客廳平板播放。
+const isSafeHttpUrl = (raw: unknown): raw is string => {
+  if (typeof raw !== "string") return false
+  const trimmed = raw.trim()
+  if (!trimmed) return false
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === "https:" || parsed.protocol === "http:"
+  } catch {
+    return false
+  }
+}
+
+export const sanitizeMailboxSenderLabel = (raw?: string): string => {
+  if (!raw) return DEFAULT_MAILBOX_SENDER_LABEL
+  const cleaned = raw.replace(/\s+/g, "").trim()
+  return KINSHIP_LABEL_PATTERN.test(cleaned) ? cleaned : DEFAULT_MAILBOX_SENDER_LABEL
+}
+
+const getAttachedHouseholdId = (ws: WebSocket): number | null => {
+  const raw: unknown = ws.deserializeAttachment?.()
+  if (!isRecord(raw)) return null
+  const value = raw.householdId
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : null
 }
 
 const safeSendJson = (ws: WebSocket, payload: unknown): boolean => {
@@ -112,6 +165,8 @@ export class VoiceCallRoom implements DurableObject {
 
   private pendingRing: PendingRing | null = null
   private pendingRingVersion = 0
+  private pendingMailboxVoice: PendingMailboxVoice | null = null
+  private pendingMailboxVersion = 0
   private activeSession: ActiveCallSession | null = null
   // 單調遞增世代編號：確保連點或併發 /ws?mode=call 在 await D1 期間能立刻作廢舊連線，絕不同時開兩條 Gemini WS。
   private activeCallGeneration = 0
@@ -141,12 +196,50 @@ export class VoiceCallRoom implements DurableObject {
     }
   }
 
-  private broadcastStandby(payload: unknown): number {
+  private broadcastStandby(payload: unknown, householdId?: number): number {
     let delivered = 0
     for (const ws of this.ctx.getWebSockets("standby")) {
+      if (householdId !== undefined) {
+        const attached = getAttachedHouseholdId(ws)
+        if (attached !== null && attached !== householdId) continue
+      }
       if (safeSendJson(ws, payload)) delivered++
     }
     return delivered
+  }
+
+  private async savePendingMailboxVoice(voice: PendingMailboxVoice | null): Promise<void> {
+    this.pendingMailboxVersion++
+    this.pendingMailboxVoice = voice
+    if (voice) {
+      await this.ctx.storage.put(PENDING_MAILBOX_VOICE_STORAGE_KEY, voice)
+    } else {
+      await this.ctx.storage.delete(PENDING_MAILBOX_VOICE_STORAGE_KEY)
+    }
+  }
+
+  private async loadFreshPendingMailboxVoice(): Promise<PendingMailboxVoice | null> {
+    if (this.pendingMailboxVoice) {
+      if (this.now() - this.pendingMailboxVoice.sentAt > PENDING_MAILBOX_VOICE_TTL_MS) {
+        await this.savePendingMailboxVoice(null)
+        return null
+      }
+      return this.pendingMailboxVoice
+    }
+    const versionBeforeRead = this.pendingMailboxVersion
+    const voice =
+      (await this.ctx.storage.get<PendingMailboxVoice>(PENDING_MAILBOX_VOICE_STORAGE_KEY)) ?? null
+    // 若 await storage.get 期間有新的留言寫入或收起操作，不可用舊讀取覆蓋最新狀態。
+    if (versionBeforeRead !== this.pendingMailboxVersion) {
+      return this.pendingMailboxVoice
+    }
+    if (!voice) return null
+    if (this.now() - voice.sentAt > PENDING_MAILBOX_VOICE_TTL_MS) {
+      await this.savePendingMailboxVoice(null)
+      return null
+    }
+    this.pendingMailboxVoice = voice
+    return voice
   }
 
   // 待機期間 DO 會進入 Hibernation 而清空記憶體欄位，因此來電響鈴必須落盤到 ctx.storage。
@@ -208,6 +301,80 @@ export class VoiceCallRoom implements DurableObject {
       return jsonResponse({ delivered, callId })
     }
 
+    if (request.method === "POST" && url.pathname === "/internal/mailbox-voice") {
+      let rawBody: unknown
+      try {
+        rawBody = await request.json()
+      } catch {
+        return jsonResponse({ error: "invalid_json" }, 400)
+      }
+      if (!isRecord(rawBody) || !isSafeHttpUrl(rawBody.audioUrl)) {
+        return jsonResponse({ error: "invalid_audio_url" }, 400)
+      }
+
+      let targetHouseholdId: number | undefined
+      if (rawBody.householdId !== undefined) {
+        if (
+          typeof rawBody.householdId !== "number" ||
+          !Number.isInteger(rawBody.householdId) ||
+          rawBody.householdId < 1
+        ) {
+          return jsonResponse({ error: "invalid_household_id" }, 400)
+        }
+        targetHouseholdId = rawBody.householdId
+        // 防禦性跨戶隔離：若房間內已存在其他 householdId 的待機平板，立即拒絕寫入與廣播。
+        const hasMismatch = this.ctx.getWebSockets("standby").some((ws) => {
+          const attached = getAttachedHouseholdId(ws)
+          return attached !== null && attached !== targetHouseholdId
+        })
+        if (hasMismatch) {
+          safeLog({ type: "voice_call_mailbox_household_mismatch", status: 403 })
+          return jsonResponse({ error: "household_mismatch" }, 403)
+        }
+      }
+
+      const rawMessageId = typeof rawBody.messageId === "string" ? rawBody.messageId.trim() : ""
+      const messageId = rawMessageId || crypto.randomUUID()
+      const audioUrl = rawBody.audioUrl.trim()
+      const senderLabel = sanitizeMailboxSenderLabel(
+        typeof rawBody.senderLabel === "string" ? rawBody.senderLabel : undefined
+      )
+      const durationMs =
+        typeof rawBody.durationMs === "number" &&
+        Number.isFinite(rawBody.durationMs) &&
+        rawBody.durationMs > 0
+          ? Math.round(rawBody.durationMs)
+          : 0
+      const sentAt =
+        typeof rawBody.sentAt === "number" && Number.isFinite(rawBody.sentAt) && rawBody.sentAt > 0
+          ? Math.round(rawBody.sentAt)
+          : this.now()
+
+      await this.savePendingMailboxVoice({
+        householdId: targetHouseholdId,
+        messageId,
+        audioUrl,
+        senderLabel,
+        durationMs,
+        sentAt
+      })
+
+      const delivered = this.broadcastStandby(
+        {
+          type: "mailbox_voice",
+          messageId,
+          audioUrl,
+          senderLabel,
+          durationMs,
+          sentAt
+        },
+        targetHouseholdId
+      )
+      // 僅記錄推播成功台數，不記 R2 音檔 URL 或任何個資標籤。
+      safeLog({ type: "voice_call_mailbox_voice_received", status: delivered })
+      return jsonResponse({ delivered, messageId })
+    }
+
     if (request.method === "GET" && url.pathname === "/internal/status") {
       return jsonResponse({
         standbyCount: this.ctx.getWebSockets("standby").length,
@@ -232,7 +399,10 @@ export class VoiceCallRoom implements DurableObject {
         this.ctx.acceptWebSocket(server, ["standby"])
         server.serializeAttachment?.({ householdId, mode: "standby" })
         safeSendJson(server, { type: "ready", mode: "standby" })
-        const freshRing = await this.loadFreshPendingRing()
+        const [freshRing, freshMailbox] = await Promise.all([
+          this.loadFreshPendingRing(),
+          this.loadFreshPendingMailboxVoice()
+        ])
         if (freshRing) {
           // 重連補推時同步傳遞剩餘響鈴時間，避免平板端逾時與伺服器 TTL 脫節。
           const remainingMs = Math.max(
@@ -244,6 +414,19 @@ export class VoiceCallRoom implements DurableObject {
             callId: freshRing.callId,
             reason: freshRing.reason,
             ringTimeoutMs: remainingMs
+          })
+        }
+        if (
+          freshMailbox &&
+          (freshMailbox.householdId === undefined || freshMailbox.householdId === householdId)
+        ) {
+          safeSendJson(server, {
+            type: "mailbox_voice",
+            messageId: freshMailbox.messageId,
+            audioUrl: freshMailbox.audioUrl,
+            senderLabel: freshMailbox.senderLabel,
+            durationMs: freshMailbox.durationMs,
+            sentAt: freshMailbox.sentAt
           })
         }
         return this.createWebSocketResponse(client)
@@ -292,22 +475,46 @@ export class VoiceCallRoom implements DurableObject {
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const text = await decodeWsPayloadText(message)
     if (!text) return
-    let parsed: { type?: string; callId?: string }
+    let parsedRaw: unknown
     try {
-      parsed = JSON.parse(text) as { type?: string; callId?: string }
+      parsedRaw = JSON.parse(text)
     } catch {
       return
     }
-    if (parsed.type === "ping") {
+    if (!isRecord(parsedRaw)) return
+    const type = typeof parsedRaw.type === "string" ? parsedRaw.type : ""
+    const callIdField = typeof parsedRaw.callId === "string" ? parsedRaw.callId : undefined
+    const messageIdField = typeof parsedRaw.messageId === "string" ? parsedRaw.messageId : undefined
+    if (type === "ping") {
       safeSendJson(ws, { type: "pong" })
-    } else if (parsed.type === "decline_call") {
+    } else if (type === "decline_call") {
       const freshRing = await this.loadFreshPendingRing()
-      if (parsed.callId && freshRing && parsed.callId !== freshRing.callId) {
+      if (callIdField && freshRing && callIdField !== freshRing.callId) {
         return
       }
-      const callId = parsed.callId ?? freshRing?.callId ?? ""
+      const callId = callIdField ?? freshRing?.callId ?? ""
       await this.savePendingRing(null)
       this.broadcastStandby({ type: "call_declined", callId })
+    } else if (type === "mailbox_voice_dismiss") {
+      const freshMailbox = await this.loadFreshPendingMailboxVoice()
+      const senderHouseholdId = getAttachedHouseholdId(ws)
+      if (
+        freshMailbox?.householdId !== undefined &&
+        senderHouseholdId !== null &&
+        freshMailbox.householdId !== senderHouseholdId
+      ) {
+        return
+      }
+      // 延遲送達的舊留言收起訊號不可清掉後來新抵達的未讀留言。
+      if (messageIdField && freshMailbox && messageIdField !== freshMailbox.messageId) {
+        return
+      }
+      const messageId = messageIdField ?? freshMailbox?.messageId ?? ""
+      await this.savePendingMailboxVoice(null)
+      this.broadcastStandby(
+        { type: "mailbox_voice_dismissed", messageId },
+        senderHouseholdId ?? freshMailbox?.householdId
+      )
     }
   }
 
@@ -603,4 +810,33 @@ export const triggerHouseholdVoiceRing = async (
   })
   if (!response.ok) return null
   return (await response.json()) as { delivered: number; callId: string }
+}
+
+// 供家人語音信箱通知指定家庭的客廳平板播放 R2 語音；未綁定 VOICE_CALL_ROOM 或格式異常時安全回 null。
+export const triggerHouseholdMailboxVoice = async (
+  env: Env,
+  householdId: number,
+  payload: MailboxVoicePayload
+): Promise<{ delivered: number; messageId: string } | null> => {
+  if (!env.VOICE_CALL_ROOM || !Number.isInteger(householdId) || householdId < 1) return null
+  const id = env.VOICE_CALL_ROOM.idFromName(`household-${householdId}`)
+  const stub = env.VOICE_CALL_ROOM.get(id)
+  const response = await stub.fetch("https://voice-room.internal/internal/mailbox-voice", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      householdId,
+      messageId: payload.messageId,
+      audioUrl: payload.audioUrl,
+      senderLabel: sanitizeMailboxSenderLabel(payload.senderLabel),
+      durationMs: payload.durationMs,
+      sentAt: payload.sentAt
+    })
+  })
+  if (!response.ok) return null
+  const data: unknown = await response.json()
+  if (!isRecord(data) || typeof data.delivered !== "number" || typeof data.messageId !== "string") {
+    return null
+  }
+  return { delivered: data.delivered, messageId: data.messageId }
 }
