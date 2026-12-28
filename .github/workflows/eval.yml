@@ -43,6 +43,7 @@ on:
           - followup_closing
           - scripture
           - proactive
+          - voice_call
       enable_judge:
         description: "Enable Layer 2 LLM-as-a-Judge"
         required: true

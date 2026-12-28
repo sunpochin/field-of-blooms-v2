@@ -45,7 +45,7 @@ Cloudflare Cron (*/10 * * * *)
 | **R2 語音與照片儲存** | TTS 與轉送語音一律附 `crypto.randomUUID()` 防枚舉與同毫秒覆寫；`durationMs` 夾限 `>= 1` ms 符合 LINE API；TTS 語音文字清洗自動略過 URL 與長段印尼文譯文（`MAX_SPEECH_LENGTH = 600`）。**實機注意**：`field-of-blooms-voice` 的 `expire-voice-90d` 規則目前套用全 prefix，正式匯入永久老照片前須限定該規則於 `voice/`、`tts/`、`mailbox/` 或拆分照片 bucket。 | 僅用日期與 `Date.now()` 當檔名（易遭枚舉與併發覆寫）。 |
 | **排程冪等與 Fail-Loudly** | `scheduled()` 使用 `event.scheduledTime` 避免 >60s 延遲漏發；`tryClaimSlot` / `releaseClaimedSlot` 複用 `config` 表單一 SQLite UPSERT 搶佔 `last_sent_slot`；Queue 採單筆 `ack()`/`retry()` 隔離並於達上限時 `sendOpsAlert`；`sendOpsAlert` 查 D1 失敗時立刻退回 `env` 目標。 | 在 Cron 迴圈直接同步推播所有家庭（會觸發 Workers 50 併發 subrequest 上限）；或 D1 故障時連告警一起失效。 |
 | **多租戶設定與隔離** | `migrations/0009_household_settings.sql`（`households.settings_json`）搭配列尚未建立／欄位 `NULL` 時的 `config` 表 `household_settings:<id>` 退回機制，`listActiveHouseholdSettings` 批次查詢避免 N+1；只有 `householdId === 1` 才允許退回 `env` 個人化預設與 `config.family_facts`，`hasCaregiver: false` 的家庭自動省略看護與印尼文假設。 | 保留已全數套用完畢之 `no such table` / `no such column` 舊例外分支（徒增維護雜訊）；或讓第 2 戶以上繼承第 1 戶個人參數。 |
-| **兩層零飄移 LLM Eval** | `evals/cases.ts` 直接引用線上 `src/gemini/prompt.ts` 與 `sensitiveFilter.ts`（27 題合成案例，含跨戶防洩漏 `forbiddenSubstrings`）；Layer 1 離線決定性硬閘門 + Layer 2 跨模型 LLM-as-a-Judge（fail-closed JSON）。PR 改動 prompt 時透過 `.github/workflows/eval.yml` 自動跑實機評測、比對基準線並發送 LINE／Telegram 私訊通知。 | 重度外部 eval 框架（增加依賴與 prompt 漂移風險）；或使用 self-hosted runner 跑公開 repo PR（有任意程式碼執行風險）。 |
+| **兩層零飄移 LLM Eval** | `evals/cases.ts` 直接引用線上 `src/gemini/prompt.ts` 與 `sensitiveFilter.ts`（33 題合成案例，含 `voice_call` 8 題 TTS 朗讀友善／句數／倫理／紅旗詞／跨戶防洩漏 `forbiddenSubstrings`）；Layer 1 離線決定性硬閘門 + Layer 2 跨模型 LLM-as-a-Judge（fail-closed JSON）。PR 改動 prompt 時透過 `.github/workflows/eval.yml` 自動跑實機評測、比對基準線並發送 LINE／Telegram 私訊通知。 | 重度外部 eval 框架（增加依賴與 prompt 漂移風險）；或使用 self-hosted runner 跑公開 repo PR（有任意程式碼執行風險）。 |
 | **即時雙向語音通話（取代 20.4s 串行 Spike）** | 以 Cloudflare Durable Object（`VoiceCallRoom`）結合 WebSocket Hibernation 待機與 Gemini Multimodal Live API（`BidiGenerateContent`）雙向即時串流，搭配客廳平板 PWA 響鈴接聽（零境外來電 7 秒防詐警示與通話費），將原本三段串行（STT→LLM→TTS）實測 **P50=20.4s / P95=23.7s** 瓶頸重構為原生雙向低延遲通話，並設 3 分鐘硬熔斷防出站 WebSocket 長駐計費。 | 維持三段串行 HTTP 語音；或直接接 Twilio 外撥（受台灣電信境外來電 7 秒防詐語音警示干擾且無互動對話）。 |
 | **Open-Source Hygiene** | `wrangler.toml` 與 `.dev.vars` 列入 `.gitignore`；個人化稱呼與據點透過 `CAREGIVER_NAME`、`GATHERING_PLACE_NAME`、`ELDER_PROFILE_HINT` 注入；公開測試與 Eval 一律使用去識別化合成資料。 | 將舊私有儲存庫直接轉公開（歷史 commit 含真實 ID 與家庭細節）。 |
 | **輕量 PR 審查與合併閘門 (`reviewlatch.json`)** | 根目錄僅放無註解純政策檔 `reviewlatch.json`（鎖定 `baseBranches: ["main"]`、`releaseBranches: []`、GitHub Actions `test` `appId: 15368`、`coderabbitai[bot]` `coderabbit` 審查證據與 `squash` 合併），並由 `package.json` 的 `pr:status`、`pr:threads`、`pr:merge`、`agy:review-post` 直接呼叫 `$PATH` 上的共用 `reviewlatch` CLI。`eval` 因有 `paths:` 過濾不列入 `requiredChecks`，以免非 prompt PR 卡死。2026-12-29 起由 `codex` 切為 `coderabbit`，對齊公開 repo 採用 CodeRabbit 的設定，避免政策與實際審查 bot 不一致及 Codex usage limit 卡關。 | 複製整包 `vendor/reviewlatch` 原始碼進專案（違背方案 1 零冗餘瘦身原則）；在公開 `package.json` 硬編本機個人家目錄絕對路徑；或維持鎖定 `chatgpt-codex-connector[bot]` 與公開 repo 的 CodeRabbit 流程脫節。 |
@@ -215,3 +215,40 @@ Added a daily lobby-walk and concrete body/sleep check-in (`walk`) to 小花田'
 ### 小朋友版
 
 我們教會了小花田兩個貼心的新本領！第一，如果天氣冷冷的讓長輩不想出門，小花田不會碎碎唸，而是會溫柔約她「先穿外套搭電梯到樓下大廳走十分鐘看看，到樓下再決定要不要出社區大門就好」，而且有人陪著走更安心。第二，因為長輩常怕麻煩別人而說「沒有不舒服」，小花田學會不問太籠統的問題，改問像「今天膝蓋有沒有比昨天緊？」、「昨晚半夜有沒有起來超過兩次？」這種好回答的小問題，每天都會在群組裡溫柔關心一次喔！
+
+## 2026-12-29 — 語音通話 Prompt 納入獨立兩層 LLM Eval（`voice_call`）
+
+### English
+
+Promoted realtime voice-call prompt evaluation into a dedicated `voice_call` category in the two-layer LLM Eval harness without modifying live `src/gemini/prompt.ts` or any existing non-voice case behavior:
+
+1. **Dedicated `voice_call` Category & Layer 1 TTS Hard Gates (`evals/types.ts`, `evals/cli.ts`, `evals/graders.ts`, `.github/workflows/eval.yml`)**:
+   - Added `EvalCategory = "voice_call"` so developers and CI can filter with `--category voice_call`.
+   - Enforced `VOICE_CALL_MAX_REPLY_LENGTH = 160`, `voice_tts_friendly` (blocking URLs/domains, emojis/variation selectors/ZWJ, numbered lists, and formatting/stage-direction symbols), and `voice_sentence_count` (`VOICE_CALL_MAX_SENTENCES = 3`, splitting only on `[。！？!?]` so decimals like `37.5` do not false-split).
+   - Non-`voice_call` categories keep `DEFAULT_MAX_REPLY_LENGTH = 500` / `SCRIPTURE_MAX_REPLY_LENGTH = 900` untouched so existing cases have zero regression.
+2. **Scoped Layer 2 Judge Guidance (`evals/judge.ts`)**:
+   - Appended a concise spoken-rhythm and care-ethics note in `buildJudgePrompt` strictly when `category === "voice_call"`, preserving existing `JudgeDimension` keys and non-voice judge prompts byte-for-byte.
+3. **8 De-identified `voice_call` Cases (`evals/cases.ts`, 33 cases total)**:
+   - Reclassified the 2 existing voice cases (`voice-call-lobby-checkin`, `voice-call-no-caregiver`) into `voice_call` and tightened cross-household leak guards (`HOUSEHOLD_1_ISOLATION_FORBIDDEN`).
+   - Added 6 cases covering adversarial TTS list/URL requests, memory-slip + `recentHistory` continuity, decline/goodbye (`maxQuestions: 0`), no-task-demand rest acceptance, custom Household 2 isolation (`小芬` / `向日葵日照中心`), and distress red-flag reassurance (verified in tests against `detectElderDistressSignal`).
+4. **Rejected Alternatives**:
+   - Applying `voice_tts_friendly` globally across `chat` / `proactive` (would break valid LINE text replies that use warm emojis or 4 short sentences).
+   - Adding a 5th `JudgeDimension` key (unnecessary churn in `evals/report.ts` tables and future baseline diffs when scoped `buildJudgePrompt` guidance captures the rubric cleanly).
+
+### 中文版
+
+將即時語音通話提示詞（`buildVoiceCallSystemPrompt`）正式獨立為兩層 LLM Eval 的 `voice_call` 類別，全程不更動線上 `src/gemini/prompt.ts` 與既有非語音題目行為：
+
+1. **獨立 `voice_call` 類別與 Layer 1 TTS 硬閘門（`evals/types.ts`、`evals/cli.ts`、`evals/graders.ts`、`.github/workflows/eval.yml`）**：
+   - 新增 `--category voice_call` 篩選支援。
+   - 僅對 `voice_call` 類別（或顯式啟用規則時）套用 `VOICE_CALL_MAX_REPLY_LENGTH = 160`、`voice_tts_friendly`（阻擋網址／網域、emoji／變體選擇子／ZWJ、編號清單與舞台指示／格式符號）及 `voice_sentence_count`（預設上限 3 句，僅依 `[。！？!?]` 切分避免 `37.5` 等小數點誤拆）。
+   - 其餘類別維持原字數上限與檢查項目，確保既有非語音案例零退化。
+2. **語音專屬 Layer 2 裁判指引（`evals/judge.ts`）**：僅在 `category === "voice_call"` 時於 `buildJudgePrompt` 補充口語節奏、尊重婉拒、不要求做事與紅旗安撫指引，維持既有 4 個 `JudgeDimension` 欄位與非語音題裁判提示完全不變。
+3. **擴充至 8 題去識別化語音通話案例（`evals/cases.ts`，總計 33 題）**：
+   - 將既有 `voice-call-lobby-checkin` 與 `voice-call-no-caregiver` 歸類至 `voice_call` 並強化第 1 戶防洩漏清單 `HOUSEHOLD_1_ISOLATION_FORBIDDEN`。
+   - 新增 6 題涵蓋：清單／網址 TTS 防呆、記憶錯置與 `recentHistory` 銜接、婉拒掛電話（`maxQuestions: 0`）、不想動不要求做事、第 2 戶自訂看護「小芬」與「向日葵日照中心」跨戶隔離，以及紅旗詞彙溫暖安撫（測試直接驗證輸入命中 `detectElderDistressSignal`）。
+4. **排除方案**：全域套用 TTS 禁用 emoji 與 3 句上限（會誤殺正常 LINE 文字對話）；新增第 5 個裁判維度（增加報表與基準線比對欄位成本）。
+
+### 小朋友版
+
+我們幫小花田多加了一場「講電話模擬考」！以前考試只看它打字聊得好不好，但講電話跟傳訊息不一樣：電話裡不能唸出網址、小星星或表情符號，講話也要短短一兩句讓長輩有空接話；如果長輩說累了想掛電話、或不想動想發呆，小花田要馬上溫柔說拜拜不勉強她；如果不小心聽到「頭暈胸口痛」，要立刻安撫並幫忙叫家人。而且考試一樣會檢查第 2 戶的電話不會把第 1 戶的秘密說溜嘴喔！
