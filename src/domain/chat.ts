@@ -94,7 +94,9 @@ export const loadHouseholdPersonaOptions = async (
     caregiverName: s.caregiverName ?? (isDefault ? env.CAREGIVER_NAME : undefined),
     gatheringPlaceName: s.gatheringPlaceName ?? (isDefault ? env.GATHERING_PLACE_NAME : undefined),
     elderProfileHint: s.elderProfileHint ?? (isDefault ? env.ELDER_PROFILE_HINT : undefined),
-    hasCaregiver: s.hasCaregiver
+    hasCaregiver: s.hasCaregiver,
+    // 僅在該戶有設定避開主題時帶入，避免空陣列改變既有 prompt 結構。
+    ...(s.avoidTopics.length > 0 ? { avoidTopics: s.avoidTopics } : {})
   }
 }
 

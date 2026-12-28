@@ -588,4 +588,22 @@ describe("multi-tenant persona isolation & hasCaregiver: false", () => {
     expect(duolingoPrompt).not.toContain("學印尼文")
     expect(duolingoPrompt).not.toContain("外籍照護人員幫助")
   })
+
+  it("injects avoidTopics into the prompt only for the household that configured them", async () => {
+    await repo.setHouseholdSettings(asD1(fake), 2, {
+      avoidTopics: ["股票虧損", "賣房子"]
+    })
+    vi.mocked(gemini.callGemini).mockResolvedValue("今天天氣很舒服喔 🌼")
+
+    await generateMomReply(baseEnv, asD1(fake), { mode: "chat", momText: "午安", householdId: 1 })
+    const hh1Prompt = vi.mocked(gemini.callGemini).mock.calls[0]![0]
+    expect(hh1Prompt).not.toContain("這戶家庭希望避開的敏感主題")
+    expect(hh1Prompt).not.toContain("股票虧損")
+
+    await generateMomReply(baseEnv, asD1(fake), { mode: "chat", momText: "午安", householdId: 2 })
+    const hh2Prompt = vi.mocked(gemini.callGemini).mock.calls[1]![0]
+    expect(hh2Prompt).toContain("這戶家庭希望避開的敏感主題")
+    expect(hh2Prompt).toContain("- 股票虧損")
+    expect(hh2Prompt).toContain("- 賣房子")
+  })
 })

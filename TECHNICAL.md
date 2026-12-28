@@ -12,7 +12,7 @@
 LINE Messaging Webhook (/webhook/line)
   ├─> HMAC-SHA256 驗簽 + 綁定家庭群組（防跨群劫持）
   ├─> 身分解析 (D1 members → 預設家庭 env fallback)
-  ├─> Admin 白名單指令 (狀態 / 立即出題 / 跳過今天 / 暫停恢復 / 綁定此群組 / 出題時間 / 統計匯出)
+  ├─> Admin 白名單指令 (狀態 / 設定與功能開關 / 避開主題 / 立即出題 / 跳過今天 / 暫停恢復 / 綁定此群組 / 出題時間 / 打電話 / 統計匯出)
   ├─> 家人語音信箱 (1-on-1 私聊轉交長輩；群組內自然對話不回音)
   └─> 長輩互動 (dailyFlow + stateMachine + sensitiveFilter + distress red-flag)
         ├─> Gemini Flash (聊天 / 逐字稿 / 佛道經典 / 日間關心) & OpenAI (經文備援)
@@ -215,3 +215,45 @@ Added a daily lobby-walk and concrete body/sleep check-in (`walk`) to 小花田'
 ### 小朋友版
 
 我們教會了小花田兩個貼心的新本領！第一，如果天氣冷冷的讓長輩不想出門，小花田不會碎碎唸，而是會溫柔約她「先穿外套搭電梯到樓下大廳走十分鐘看看，到樓下再決定要不要出社區大門就好」，而且有人陪著走更安心。第二，因為長輩常怕麻煩別人而說「沒有不舒服」，小花田學會不問太籠統的問題，改問像「今天膝蓋有沒有比昨天緊？」、「昨晚半夜有沒有起來超過兩次？」這種好回答的小問題，每天都會在群組裡溫柔關心一次喔！
+
+## 2026-12-29 — LINE Admin 自助管理各戶功能開關與敏感避開主題（#7）
+
+### English
+
+Extended the LINE admin whitelist command surface (`src/domain/adminCommands.ts`) and per-household JSON persistence (`src/db/repo.ts`) so each household's caregivers can self-serve feature flags and sensitive `avoidTopics` without touching D1 directly or deploying code (zero schema migrations required; reuses `households.settings_json` with Option A `config` fallback):
+
+1. **Sparse Merge & Avoid-Topic Helpers (`src/db/repo.ts`)**:
+   - Added `avoidTopics: string[]` to `ResolvedHouseholdSettings` (defaults to `[]` for all households) with `normalizeAvoidTopic` (strips ASCII control chars/newlines and collapses whitespace), `MAX_AVOID_TOPIC_LENGTH = 24` (measured by Unicode code points), deduplication, and `MAX_AVOID_TOPICS = 20`.
+   - Extracted `readRawHouseholdSettings` so `getHouseholdSettings`, `updateHouseholdSettings`, `addHouseholdAvoidTopic`, and `removeHouseholdAvoidTopic` share the exact `households.settings_json` → `config` fallback path and seamlessly migrate Option A records into `settings_json` on write.
+   - `updateHouseholdSettings` merges sparse patches into the *raw stored* object rather than resolved defaults, preventing accidental freezing of `env`/default fields while preserving unrelated settings like `caregiverName` or `gatheringWeekdays`.
+2. **Self-Service Whitelist Commands (`src/domain/adminCommands.ts`)**:
+   - Added `設定` (read-only household summary of pause state, daytime hours/flags, wisdom traditions, gathering reminder/weekdays, caregiver flag, and avoid topics), `開啟/關閉 <功能>` (supports `Duolingo`, `經文`, `古蘭經`, `聖經`, `經典`/`佛經`/`心經`, `據點提醒`, `吃飯關心`, `散步關心`, `日間關心`, `看護設定`), and `避開主題` / `新增避開 <主題>` / `移除避開 <主題>`.
+   - Safety & UX guards: unknown toggle targets return `null` so casual messages like `關閉 電視` fall through; `開啟 經文` preserves a curated subset instead of turning on disabled traditions; `開啟 日間關心` from all-off restores that household's conservative default (so household `2+` never unexpectedly opts into Duolingo or specific religions); enabling `據點提醒` with empty `gatheringWeekdays` or daytime items with empty `daytimeCheckInHours` emits an explicit reminder instead of failing silently; help text recommends managing avoid topics in 1-on-1 DM.
+3. **Zero-Drift Prompt Enforcement (`src/domain/chat.ts`, `src/gemini/prompt.ts`)**:
+   - Forwarded non-empty `avoidTopics` via `loadHouseholdPersonaOptions` into `renderPersona` (covering chat, follow-up, closing, check-ins, scriptures, and voice call prompts). When `avoidTopics` is empty, rendered prompts remain byte-for-byte identical.
+4. **Rejected Alternatives**:
+   - Adding a new D1 column or table for `avoid_topics` (unnecessary remote migration when `settings_json` already isolates per-household JSON settings).
+   - Storing `avoidTopics` without wiring `renderPersona` (would silently mislead caregivers into thinking saved topics are avoided).
+   - Using D1 `json_set` SQL patching (couples poorly to `NULL` columns and the Option A `config` fallback; single-admin per household writes have negligible contention).
+   - Restricting `設定`/`避開主題` strictly to DM only (matching existing admin commands keeps group administration usable while the help footer recommends DM for privacy).
+
+### 中文版
+
+擴充 LINE 管理員白名單指令（`src/domain/adminCommands.ts`）與分戶設定持久化（`src/db/repo.ts`），讓各戶照護者可直接自助查看並切換功能開關、管理敏感「避開主題」，無須修改 D1 或新增 schema migration（沿用既有 `households.settings_json` 與 `config` fallback）：
+
+1. **局部合併與避開主題驗證（`src/db/repo.ts`）**：
+   - 在 `ResolvedHouseholdSettings` 新增 `avoidTopics: string[]`（各戶預設 `[]`），以 `normalizeAvoidTopic` 清除控制字元／換行並折疊空白，限制單項 **24 字（Unicode code point）**、自動去重、上限 **20 項**。
+   - 抽出 `readRawHouseholdSettings` 共用讀取流程，讓 `updateHouseholdSettings`、`addHouseholdAvoidTopic`、`removeHouseholdAvoidTopic` 皆沿用 `settings_json` → `config` 退回並在寫回成功後清理舊 key；局部更新僅合併「原始已儲存」設定而非展開預設值，避免覆蓋 `caregiverName` 等其他欄位或固化 `env` 預設。
+2. **自助管理指令（`src/domain/adminCommands.ts`）**：
+   - 新增 `設定`、`開啟/關閉 <功能>`（涵蓋 `Duolingo`、`經文`、`古蘭經`、`聖經`、`經典`/`佛經`/`心經`、`據點提醒`、`吃飯關心`、`散步關心`、`日間關心`、`看護設定`）與 `避開主題`／`新增避開 <主題>`／`移除避開 <主題>`，同步更新 `HELP_TEXT`。
+   - 嚴格多租戶隔離（所有操作皆綁定該管理員的 `householdId`）；未知切換對象回傳 `null` 不誤攔日常對話；`開啟 經文` 保留原本宗教子集；`開啟 日間關心` 退回該戶預設以免第 2 戶誤開不適用項目；缺少 `gatheringWeekdays` 或 `daytimeCheckInHours` 時主動提醒避免無聲失效，並於提示文字建議私訊 bot 設定避開主題。
+3. **零飄移提示詞連動（`src/domain/chat.ts`、`src/gemini/prompt.ts`）**：
+   - 透過 `loadHouseholdPersonaOptions` 將非空 `avoidTopics` 注入 `renderPersona`（同時涵蓋聊天、經文、日間關心與即時語音通話）；清單為空時 prompt 逐位元不變。
+4. **排除方案**：
+   - 另建新資料表或欄位（既有 `settings_json` 已完整支援分戶隔離，無須遠端 migration）。
+   - 只存 DB 不接提示詞（會讓照護者誤以為已生效，違反絕不無聲失敗原則）。
+   - 使用 D1 `json_set` 原地更新（與 `NULL` 欄位及 `config` fallback 耦合過高，且單戶管理員寫入低競爭）。
+
+### 小朋友版
+
+以前如果想幫某一戶長輩關掉某個提醒，或是希望小花田不要主動聊到某個讓長輩難過的主題，都必須請工程師進後台改設定。現在管理員只要在 LINE 上傳「設定」，就能像打開家裡的電燈開關一樣，一眼看到哪些關心有開、哪些關著，還可以傳「關閉 Duolingo」或「新增避開 股票」立刻調整，而且每一戶都有自己獨立的小本本，改了自己家絕對不會動到別人家；如果沒有特別設定避開主題，小花田原本說話的方式也完全不變喔！
