@@ -10,7 +10,7 @@ import { formatParticipationStatsLine, formatWeeklyDigestMarkdown } from "./part
 import { triggerHouseholdVoiceRing } from "../voice/voiceCallRoom"
 
 const HELP_TEXT =
-  "可用指令：狀態｜設定｜開啟/關閉 <功能>｜避開主題｜新增避開 <主題>｜移除避開 <主題>｜立即出題｜跳過今天｜暫停｜恢復｜綁定此群組｜出題時間 HH｜打電話｜最近7天｜最近30天｜週摘要匯出"
+  "可用指令：狀態｜設定｜開啟/關閉 <功能>｜避開主題／新增避開／移除避開（請私訊）｜立即出題｜跳過今天｜暫停｜恢復｜綁定此群組｜出題時間 HH｜打電話｜最近7天｜最近30天｜週摘要匯出"
 
 const WISDOM_LABELS: Record<repo.WisdomTradition, string> = {
   quran: "古蘭經",
@@ -55,7 +55,8 @@ const getEnabledDaytimeLabels = (s: repo.ResolvedHouseholdSettings): string[] =>
 const formatSettingsSummary = (
   householdId: number,
   s: repo.ResolvedHouseholdSettings,
-  paused: boolean
+  paused: boolean,
+  isGroup: boolean
 ): string => {
   const daytimeLabels = getEnabledDaytimeLabels(s)
   const daytimeHours =
@@ -77,8 +78,12 @@ const formatSettingsSummary = (
       : "開啟"
     : "關閉"
 
-  const topicsStatus =
-    s.avoidTopics.length === 0
+  // 家庭群組內有長輩同在，避免直接列出敏感避開主題文字影響長輩心情。
+  const topicsStatus = isGroup
+    ? s.avoidTopics.length === 0
+      ? "無（請私訊小花田管理）"
+      : `已設定 ${s.avoidTopics.length} 項（為保護長輩感受，請私訊小花田查看或修改）`
+    : s.avoidTopics.length === 0
       ? "無"
       : `${s.avoidTopics.join("、")}（共 ${s.avoidTopics.length}/${repo.MAX_AVOID_TOPICS} 項）`
 
@@ -95,7 +100,9 @@ const formatSettingsSummary = (
     `・避開主題：${topicsStatus}`,
     "",
     "切換指令：開啟/關閉 <功能>（經文、古蘭經、聖經、經典、Duolingo、據點提醒、吃飯關心、散步關心、日間關心、看護設定）",
-    "避開管理：避開主題｜新增避開 <主題>｜移除避開 <主題>（建議私訊設定）"
+    isGroup
+      ? "避開管理：請改用 1 對 1 私訊小花田設定避開主題"
+      : "避開管理：避開主題｜新增避開 <主題>｜移除避開 <主題>（建議私訊設定）"
   ].join("\n")
 }
 
@@ -211,11 +218,19 @@ const handleToggleCommand = async (
   return `已開啟「日間關心」（目前啟用：${getEnabledDaytimeLabels(updated).join("、")}）${daytimeHoursHint(updated)}`
 }
 
+const AVOID_TOPIC_COMMAND_PATTERN = /^(避開主題|新增避開(?:\s+.+)?|移除避開(?:\s+.+)?)$/s
+
 const handleAvoidTopicCommand = async (
   db: D1Database,
   householdId: number,
-  trimmed: string
+  trimmed: string,
+  isGroup: boolean
 ): Promise<string | null> => {
+  if (!AVOID_TOPIC_COMMAND_PATTERN.test(trimmed)) return null
+  // 避開主題清單屬於照護隱私，嚴禁在家庭群組查詢、回顯或修改，以免長輩看到刻意避談的字眼。
+  if (isGroup) {
+    return "為避免在群組中直接顯示敏感主題影響長輩心情，請改用 1 對 1 私訊小花田管理避開主題喔。"
+  }
   if (trimmed === "避開主題") {
     const settings = await repo.getHouseholdSettings(db, householdId)
     if (settings.avoidTopics.length === 0) {
@@ -289,6 +304,7 @@ export const handleAdminCommand = async (
   if (!options.canAdmin && !isAdmin(env, channel, senderId)) return null
 
   const householdId = options.householdId ?? repo.DEFAULT_HOUSEHOLD_ID
+  const isGroup = Boolean(options.lineGroupId)
 
   const trimmed = text.trim()
 
@@ -304,7 +320,7 @@ export const handleAdminCommand = async (
       repo.getHouseholdSettings(db, householdId),
       repo.isPaused(db, householdId)
     ])
-    return formatSettingsSummary(householdId, settings, paused)
+    return formatSettingsSummary(householdId, settings, paused, isGroup)
   }
 
   const toggleMatch = trimmed.match(/^(開啟|關閉)\s*(.+)$/)
@@ -315,7 +331,7 @@ export const handleAdminCommand = async (
     }
   }
 
-  const avoidReply = await handleAvoidTopicCommand(db, householdId, trimmed)
+  const avoidReply = await handleAvoidTopicCommand(db, householdId, trimmed, isGroup)
   if (avoidReply !== null) return avoidReply
 
   if (trimmed === "立即出題") {

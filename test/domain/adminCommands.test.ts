@@ -308,6 +308,41 @@ describe("handleAdminCommand", () => {
     }
   })
 
+  it("redacts avoidTopics in 設定 and requires 1-on-1 DM for avoid-topic commands in group chats", async () => {
+    await repo.setHouseholdSettings(asD1(fake), 1, {
+      avoidTopics: ["股市", "醫院"]
+    })
+    const groupOpts = { householdId: 1, canAdmin: true, lineGroupId: "GROUP_1" }
+
+    const groupSettings = await handleAdminCommand(
+      baseEnv,
+      asD1(fake),
+      "line",
+      "SON_LINE",
+      "設定",
+      groupOpts
+    )
+    expect(groupSettings).toContain("已設定 2 項")
+    expect(groupSettings).toContain("請私訊小花田")
+    expect(groupSettings).not.toContain("股市")
+    expect(groupSettings).not.toContain("醫院")
+
+    for (const cmd of ["避開主題", "新增避開 房價", "移除避開 股市"]) {
+      const reply = await handleAdminCommand(
+        baseEnv,
+        asD1(fake),
+        "line",
+        "SON_LINE",
+        cmd,
+        groupOpts
+      )
+      expect(reply).toContain("1 對 1 私訊")
+      expect(reply).not.toContain("股市")
+      expect(reply).not.toContain("房價")
+    }
+    expect((await repo.getHouseholdSettings(asD1(fake), 1)).avoidTopics).toEqual(["股市", "醫院"])
+  })
+
   it("立即出題 pushes the question silently (empty reply, no bureaucratic ack)", async () => {
     fake.addPrompt({ text_zh: "今天的題目" })
     vi.setSystemTime(new Date("2026-07-06T02:00:00Z"))
