@@ -45,7 +45,7 @@ Cron (*/10 * * * *) ─> 依每戶設定分流 dispatcher ─> Cloudflare Queue 
    - **紅旗求救與隱私隔離**：內建 `detectElderDistressSignal`（跌倒、胸痛、喘不過氣等關鍵訊號即時私訊照護者）；系統告警、每週摘要與語音備份嚴格隔離於照護者私訊，絕不貼進長輩群組；R2 語音 key 全數加入 `crypto.randomUUID()` 防枚舉並設 90 天生命週期。
 2. **從 20.4s 串行瓶頸演進至即時雙向語音通話（Data-Driven Spike → Realtime Voice Call）**
    - 早期曾於 production 實測客廳音箱三段串行管線（STT→LLM→TTS，`n=10`）：端對端延遲 **P50=20.4s / P95=23.7s**（TTS 10.5s ＞ Chat 7.2s ＞ STT 2.5s，TTS timeout 1/10），因此果斷擱置並清理串行 spike 程式碼（見 #9）。
-   - 現已以 **`VoiceCallRoom` Durable Object（WebSocket Hibernation 待機，$0 記憶體駐留）+ Gemini Multimodal Live API（`BidiGenerateContent`, `Leda` 原生語音）** 取代串行瓶頸（#14），搭配客廳平板 `/call` 響鈴 PWA（免境外來電 7 秒防詐警示與通話費）：支援 16kHz 收音 / 24kHz 排程播放、插話 **Barge-in（`interrupted`）** 立即清佇列、TTFA 延遲遙測、紅旗詞即時私訊照護者、**3 分鐘硬熔斷＋60 秒無聲逾時**，以及 fail-closed `VOICE_CALL_TOKEN`（第 2 戶以上強制 HMAC 衍生密碼）。
+   - 現已以 **`VoiceCallRoom` Durable Object（WebSocket Hibernation 待機，$0 記憶體駐留）+ Gemini Multimodal Live API（`BidiGenerateContent`, `Leda` 原生語音）** 取代串行瓶頸（#14），搭配客廳平板 `/call` 響鈴 PWA（免境外來電 7 秒防詐警示與通話費）：支援 16kHz 收音 / 24kHz 排程播放、插話 **Barge-in（`interrupted`）** 立即清佇列、TTFA 延遲遙測、紅旗詞即時私訊照護者、**3 分鐘硬熔斷＋60 秒無活動（inactivity）逾時**，以及 fail-closed `VOICE_CALL_TOKEN`（第 2 戶以上強制 HMAC 衍生密碼）。
    - 來電採純 Web Audio 合成的**經典電話雙音連續鈴聲**（#15：`440+480Hz` 疊加 `880+960Hz` 泛音與 `18Hz` 振鈴調變，每 3 秒雙響循環），伺服器 `PENDING_RING_TTL_MS` 與前端同步最長響鈴 **90 秒**，接聽或拒接即刻切斷振盪器並支援 3 循環連續預覽。
 3. **零飄移兩層 LLM Eval 與自動化回歸門禁（Zero-Drift Two-Tier LLM Eval）**
    - `evals/cases.ts` 直接匯入線上 `src/gemini/prompt.ts` 與 `src/privacy/sensitiveFilter.ts`（杜絕測試與線上提示詞飄移），涵蓋 **27 題去識別化合成案例**（含多租戶跨戶防洩漏 `forbiddenSubstrings`、大廳散步關心與即時語音通話情境）。
