@@ -185,6 +185,47 @@ Built an end-to-end real-time bidirectional voice call subsystem (`VoiceCallRoom
 
 以前小花田寄語音信給媽媽，如果媽媽沒打開手機就聽不到；現在我們在客廳放了一台專屬平板，像一台真的綠色電話機！平常它安靜省電地在桌邊等，時間到或家人傳「打電話」時，就會像家裡的傳統電話一樣「鈴鈴鈴— 鈴鈴鈴—」響個不停（最多會響 90 秒，讓媽媽慢慢走過來不用趕），媽媽只要按一下大大的綠色「接聽小花田」，鈴聲會馬上停下來並接通聊天，就算講到一半插話小花田也會馬上停下來聽她說；萬一聽到她說跌倒或不舒服，還會立刻偷偷私訊通知家人，而且講滿 3 分鐘會自動提醒掛斷休息喔！
 
+## 2026-12-29 — 語音通話體驗、參與回報與 Fail-Loudly 告警強化（#1 + #2 + #8）
+
+### English
+
+Upgraded the living-room tablet voice call workflow with proactive elder calling, caregiver status visibility, privacy-safe participation reporting, and Fail-Loudly stability alerts—with zero D1 schema migrations:
+
+1. **Proactive Calling & Hibernation-Safe Heartbeat (`src/routes/voiceCallPage.ts`, `src/voice/voiceCallRoom.ts`, `src/domain/adminCommands.ts`)**:
+   - Upgraded the standby CTA button to a high-contrast extra-large `想跟小花田聊天 📞` button reusing the authenticated `/call/ws?mode=call` path, with accessible `:focus-visible`, `touch-action: manipulation`, and responsive `text-wrap`.
+   - Separated lightweight `heartbeat` messages (on connect, visibility resume throttled to 60s, and every 5 min) from the 30s `ping`/`pong` keepalive because Cloudflare's `setWebSocketAutoResponse` intercepts `ping` at the edge without waking the Durable Object.
+   - Persisted `lastHeartbeatAt` in DO storage (guarded by `lastHeartbeatVersion` against stale reads) and exposed it via `GET /internal/status` + `getHouseholdVoiceStatus`, surfaced in the admin `狀態` command in Taipei time (`YYYY-MM-DD HH:mm`).
+2. **Caregiver Participation Notice & Weekly Digest (`src/voice/voiceCallRoom.ts`, `src/db/repo.ts`, `src/domain/participationSummary.ts`, `src/scheduled/weeklyDigest.ts`)**:
+   - On ended connected calls (hangup/timeout/drop) or 90-second unanswered rings (backed by DO `storage.setAlarm` + `alarm()`, plus lazy-expiry fallback with atomic `callId` claim), privately notifies caregivers via `getCaregiverLineTargetIds` with metadata only (duration, turns, end reason, or unanswered notice)—never transcripts or cognitive inferences.
+   - Reused the existing `config` table (`voice_call_stats:<householdId>:<YYYY-MM-DD>`) with atomic SQLite `json_object`/`json_extract` upserts and bounded prefix range queries (safe against `1` vs `10` because `:` ASCII 58 > `'9'` ASCII 57), aggregating answered/missed calls and total duration into `adminCommands` and Sunday `weeklyDigest`.
+3. **Fail-Loudly Ops Alerts (`src/voice/voiceCallRoom.ts`, `src/scheduled/daytimeCheckIn.ts`, `src/domain/adminCommands.ts`)**:
+   - Fires `sendOpsAlert` on missing `GEMINI_API_KEY`, bridge initialization errors, Gemini setup send failures, Gemini WebSocket `error` / pre-ready `close` / pre-ready timeout (deduplicated once per session via `opsAlerted`), broken standby broadcast (`standbyCount > 0 && delivered === 0`), and ring trigger failures in `daytimeCheckIn` (`delivered === 0` or error) and admin `打電話`.
+4. **Rejected Alternatives**:
+   - Updating `lastHeartbeatAt` inside `ping` only (silently broken in production due to edge auto-response).
+   - Adding a new D1 table/migration for voice call stats when atomic per-household/date JSON counters in `config` suffice with zero migration risk.
+   - Sending `sendOpsAlert` inside `POST /internal/ring` whenever `standbyCount === 0` (would double-notify the caregiver during manual `打電話` commands that already reply directly).
+
+### 中文版
+
+在不新增 D1 schema migration 的前提下，一次完成客廳平板語音通話的主動撥打體驗、在線狀態回報、照護者參與通知與 Fail-Loudly 告警：
+
+1. **主動撥打大按鈕與 Hibernation 安全心跳（`src/routes/voiceCallPage.ts`、`src/voice/voiceCallRoom.ts`、`src/domain/adminCommands.ts`）**：
+   - 將待機畫面主按鈕升級為高對比超大按鈕「想跟小花田聊天 📞」，沿用 `/call/ws?mode=call` 驗證流程，並強化鍵盤 `:focus-visible`、觸控回饋與文字換行排版。
+   - **刻意區分 `ping` 與 `heartbeat`**：因為 Cloudflare `setWebSocketAutoResponse` 會在邊緣直接回覆 `ping` 而不會喚醒 Durable Object，`heartbeat`（連線時、頁面恢復且距上次 >= 60 秒、每 5 分鐘一次）才會真正喚醒 `webSocketMessage` 寫入 `lastHeartbeatAt` 至 DO storage，並透過 `GET /internal/status` 與 `getHouseholdVoiceStatus` 在 `狀態` 指令回報台北時間的在線／離線狀態。
+2. **通話參與回報與週摘要整合（`src/voice/voiceCallRoom.ts`、`src/db/repo.ts`、`src/domain/participationSummary.ts`、`src/scheduled/weeklyDigest.ts`）**：
+   - 已接通通話結束（掛斷／超時／斷線）或響鈴 90 秒未接聽（透過 DO `storage.setAlarm` 與 `alarm()` 定時喚醒，並搭配 `loadFreshPendingRing` 原子認領作為防漏保底），會自動私訊該戶照護者簡短參與回報（時長、輪數、結束方式或未接聽），嚴禁夾帶任何對話原文或認知推論。
+   - 複用既有 `config` 表儲存 `voice_call_stats:<householdId>:<YYYY-MM-DD>`，以單一 SQLite `json_object`/`json_extract` UPSERT 原子累加並以嚴格前綴區間查詢（利用 `:` ASCII 58 大於數字避免第 1 戶誤撈第 10 戶），同步呈現在 `最近7天`、`最近30天`、`週摘要匯出` 與週日 `weeklyDigest`。
+3. **Fail-Loudly 營運告警（`src/voice/voiceCallRoom.ts`、`src/scheduled/daytimeCheckIn.ts`、`src/domain/adminCommands.ts`）**：
+   - 當缺 `GEMINI_API_KEY`、橋接初始化失敗、setup 送出失敗、Gemini WS `error` 或尚未 `setupComplete` 即 `close`／逾時（每通以 `opsAlerted` 去重僅告警一次）、有待機連線卻廣播送出 0 則，以及 `daytimeCheckIn` 散步響鈴未送達／失敗或管理員 `打電話` 呼叫異常時，立即呼叫 `sendOpsAlert`。
+4. **排除方案**：
+   - 僅靠 `ping` 更新心跳（在 Hibernation 邊緣自動回覆下永遠不會觸發）。
+   - 為語音通話統計新增 D1 migration 與資料表（既有 `config` 表即可安全原子累加）。
+   - 在 `POST /internal/ring` 對 `standbyCount === 0` 直接發告警（管理員手動 `打電話` 已直接回覆離線狀態，避免重複通知洗版）。
+
+### 小朋友版
+
+這次我們幫客廳的小花田電話裝上了三個超實用的新功能！第一，待機畫面多了一顆又大又清楚的綠色按鈕「想跟小花田聊天 📞」，長輩想講話隨時一按就能打給小花田，而且平板會定時偷偷舉手跟系統報平安，家人傳「狀態」就能立刻知道平板有沒有乖乖開著、最後一次報平安是幾點。第二，每次講完電話或響了 90 秒沒人接，小花田會自動私訊告訴家人「今天聊了幾分鐘、幾輪」或「剛剛未接聽」，每個星期天的成績單也會一起算進去，而且絕對不會偷抄媽媽講了什麼話。第三，萬一電話線或 AI 真的出狀況壞掉了，小花田會馬上拉響警報通知家人來檢查，不會安靜裝沒事！
+
 ## 2026-12-26 — 每日樓下大廳散步與具體是非題照護關心
 
 ### English

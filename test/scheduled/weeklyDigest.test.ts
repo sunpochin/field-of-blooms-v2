@@ -36,12 +36,23 @@ describe("sendWeeklyDigest — 只呈現參與率，不做認知推論（PLAN.md
     const sessionId = await repo.createSession(asD1(fake), "2026-07-05", prompt.id)
     await repo.recordAnswer(asD1(fake), sessionId, "line", "voice", 20)
     await repo.updateSessionState(asD1(fake), sessionId, "DONE")
+    await repo.recordVoiceCallStats(asD1(fake), 1, "2026-07-05", {
+      answeredCalls: 2,
+      missedCalls: 1,
+      durationSec: 185,
+      turns: 8
+    })
 
     await sendWeeklyDigest(baseEnv, asD1(fake))
 
     expect(lineClient.pushText).toHaveBeenCalledWith(
       "SON_LINE",
       expect.stringContaining("完成 1/1 天"),
+      "line-token"
+    )
+    expect(lineClient.pushText).toHaveBeenCalledWith(
+      "SON_LINE",
+      expect.stringContaining("語音電話：接聽 2 通（共 3 分 5 秒），未接 1 通"),
       "line-token"
     )
   })

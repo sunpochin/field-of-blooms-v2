@@ -53,10 +53,14 @@ describe("voiceCallRoute", () => {
     expect(res.headers.get("Referrer-Policy")).toBe("no-referrer")
     const html = await res.text()
     expect(html).toContain("小花田待命中")
+    expect(html).toContain("想跟小花田聊天 📞")
+    expect(html).toContain("btn-callout")
     expect(html).toContain("接聽小花田")
-    // 確認連續傳統電話鈴聲與 90 秒自動逾時邏輯完整存在，且內聯 script 語法可正確編譯。
+    // 確認連續傳統電話鈴聲、90 秒自動逾時與獨立心跳邏輯完整存在，且內聯 script 語法可正確編譯。
     expect(html).toContain("RING_CYCLE_MS")
     expect(html).toContain("DEFAULT_RING_TIMEOUT_MS")
+    expect(html).toContain("HEARTBEAT_INTERVAL_MS")
+    expect(html).toContain("sendStandbyHeartbeat")
     expect(html).toContain("playPhoneRingCycle")
     expect(html).toContain("stopRingtone")
     expect(html).toContain("toggleRingtonePreview")

@@ -1,9 +1,10 @@
 // 檔案用途：排程在白天時段輪替發送 Duolingo 學英文關心、跨宗教經典解釋、問候長輩與看護吃什麼，以及樓下大廳散步與具體作息關心。
 // 所在層：src/scheduled；由 Queue consumer 觸發，透過 LINE 送達家庭群組。
-// 主要關聯：src/domain/chat.ts、src/domain/dailyFlow.ts (pushToMom)、src/db/repo.ts。
+// 主要關聯：src/domain/chat.ts、src/domain/dailyFlow.ts (pushToMom)、src/db/repo.ts、src/voice/voiceCallRoom.ts 與 src/ops/alert.ts。
 
 import type { Env } from "../config/env"
 import * as repo from "../db/repo"
+import { sendOpsAlert } from "../ops/alert"
 import {
   generateDuolingoCheckIn,
   generateQuranReply,
@@ -151,16 +152,24 @@ export const sendDaytimeCheckIn = async (
     safeLog({ type: "daytime_checkin_post_write_failed", detail })
   }
 
-  if (reminderType === "walk") {
-    // 大廳散步關心推播後順便喚醒客廳平板響鈴；響鈴失敗只記 log，絕不影響已送出的 LINE 推播。
+  if (reminderType === "walk" && env.VOICE_CALL_ROOM) {
+    // 大廳散步關心推播後順便喚醒客廳平板響鈴；未送達或異常時發送告警，但絕不影響已送出的 LINE 推播。
     try {
-      await triggerHouseholdVoiceRing(env, householdId, {
+      const ringResult = await triggerHouseholdVoiceRing(env, householdId, {
         reason: "每日大廳散步與關心來電",
         greetingPrompt:
           "請以小花田的身分用溫暖親切的口語打招呼，提醒她不管天氣如何都可以穿好外套去樓下大廳走 10～15 分鐘再決定要不要出社區大門，並只問一個具體的是非題關心今天膝蓋或昨晚睡眠。"
       })
+      if (!ringResult) {
+        safeLog({ type: "walk_voice_ring_failed", detail: String(householdId) })
+        await sendOpsAlert("大廳散步來電響鈴回應異常，未能喚醒客廳平板", env, householdId)
+      } else if (ringResult.delivered === 0) {
+        safeLog({ type: "walk_voice_ring_undelivered", detail: String(householdId) })
+        await sendOpsAlert("大廳散步來電響鈴未送達（目前沒有在線待機的客廳平板）", env, householdId)
+      }
     } catch {
       safeLog({ type: "walk_voice_ring_failed", detail: String(householdId) })
+      await sendOpsAlert("大廳散步來電響鈴觸發失敗，請檢查語音通話房間狀態", env, householdId)
     }
   }
   safeLog({ type: "daytime_checkin_sent", detail })

@@ -1,13 +1,15 @@
 // 檔案用途：解析與執行照護者／管理員白名單指令（狀態、暫停、出題、群組綁定與參與統計）。
 // 所在層：src/domain；由 LINE webhook 在一般對話分流前呼叫。
-// 主要關聯：src/db/repo.ts、src/domain/dailyFlow.ts 與 src/domain/participationSummary.ts。
+// 主要關聯：src/db/repo.ts、src/domain/dailyFlow.ts、src/domain/participationSummary.ts、src/voice/voiceCallRoom.ts 與 src/ops/alert.ts。
 
 import type { Env } from "../config/env"
 import * as repo from "../db/repo"
+import { sendOpsAlert } from "../ops/alert"
+import { safeLog } from "../privacy/logGuard"
 import { resendToday } from "./dailyFlow"
-import { daysAgoDateStr, todayDateStr } from "./time"
+import { daysAgoDateStr, formatTaipeiDateTime, todayDateStr } from "./time"
 import { formatParticipationStatsLine, formatWeeklyDigestMarkdown } from "./participationSummary"
-import { triggerHouseholdVoiceRing } from "../voice/voiceCallRoom"
+import { getHouseholdVoiceStatus, triggerHouseholdVoiceRing } from "../voice/voiceCallRoom"
 
 const HELP_TEXT =
   "可用指令：狀態｜立即出題｜跳過今天｜暫停｜恢復｜綁定此群組｜出題時間 HH｜打電話｜最近7天｜最近30天｜週摘要匯出"
@@ -30,6 +32,31 @@ const parseHourCommand = (text: string, keyword: string): number | null => {
   return hour >= 0 && hour <= 23 ? hour : null
 }
 
+const formatTabletStatusLine = async (env: Env, householdId: number): Promise<string> => {
+  if (!env.VOICE_CALL_ROOM) return "客廳平板：尚未啟用"
+  try {
+    const status = await getHouseholdVoiceStatus(env, householdId)
+    if (!status) {
+      safeLog({ type: "voice_call_status_failed", detail: String(householdId) })
+      return "客廳平板：狀態查詢失敗 ⚠️（請稍後再試）"
+    }
+    const heartbeat = status.lastHeartbeatAt
+      ? formatTaipeiDateTime(status.lastHeartbeatAt)
+      : "尚無紀錄"
+    if (status.standbyCount > 0) {
+      const callingNote = status.inCall ? "，通話中" : ""
+      return `客廳平板：在線待機中 🟢（最後心跳：${heartbeat}${callingNote}）`
+    }
+    if (status.inCall) {
+      return `客廳平板：通話中 🟢（最後心跳：${heartbeat}）`
+    }
+    return `客廳平板：已離線 🔴（最後心跳：${heartbeat}）`
+  } catch {
+    safeLog({ type: "voice_call_status_failed", detail: String(householdId) })
+    return "客廳平板：狀態查詢失敗 ⚠️（請稍後再試）"
+  }
+}
+
 // 回傳 null 代表「這不是一個 admin 指令」，讓呼叫端 fall through 到一般訊息處理。
 export const handleAdminCommand = async (
   env: Env,
@@ -50,7 +77,11 @@ export const handleAdminCommand = async (
     const session = await repo.getSessionByDate(db, todayDateStr(), householdId)
     const paused = await repo.isPaused(db, householdId)
     const pausedNote = paused ? "（目前暫停中）" : ""
-    return session ? `今天狀態：${session.state}${pausedNote}` : `今天狀態：尚未出題${pausedNote}`
+    const sessionLine = session
+      ? `今天狀態：${session.state}${pausedNote}`
+      : `今天狀態：尚未出題${pausedNote}`
+    const tabletLine = await formatTabletStatusLine(env, householdId)
+    return `${sessionLine}\n${tabletLine}`
   }
 
   if (trimmed === "立即出題") {
@@ -89,10 +120,17 @@ export const handleAdminCommand = async (
           ? `請以小花田的身分打電話給長輩，用溫暖自然、1～2 句口語開場，順勢聊聊這個主題：「${topic}」。`
           : undefined
       })
-      return result && result.delivered > 0
+      if (!result) {
+        safeLog({ type: "voice_call_ring_failed", detail: String(householdId) })
+        await sendOpsAlert("語音來電響鈴觸發異常（Durable Object 回應失敗）", env, householdId)
+        return "呼叫客廳平板時發生暫時性錯誤，請稍後再試"
+      }
+      return result.delivered > 0
         ? "已響鈴呼叫客廳平板，等待長輩接聽 📞"
         : "目前沒有待機連線中的平板，請確認平板已開啟小花田電話頁面"
     } catch {
+      safeLog({ type: "voice_call_ring_failed", detail: String(householdId) })
+      await sendOpsAlert("語音來電響鈴呼叫失敗，請檢查 Durable Object 狀態", env, householdId)
       return "呼叫客廳平板時發生暫時性錯誤，請稍後再試"
     }
   }
