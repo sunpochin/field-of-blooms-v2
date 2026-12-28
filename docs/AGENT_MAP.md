@@ -51,6 +51,7 @@ Cron ─> 排程 dispatcher ─> Cloudflare Queue ─> 據點提醒／日間關�
 - [`src/domain/adminCommands.ts`](../src/domain/adminCommands.ts)：admin 白名單指令與其資料庫操作。
 - [`src/domain/participationSummary.ts`](../src/domain/participationSummary.ts)：週摘要與參與統計的純資料整理。
 - [`src/domain/time.ts`](../src/domain/time.ts)：台北時區的日期、時間與週期判斷。
+- [`src/domain/weatherContext.ts`](../src/domain/weatherContext.ts)：台北時區 24 節氣純天文計算與免 API Key Open-Meteo 台灣天氣概況（短 timeout 靜默退回純節氣，嚴守零提醒語氣）。
 
 ### 外部服務與基礎設施
 

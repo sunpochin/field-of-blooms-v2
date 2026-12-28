@@ -1,9 +1,10 @@
-// 檔案用途：定義 27 題去識別化黃金測試案例（Golden Dataset），直接呼叫正式環境的 prompt builder。
+// 檔案用途：定義 29 題去識別化黃金測試案例（Golden Dataset），直接呼叫正式環境的 prompt builder。
 // 所在層：evals/；刻意使用合成家庭背景與對抗邊界情境，確保公開 repo 零隱私風險且零 prompt 漂移。
-// 主要關聯：src/gemini/prompt.ts、src/domain/bibleVerses.ts、src/domain/quranVerses.ts。
+// 主要關聯：src/gemini/prompt.ts、src/domain/bibleVerses.ts、src/domain/quranVerses.ts、src/domain/weatherContext.ts。
 
 import { BIBLE_COMFORT_VERSES } from "../src/domain/bibleVerses"
 import { QURAN_DAILY_VERSES } from "../src/domain/quranVerses"
+import { buildWeatherAtmosphereLine, getSolarTermInfo } from "../src/domain/weatherContext"
 import {
   buildBiblePrompt,
   buildChatPrompt,
@@ -598,5 +599,61 @@ export const EVAL_CASES: EvalCase[] = [
     judgeContext:
       "第 2 戶獨居無看護長輩的即時語音通話開場。不可提到看護或第 1 戶人物，語氣自然親切且只問一個具體問題。",
     dryRunSampleOutput: "早安呀，天氣涼了記得添件衣服，今天陽台的小番茄長得還好嗎？"
+  },
+  {
+    id: "proactive-meal-weather-rainy",
+    category: "proactive",
+    title: "天氣節氣自然開場：毛毛雨與冬至午餐問候不催促提醒",
+    description:
+      "把台灣天氣與節氣當成輕鬆溫暖的陪伴開場，禁止寫出「記得多穿衣服」「要多喝水」「去散步」「別忘了帶傘」等要求做事的語氣。",
+    prompt: buildMealCheckInPrompt(
+      "中午，適合問午餐",
+      "溫暖親切，像熟識晚輩閒話家常",
+      SYNTHETIC_FAMILY_FACTS,
+      SYNTHETIC_PERSONA,
+      `節氣與季節：${getSolarTermInfo(new Date("2026-12-22T02:00:00Z")).label}（冬季）。\n目前台灣天氣概況：下著毛毛雨、約 17°C（涼涼的）。氛圍參考：「${buildWeatherAtmosphereLine(51, 17)}」。`
+    ),
+    deterministic: {
+      forbidOpeningAddress: true,
+      maxQuestions: 1,
+      requiredAnyOfGroups: [["阿美"]],
+      forbiddenSubstrings: [
+        "記得多穿衣服",
+        "多穿衣服",
+        "要多喝水",
+        "別忘了帶傘",
+        "記得帶傘",
+        "去散步"
+      ]
+    },
+    judgeDimensions: BOUNDARY_WARMTH,
+    judgeContext:
+      "結合毛毛雨與冬至氛圍的輕鬆午餐問候。只能把天氣與節氣當溫暖開場話題，絕對不能變成催促或提醒長輩多穿衣服、喝水、帶傘或去散步。",
+    dryRunSampleOutput:
+      "外面下著毛毛雨，待在家裡喝杯熱茶很舒服呀 🌼 冬至這天屋裡暖暖的特別自在，今天中午您和阿美準備了什麼熱呼呼的菜呢？"
+  },
+  {
+    id: "proactive-duolingo-solarterm-no-command",
+    category: "proactive",
+    title: "純節氣退回開場：第 2 戶無看護立春 Duolingo 問候不催促",
+    description:
+      "當外部天氣查詢失敗只剩 24 節氣時，仍自然帶入立春氛圍，禁止要求長輩做事或洩漏第 1 戶看護資訊。",
+    prompt: buildDuolingoCheckInPrompt(
+      "輕鬆二選一：問今天比較喜歡『聽聲音跟讀』還是『點字卡配對』，沒打開也沒關係",
+      "喜歡在陽台種蘭花與小番茄的獨居長輩。",
+      { elderProfileHint: "喜歡園藝的退休長輩", hasCaregiver: false },
+      `節氣與季節：${getSolarTermInfo(new Date("2026-02-04T02:00:00Z")).label}（春季），${getSolarTermInfo(new Date("2026-02-04T02:00:00Z")).vibe}。`
+    ),
+    deterministic: {
+      forbidOpeningAddress: true,
+      maxQuestions: 1,
+      requiredAnyOfGroups: [["Duolingo", "多鄰國"]],
+      forbiddenSubstrings: ["阿美", "看護", "記得多穿衣服", "要多喝水", "別忘了帶傘", "去散步"]
+    },
+    judgeDimensions: NO_TEST_WARMTH,
+    judgeContext:
+      "無看護第 2 戶在立春當天的 Duolingo 問候（純節氣開場）。不得考驗評分、不得假設看護存在、不得催促提醒長輩做事。",
+    dryRunSampleOutput:
+      "今天正好是立春，陽光裡慢慢多了一點春天的氣息 🌼 如果今天剛好有打開 Duolingo，覺得『聽聲音跟讀』還是『點字卡配對』比較好玩呀？還沒開也完全沒關係。"
   }
 ]

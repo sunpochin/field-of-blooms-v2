@@ -88,6 +88,13 @@ const renderHistory = (history: ChatTurn[]): string =>
     ? "（今天還沒聊過）"
     : history.map((t) => `${t.role === "mom" ? "老師" : "小花田"}：${t.content}`).join("\n")
 
+// 天氣與節氣僅作輕鬆陪伴開場話題，明文禁止模型轉寫成叮嚀或要求長輩做事的句子。
+const renderWeatherContext = (weatherContext?: string | null): string => {
+  const trimmed = weatherContext?.trim()
+  if (!trimmed) return ""
+  return `\n\n今天的台灣天氣與節氣氛圍（僅作為輕鬆溫暖的陪伴開場話題，自然帶一句就好；嚴格禁止變成要求、建議或提醒長輩做事，不可說「記得多穿衣服」「要多喝水」「去散步」「別忘了帶傘」等催促語氣）：\n${trimmed}`
+}
+
 export const buildChatPrompt = (
   history: ChatTurn[],
   momText: string,
@@ -239,7 +246,8 @@ export const buildBiblePrompt = (
 export const buildDuolingoCheckInPrompt = (
   hookHint: string,
   familyFacts?: string | null,
-  options?: PromptPersonaOptions
+  options?: PromptPersonaOptions,
+  weatherContext?: string | null
 ): string => {
   const { hasCaregiver, caregiver, audience } = resolveVars(options)
   const rules = [
@@ -256,7 +264,7 @@ export const buildDuolingoCheckInPrompt = (
       ? `使用繁體中文與台灣長輩容易理解的詞語（可自然提到 Duolingo 與${caregiver}），只輸出給${audience("和")}閱讀的內容，不要輸出分析、備註或旁白。`
       : "使用繁體中文與台灣長輩容易理解的詞語（可自然提到 Duolingo），不可假設身邊有看護或外籍照護人員；只輸出給長輩閱讀的內容，不要輸出分析、備註或旁白。"
   ]
-  return `${renderPersona(familyFacts, options)}
+  return `${renderPersona(familyFacts, options)}${renderWeatherContext(weatherContext)}
 
 現在是白天問候時間，請主動在家庭群組用輕鬆溫暖的語氣，關心長輩用 Duolingo（多鄰國）學英文的進度，並設計一個讓她容易接話的具體小鉤子。
 這次的回答鉤子方向：${hookHint}
@@ -289,14 +297,15 @@ export const buildMealCheckInPrompt = (
   timeOfDayHint: string,
   toneHint: string,
   familyFacts?: string | null,
-  options?: PromptPersonaOptions
+  options?: PromptPersonaOptions,
+  weatherContext?: string | null
 ): string => {
   const { hasCaregiver, caregiver, audience } = resolveVars(options)
   const subject = hasCaregiver ? `今天${caregiver}和長輩` : "長輩今天"
   const rule2 = hasCaregiver
     ? `內容要自然提到「${caregiver}」和吃飯／餐點，語氣像家人或熟識晚輩在閒話家常。`
     : "內容只需自然關心吃飯／餐點，語氣像家人或熟識晚輩在閒話家常；不要假設身邊有看護，也不要提到看護稱呼。"
-  return `${renderPersona(familyFacts, options)}
+  return `${renderPersona(familyFacts, options)}${renderWeatherContext(weatherContext)}
 
 現在是${timeOfDayHint}，請在家庭群組用輕鬆生活化的語氣，單純問問${subject}吃什麼（或準備吃什麼）。
 這次的語氣風格：${toneHint}
@@ -312,7 +321,8 @@ export const buildMealCheckInPrompt = (
 export const buildWalkCheckInPrompt = (
   hookHint: string,
   familyFacts?: string | null,
-  options?: PromptPersonaOptions
+  options?: PromptPersonaOptions,
+  weatherContext?: string | null
 ): string => {
   const { hasCaregiver, caregiver, audience } = resolveVars(options)
   const companionStep = hasCaregiver ? `請${caregiver}陪著` : ""
@@ -320,7 +330,7 @@ export const buildWalkCheckInPrompt = (
     ? `內容可自然提到「${caregiver}」與樓下大廳，使用繁體中文與台灣長輩容易理解的詞語；只輸出給${audience("和")}閱讀的內容，不要輸出分析、備註或旁白。`
     : "使用繁體中文與台灣長輩容易理解的詞語，不可假設身邊有看護或外籍照護人員，也不要提到看護稱呼；只輸出給長輩閱讀的內容，不要輸出分析、備註或旁白。"
 
-  return `${renderPersona(familyFacts, options)}
+  return `${renderPersona(familyFacts, options)}${renderWeatherContext(weatherContext)}
 
 現在是白天問候時間，請主動在家庭群組用溫暖輕鬆、像熟識晚輩閒話家常的口吻，鼓勵長輩每天到樓下大廳走走，並用一個具體的是非題或二選一關心她的近況。
 這次的是非題／二選一切入點：${hookHint}
