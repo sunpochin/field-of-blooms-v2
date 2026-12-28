@@ -12,9 +12,9 @@ A voice-first daily active-output and companionship AI bot for non-typing senior
 
 ## 狀態與品質門禁 / Status & Quality Posture
 
-- **Production 架構**：Multi-tenant Cloudflare Workers（Hono 4 + TypeScript 5.7，`src/` 精簡至 **4,237 行**、全倉追蹤 **101 檔 / ~16.5k 行**）+ D1 + R2 + Cloudflare Queues + Cron。
-- **測試與評測覆蓋**：**25 個測試檔 / 254 項 Vitest 單元測試**（直接以 `node:sqlite` 執行真實 `migrations/*.sql` 驗證），搭配 **22 題兩層式零飄移 LLM Eval Harness**（`npm run eval:dry` 離線硬閘門 + 跨模型 LLM-as-a-Judge）。
-- **自動化 CI/CD**：GitHub Actions 自動執行格式檢查、TypeScript 型別檢查、單元測試與離線 Eval；Prompt／經文／安全規則／模型異動 PR 自動觸發實機 Eval 並推送 LINE／Telegram 私訊報告。
+- **Production 架構**：Multi-tenant Cloudflare Workers（Hono 4 + TypeScript 5.7）+ Durable Objects（`VoiceCallRoom` 即時語音通話）+ D1 + R2 + Cloudflare Queues + Cron。Plan 1 Phase 1–3 曾將全倉瘦身至 101 檔 / 16,446 行（`src/` 4,237 行）；加入每日大廳散步關心（#13）、即時雙向語音通話（#14）與經典電話鈴聲（#15）後，目前為 **109 檔 / 19,240 文字行**（不含 `assets/richmenu-default.png`；`src/` 37 檔 / 6,194 行）。
+- **測試與評測覆蓋**：**28 個測試檔 / 279 項 Vitest 單元測試**（直接以 `node:sqlite` 執行真實 `migrations/*.sql` 驗證），搭配 **27 題兩層式零飄移 LLM Eval Harness**（`npm run eval:dry` 離線硬閘門 + 跨模型 LLM-as-a-Judge）。
+- **自動化 CI/CD 與審查閘門**：GitHub Actions 自動執行格式檢查、TypeScript 型別檢查、單元測試與離線 Eval；Prompt／經文／安全規則／模型異動 PR 自動觸發實機 Eval 並推送 LINE／Telegram 私訊報告（Worker 端已移除暫停中的 Telegram 通道，僅保留 Eval 通知）。根目錄新增輕量 [`reviewlatch.json`](reviewlatch.json) 鎖定 `test` check、`chatgpt-codex-connector[bot]` 審查證據與 `squash` 合併策略。
 - 階段進度見 **[PROGRESS.md](PROGRESS.md)**；架構決策、排除方案與程式導航見 **[TECHNICAL.md](TECHNICAL.md)** 與 **[docs/AGENT_MAP.md](docs/AGENT_MAP.md)**。
 
 ## 系統架構 / System Architecture
@@ -26,8 +26,16 @@ LINE webhook ─> 身分解析 (D1 multi-tenant) ─> 管理指令／意圖分�
                                                                   ├─> Gemini / OpenAI（聊天、STT、TTS、經文解讀）
                                                                   └─> D1 metadata（不存回答原文）、R2 語音檔 (UUID)
 
+Realtime Voice Call (/call, /call/ws)
+  ├─> /call 客廳平板 PWA（高對比大字體、經典電話雙音連續鈴聲、Wake Lock、16kHz 錄音 / 24kHz 播放、Barge-in）
+  └─> VoiceCallRoom Durable Object（按 householdId 分房）
+        ├─> 待機：WebSocket Hibernation API ($0 記憶體駐留)，接收排程「散步關心」或 LINE「打電話」響鈴
+        └─> 通話：雙向橋接 Gemini Multimodal Live API (BidiGenerateContent, Leda 原生語音)
+              ├─> TTFA 首字音訊延遲遙測（不記原文）＋ 3 分鐘／60 秒雙重熔斷保護
+              └─> 即時轉錄偵測紅旗詞私訊照護者，並寫回 D1 chat_turns 7 天短期記憶
+
 Cron (*/10 * * * *) ─> 依每戶設定分流 dispatcher ─> Cloudflare Queue (100 筆分片)
-                                                         └─> 據點提醒／日間關心輪替／週摘要／記憶清理
+                                                         └─> 據點提醒／4 向日間關心輪替 (含散步響鈴)／週摘要／記憶清理
 ```
 
 ## 核心產品與工程亮點 / Product & Engineering Highlights
@@ -35,17 +43,20 @@ Cron (*/10 * * * *) ─> 依每戶設定分流 dispatcher ─> Cloudflare Queue 
 1. **產品設計與照護安全（Product Design & Care Safety）**
    - **語音優先零壓力互動**：針對極少打字的高齡長輩設計，任何訊息型態（語音／文字／貼圖／照片）皆視為有效互動；「今天不想回答」「換一題」為一等公民按鈕，不施壓、不責備。
    - **紅旗求救與隱私隔離**：內建 `detectElderDistressSignal`（跌倒、胸痛、喘不過氣等關鍵訊號即時私訊照護者）；系統告警、每週摘要與語音備份嚴格隔離於照護者私訊，絕不貼進長輩群組；R2 語音 key 全數加入 `crypto.randomUUID()` 防枚舉並設 90 天生命週期。
-2. **數據驅動的硬體方案 Go/No-Go 決策（Data-Driven Hardware Spike）**
-   - 曾於 production 實測客廳音箱串行語音管線（`n=10`）：端對端延遲 **P50=20.4s / P95=23.7s**（TTS 10.5s ＞ Chat 7.2s ＞ STT 2.5s，TTS timeout 1/10）。依據實測數據果斷**擱置音箱方案**並自 `main` 清理實驗程式碼，集中資源打磨 LINE 體驗。
+2. **從 20.4s 串行瓶頸演進至即時雙向語音通話（Data-Driven Spike → Realtime Voice Call）**
+   - 早期曾於 production 實測客廳音箱三段串行管線（STT→LLM→TTS，`n=10`）：端對端延遲 **P50=20.4s / P95=23.7s**（TTS 10.5s ＞ Chat 7.2s ＞ STT 2.5s，TTS timeout 1/10），因此果斷擱置並清理串行 spike 程式碼（見 #9）。
+   - 現已以 **`VoiceCallRoom` Durable Object（WebSocket Hibernation 待機，$0 記憶體駐留）+ Gemini Multimodal Live API（`BidiGenerateContent`, `Leda` 原生語音）** 取代串行瓶頸（#14），搭配客廳平板 `/call` 響鈴 PWA（免境外來電 7 秒防詐警示與通話費）：支援 16kHz 收音 / 24kHz 排程播放、插話 **Barge-in（`interrupted`）** 立即清佇列、TTFA 延遲遙測、紅旗詞即時私訊照護者、**3 分鐘硬熔斷＋60 秒無聲逾時**，以及 fail-closed `VOICE_CALL_TOKEN`（第 2 戶以上強制 HMAC 衍生密碼）。
+   - 來電採純 Web Audio 合成的**經典電話雙音連續鈴聲**（#15：`440+480Hz` 疊加 `880+960Hz` 泛音與 `18Hz` 振鈴調變，每 3 秒雙響循環），伺服器 `PENDING_RING_TTL_MS` 與前端同步最長響鈴 **90 秒**，接聽或拒接即刻切斷振盪器並支援 3 循環連續預覽。
 3. **零飄移兩層 LLM Eval 與自動化回歸門禁（Zero-Drift Two-Tier LLM Eval）**
-   - `evals/cases.ts` 直接匯入線上 `src/gemini/prompt.ts` 與 `src/privacy/sensitiveFilter.ts`（杜絕測試與線上提示詞飄移），涵蓋 **22 題去識別化合成案例**（含多租戶跨戶防洩漏 `forbiddenSubstrings`）。
+   - `evals/cases.ts` 直接匯入線上 `src/gemini/prompt.ts` 與 `src/privacy/sensitiveFilter.ts`（杜絕測試與線上提示詞飄移），涵蓋 **27 題去識別化合成案例**（含多租戶跨戶防洩漏 `forbiddenSubstrings`、大廳散步關心與即時語音通話情境）。
    - **Layer 1（決定性 Hard Gates）**：零 token 離線檢查敏感詞、繁體字規範、經文出處 grounding、無 Markdown／meta 前綴。
-   - **Layer 2（跨模型 LLM-as-a-Judge）**：預設 Gemini ↔ OpenAI 跨模型互評 4 項照護倫理維度（不糾正考問、醫療政治邊界、不說教同理心、自然溫度），採 fail-closed JSON 解析；PR 改動 prompt 時透過 [`.github/workflows/eval.yml`](.github/workflows/eval.yml) 自動跑評測並推送單一置頂 PR 報告與照護者私訊通知。
+   - **Layer 2（跨模型 LLM-as-a-Judge）**：預設 Gemini ↔ OpenAI 跨模型互評 4 項照護倫理維度（不糾正考問、醫療政治邊界、不說教同理心、自然溫度），採 fail-closed JSON 解析；PR 改動 prompt 時透過 [`.github/workflows/eval.yml`](.github/workflows/eval.yml) 自動跑評測並推送單一置頂 PR 報告與照護者私訊通知（LINE／Telegram）。
 4. **多租戶零停機演進與系統韌性（Multi-Tenant & Reliability）**
-   - 每戶設定採 `households.settings_json` 搭配 `config` 表退回相容（`listActiveHouseholdSettings` 批次載入避免 N+1），並嚴格隔離預設家庭環境變數與 `family_facts`。
+   - 每戶設定採 `households.settings_json` 搭配 `config` 表退回相容（`listActiveHouseholdSettings` 批次載入避免 N+1），支援 4 向日間關心輪替（含 `enableWalkCheckIn` 樓下大廳散步與具體是非題關心），並嚴格隔離預設家庭環境變數與 `family_facts`。
    - Queue 分片發送（每批 100 筆）避開 Cloudflare Workers 50 個併發 subrequest 限制；搭配單一 SQLite UPSERT 排程 slot 冪等防重（`runWithClaimedSlot`）與重試耗盡 Fail-loudly 主動告警。
 5. **AI-Native 工程治理（AI-Native Governance）**
    - 以 [`AGENTS.md`](AGENTS.md)、[`docs/AGENT_MAP.md`](docs/AGENT_MAP.md)、[`TECHNICAL.md`](TECHNICAL.md)（含 Rejected Alternatives）與 [`POSTMORTEM.md`](POSTMORTEM.md) 建立人機協作規範，包含 D1 遠端 migration 預先核准閘門、修改 Prompt 自動觸發 Eval 規則，以及公開 repo 禁用 self-hosted runner 之安全邊界。
+   - 根目錄配置零 vendor 複製的 [`reviewlatch.json`](reviewlatch.json)，搭配 `package.json` 的 `pr:status`、`pr:threads`、`pr:merge` 與 `agy:review-post` 直接呼叫 `$PATH` 上的共用 `reviewlatch` CLI（僅鎖定 CI `test` 與 Codex 審查，避免 `paths:` 過濾的 `eval` workflow 卡住非 prompt PR）。
 
 ## 邊界與隱私保護 / Boundaries & Privacy
 
@@ -53,7 +64,7 @@ Cron (*/10 * * * *) ─> 依每戶設定分流 dispatcher ─> Cloudflare Queue 
 - **資料最小化**：D1 `sessions` 只存互動 metadata，不存長輩回答原文；聊天短期記憶僅保留 7 天並由每日 Cron 自動清除；語音檔存於 R2 並設 90 天自動刪除。
 - **公開 Repo 安全**：單元測試、LLM Eval 與 demo 一律使用去識別化合成資料；`wrangler.toml` 與 `.dev.vars` 皆已列入 `.gitignore`。
 
-Stack: Cloudflare Workers + Hono + D1 + R2 + Queues + Cron + TypeScript + Vitest.
+Stack: Cloudflare Workers + Durable Objects + Hono + D1 + R2 + Queues + Cron + TypeScript + Vitest.
 
 ## 本機設定與 Secrets / Local Config & Secrets
 
@@ -100,7 +111,7 @@ npm run eval:scripture
 # 建立或更新預設基準線（實機跑完存入 evals/baselines/default.json）
 npm run eval:baseline
 
-# 離線驗證 22 題案例組裝與第一層決定性規則（PR CI 會自動跑）
+# 離線驗證 27 題案例組裝與第一層決定性規則（PR CI 會自動跑）
 npm run eval:dry
 
 # 本機單次測試推播 Eval 結果到 Telegram Bot（需在 .dev.vars 或環境變數設定 TELEGRAM_BOT_TOKEN 與 SON_TELEGRAM_CHAT_ID）
@@ -134,12 +145,18 @@ npm run deploy
 - `LINE_CHANNEL_ACCESS_TOKEN`
 - `LINE_GROUP_ID`（家庭 LINE 群組目標）
 - `MOM_LINE_USER_ID`
+- `MOM_LINE_USER_IDS`（可選，多個長輩 LINE user ID 以逗號分隔）
 - `SON_LINE_USER_ID`
+- `FAMILY_LINE_USER_IDS`（可選，其他親戚加入家人信箱白名單，逗號分隔）
 - `ADMIN_LINE_USER_IDS`（可選，逗號分隔）
-- `GEMINI_API_KEY`（可選；缺少時聊天退回罐頭句）
+- `GEMINI_API_KEY`（可選；缺少時聊天退回罐頭句，即時通話無法建立 Gemini Live 連線）
+- `GEMINI_LIVE_MODEL`（可選，預設 `gemini-2.5-flash-native-audio-latest`）
+- `VOICE_CALL_TOKEN`（客廳平板 `/call` 與 `/call/ws` 專屬連線密碼；未設定時強制 fail-closed 回 `503`）
+- `VOICE_CALL_MAX_DURATION_MS`（可選，單通即時通話硬熔斷上限，預設 `180000` ms = 3 分鐘）
+- `OPENAI_API_KEY` / `OPENAI_TEXT_MODEL`（可選，經文解釋優先用 GPT；未設 key 則退回 Gemini）
 - `VOICE_PUBLIC_BASE_URL`
 - `CAREGIVER_NAME` / `GATHERING_PLACE_NAME` / `ELDER_PROFILE_HINT`（可選，用於個人化提示詞與提醒文案）
-- `TELEGRAM_BOT_TOKEN` / `SON_TELEGRAM_CHAT_ID`（可選，僅供 LLM Eval `--notify-telegram` 與 GitHub Actions 評測報告私訊使用）
+- `TELEGRAM_BOT_TOKEN` / `SON_TELEGRAM_CHAT_ID`（可選，僅供 LLM Eval `--notify-telegram` 與 GitHub Actions 評測報告私訊使用；Worker 主程式已移除 Telegram 通道）
 
 ## 多用戶 Onboarding / Multi-tenant Onboarding
 
@@ -156,9 +173,12 @@ Multi-tenant schema, dual-layer per-household settings, and strict tenant isolat
 - `跳過今天`
 - `暫停`
 - `恢復`
+- `綁定此群組`
 - `出題時間 HH`
+- `打電話`（或 `打電話 <主題>`，呼叫客廳平板響鈴）
 - `最近7天`
 - `最近30天`
+- `週摘要匯出`
 - `指令` / `help`
 
 ## 隱私原則 / Privacy

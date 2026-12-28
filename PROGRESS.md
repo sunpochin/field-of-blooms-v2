@@ -21,13 +21,13 @@
 - [x] Fail loudly：出題後 10 分鐘自我檢查，失敗告警兒子；所有失敗路徑都有 ops alert
 - [x] Fail loudly：Worker scheduled 總入口失敗也會告警，不只寫 log (2026-07-07)
 - [x] Scheduler 防呆：D1 時間設定若被手動寫壞，回預設時間而不是靜默停擺 (2026-07-07)
-- [x] CI 前置：tsc + vitest（隨功能擴充與 Phase 1 結構瘦身後，目前為 25 檔 / 254 tests）＋兩層式 LLM Eval，部署前全綠
+- [x] CI 前置：tsc + vitest（隨功能擴充與即時語音通話上線，目前為 **28 檔 / 279 tests**，直接以 `node:sqlite` 執行真實 `migrations/*.sql`）＋ **27 題**兩層式 LLM Eval，部署前全綠
 
 ### 每日流程
 - [x] 每天 10:00 出題（時間可用指令改）、VIP household 才排提醒任務、週日 20:00 週摘要
 - [x] 「今天不想回答」「換一題」快速按鈕；婉拒是一等公民，當天不再打擾
 - [x] 出題同步通知家屬（取代看護的物理觸發；看護已移出操作流程）
-- [x] Admin 指令：狀態｜立即出題｜跳過今天｜暫停/恢復｜出題時間｜最近7/30天
+- [x] Admin 指令：狀態｜立即出題｜跳過今天｜暫停/恢復｜綁定此群組｜出題時間 HH｜打電話 [主題]｜最近7/30天｜週摘要匯出
 
 ### 聊天夥伴（B+C 方案，推翻「v1 不接 AI」原定案）
 - [x] Gemini 自由聊天：任何時候都可聊，多輪、有上下文（7 天短期記憶）
@@ -45,7 +45,7 @@
 - [x] 個人資料主檔留於 repo 外部私有儲存空間，透過 `scripts/sync-family-facts.sh` 單向同步至 D1
 - [x] 硬規則：支援各戶自訂敏感主題避開清單（per-household sensitive-topic avoidance）
 - [x] 家人語音信箱：兒子傳文字/語音 → 小花田轉交媽媽（原聲直達）
-- [x] Telegram 家人語音信箱：兒子從 Telegram 傳 voice → 媽媽 Telegram 收原聲（不硬塞 LINE ogg）(2026-07-07)
+- [x] Telegram 家人語音信箱：曾於 2026-07-07 實測原聲轉送；**Worker 端 Telegram 通道已於 Plan 1 Phase 1 移除**（程式碼留存於 Git 歷史），目前僅保留 GitHub Actions 與本機 `evals/run.ts --notify-telegram` 的評測結果通知
 
 ## 🔜 接下來（我可以自己做，不用等使用者）
 
@@ -59,14 +59,19 @@
 
 ## 🖐 等使用者的（依賴外部動作）
 
-- [ ] **長輩端正式啟用設定 checklist**：
+- [ ] **長輩端 LINE 正式啟用設定 checklist**：
   1. 長輩 LINE 加官方帳號好友、傳一句話 → 從 log 抓她的 userId
   2. `MOM_LINE_USER_ID` 換成她的（家屬/長輩角色分離，信箱與轉送全面生效）
-  3. （可選）裝 Telegram → 長輩傳一句話給自己的 Telegram Bot → 從 log 抓她的 chat id → 換掉暫用的 `MOM_TELEGRAM_CHAT_ID`
-- [x] Telegram BotFather 建 bot（2026-07-07）
-- [x] Telegram webhook 設定流程入 repo：`npm run telegram:setup`，token 與 webhook secret 只走環境變數/Cloudflare secrets（2026-07-07）
-- [x] Telegram production webhook 實測：傳訊息 → Worker 收到 webhook → Gemini 自由聊天回覆完成（2026-07-07）
-- [x] Telegram bot token 換發（曾貼在對話中，正式穩定後到 BotFather Revoke/Generate，再重設 `TELEGRAM_BOT_TOKEN`）
+  （註：Worker 端 Telegram 通道已於 Plan 1 Phase 1 移除，不再需要設定 `MOM_TELEGRAM_CHAT_ID`）
+- [ ] **客廳平板即時語音通話啟用／操作 checklist（#14 / #15）**：
+  1. 確認本機 `wrangler.toml` 已設定 `VOICE_CALL_ROOM` Durable Object binding、`[[migrations]]`（`new_sqlite_classes = ["VoiceCallRoom"]`）與 `GEMINI_LIVE_MODEL`（預設 `gemini-2.5-flash-native-audio-latest`）
+  2. 執行 `wrangler secret put VOICE_CALL_TOKEN` 設定專屬密碼（並確認 `GEMINI_API_KEY` 已設定；缺 `VOICE_CALL_TOKEN` 時 `/call` 與 `/call/ws` 會 fail-closed 回 `503`）
+  3. 執行 `npm run deploy` 部署上線
+  4. 在客廳平板瀏覽器開啟 `https://<your-worker>.workers.dev/call?token=<VOICE_CALL_TOKEN>`（第 2 戶以上使用 `/call?household=<id>&token=<HMAC衍生密碼>`），加入主畫面成全螢幕 PWA
+  5. 點一下「**🔔 測試鈴聲 / 開啟聲音**」解鎖瀏覽器自動播放並試聽 3 循環傳統電話雙音鈴聲，確認音量足夠且右上角靜音提示消失
+  6. 平板常插電放客廳桌邊（頁面會自動申請 Wake Lock 維持螢幕常亮與待機 WebSocket 自動重連）
+  7. 家人在 LINE 傳 `打電話`（或 `打電話 <主題>`）實測響鈴、長輩按綠色「**📞 接聽小花田**」、插話打斷（Barge-in）、紅旗詞僅私訊照護者，以及 3 分鐘自動結束熔斷
+- [x] Telegram 歷史里程碑（已於 Plan 1 Phase 1 移除 Worker 端 webhook 與 `npm run telegram:setup`，僅保留 `TELEGRAM_BOT_TOKEN`／`SON_TELEGRAM_CHAT_ID` 供 Eval CI 通知使用）(2026-07-07)
 - [x] LINE channel access token 換發（曾貼在對話中，全部穩定後 Reissue）
 - [x] 手動開的打錯名 bucket `field-or-blooms` 可到 dashboard 刪除
 - [ ] 觀察媽媽第一週的真實反應 → 決定調整方向
@@ -77,16 +82,20 @@
       `scripts/import-photo.sh <照片路徑> "<問題>"` 一鍵匯入（正本留於私人備份，R2 只放服務用副本，
       不設自動刪除——老照片要長期留著）。**待匯入真實家庭老照片實測**。
 - [x] 週摘要匯出：`週摘要匯出` 指令產生只含參與率的 Markdown（供家屬自行留存長期參與趨勢，不做診斷推論）(2026-07-07)
-- [ ] 音箱形態：同一個腦接客廳音箱，零 UI 零按鍵（終極型態）
+- [x] 音箱／即時語音形態：已由客廳平板即時雙向語音通話（#14／#15）落地取代！
   - [x] 延遲極限 spike（2026-07-07）：曾以 `POST /speaker/v1/turn` 與 `speaker-latency.ts` 量測 Mac 錄音往返延遲。
         **實測結果（2026-07-07，production，n=10）**：e2e p50=20.4s / p95=23.7s，
         瓶頸全在 Gemini（TTS p50=10.5s＞chat 7.2s＞STT 2.5s），網路＋R2 只佔 ~0.3s；
         TTS 失敗率 1/10（15s timeout）。**結論：現行三段串行管線做不到對話級延遲，
-        音箱要成立必須換 streaming TTS 或 Live API（或大幅縮短回覆），先擱置；相關 spike 碼已於 Plan 1 Phase 1 自 `main` 移除（保留於 Git 歷史）。**
+        改採 Live API；相關 spike 碼已於 Plan 1 Phase 1 自 `main` 移除（保留於 Git 歷史）。**
+  - [x] **即時雙向語音通話（#14，2026-12-26）**：上線 `VoiceCallRoom` Durable Object（待機 WebSocket Hibernation 零記憶體駐留）+ Gemini Multimodal Live API（`BidiGenerateContent`、`Leda` 原生語音）+ `/call` 客廳平板響鈴 PWA（16kHz 收音 / 24kHz 播放、Barge-in 即時清佇列、TTFA 延遲遙測、紅旗詞即時私訊照護者、回寫 D1 `chat_turns`、3 分鐘／60 秒雙重熔斷、`VOICE_CALL_TOKEN` fail-closed 與分戶 HMAC 驗證），並支援排程 `"walk"` 推播與 LINE `打電話 [主題]` 喚醒。
+  - [x] **經典電話雙音連續鈴聲升級（#15，2026-12-26）**：以純 Web Audio 合成傳統電話雙音（`440+480Hz` 疊加 `880+960Hz` 泛音與 `18Hz` 振鈴調變，3 秒雙響循環），伺服器 `PENDING_RING_TTL_MS` 與前端同步最長響鈴 90 秒、重連同步剩餘秒數、接聽／拒接立即切斷振盪器，並支援 3 循環連續試聽切換。
 - [x] Plan 1 Phase 1 結構瘦身（2026-12-26）：移除死排程碼、擱置音箱 spike、暫停中的 Worker Telegram 通道與過時計畫文件，保留 Eval CI Telegram 通知。
 - [x] Plan 1 Phase 2 結構瘦身（2026-12-26）：改以真實 `node:sqlite` 執行 `migrations/*.sql` 取代 regex `FakeD1`、移除過重開發依賴（`sharp`、`@vitest/coverage-v8`、`husky`、`lint-staged`）並壓縮 `evals/` 重複樣板（維持 25 檔 / 254 tests 與 22 題 Eval 全數通過）。
-- [x] Plan 1 Phase 3 核心無損去重複（2026-12-26）：收斂 `repo.ts` 過時 pre-0007/0009 schema 例外分支與排程 slot 搶佔樣板、統一 `chat.ts` / `prompt.ts` 生成與敏感詞防線管線及通道轉接層（`src/` 由 4,930 行降至 4,237 行，全倉自 23,510 行降至 ~16.5k 行，零現役功能犧牲）。
-- [x] 孫輩／親戚加入家人信箱（`FAMILY_LINE_USER_IDS` / `FAMILY_TELEGRAM_CHAT_IDS` 白名單）(2026-07-07)
+- [x] Plan 1 Phase 3 核心無損去重複（2026-12-26）：收斂 `repo.ts` 過時 pre-0007/0009 schema 例外分支與排程 slot 搶佔樣板、統一 `chat.ts` / `prompt.ts` 生成與敏感詞防線管線及通道轉接層（`src/` 由 4,930 行降至 4,237 行，全倉自 23,510 行降至 16,446 行，零現役功能犧牲）。
+- [x] 輕量 PR 審查與合併閘門（#12，2026-12-26）：新增 `reviewlatch.json`（鎖定 `test` check、Codex 審查驗證與 `squash` 合併）及 `$PATH` 版 `pr:*`／`agy:review-post` scripts。
+- [x] 每日樓下大廳散步與具體是非題照護關心（#13，2026-12-26）：於 `households.settings_json` 新增 `enableWalkCheckIn`（第 1 戶預設開、其餘戶 opt-in），將日間輪替擴充為 4 項（`duolingo` / `wisdom` / `meal` / `walk`），並以具體是非題關心取代籠統問法（Eval 同步擴增至 27 題）。
+- [x] 孫輩／親戚加入家人信箱（`FAMILY_LINE_USER_IDS` 白名單；`FAMILY_TELEGRAM_CHAT_IDS` 已隨 Worker Telegram 通道移除）(2026-07-07)
 
 ## 設計鐵律（不隨進度變）
 
@@ -94,4 +103,4 @@
 2. 永不糾正、永不評分、永不說「妳忘了嗎」
 3. 政治只傾聽；不做認知推論；參與統計只看參與
 4. 所有失敗都有保底回覆＋告警，絕不無聲失敗
-5. 個人資料不進 git；聊天內容只留 60 天；語音 90 天自動刪
+5. 個人資料不進 git；聊天短期記憶（`chat_turns`）只留 7 天（每日 03:10 Cron 自動清理）；語音 90 天自動刪
