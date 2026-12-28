@@ -437,42 +437,118 @@ export const listActiveHouseholdSettings = async (
 }
 
 const excludeSql = (id?: number) =>
-  id !== undefined ? { clause: "AND id != ?", params: [id] } : { clause: "", params: [] }
+  id !== undefined ? { clause: "AND p.id != ?", params: [id] } : { clause: "", params: [] }
 
-// excludePromptId 給「換一題」用：換題不能換到同一題。
+const promptHouseholdConfigKey = (promptId: number): string => `prompt_household:${promptId}`
+
+// 統一控管題庫的多租戶可見性（免改 D1 schema，複用 config 對應 prompt_household:<id> 並搭配 image_url 路徑雙重隔離）：
+// 1. 若 image_url 含 /photos/<n>/ 路徑，必須與呼叫端 householdId 相符（採 fail-closed 避免錯配跨戶）。
+// 2. 若 config 有 prompt_household:<id>，必須與呼叫端 householdId 相符。
+// 3. 若 config 無對應列：非 photo 類題目視為共用題庫；photo 類題目僅限路徑所屬家庭或（舊版扁平路徑）預設家庭 (1)。
+const PROMPT_VISIBILITY_SQL = `(
+  (p.image_url IS NULL OR LOWER(p.image_url) NOT GLOB '*/photos/[0-9]*/*' OR p.image_url LIKE ('%/photos/' || ? || '/%'))
+  AND (
+    (c.value IS NOT NULL AND c.value = ?)
+    OR (
+      c.value IS NULL
+      AND (
+        p.category != 'photo'
+        OR p.image_url LIKE ('%/photos/' || ? || '/%')
+        OR (? = 1 AND (p.image_url IS NULL OR LOWER(p.image_url) NOT GLOB '*/photos/[0-9]*/*'))
+      )
+    )
+  )
+)`
+
+const promptVisibilityParams = (householdId: number): (string | number)[] => {
+  const hhStr = String(householdId)
+  return [hhStr, hhStr, hhStr, householdId]
+}
+
+export interface CreatePhotoPromptInput {
+  householdId: number
+  textZh: string
+  followUpZh: string
+  imageUrl: string
+}
+
+// 用單一 D1 batch 交易同時寫入 prompts 與 config 歸屬紀錄，避免寫入中斷留下無主照片題。
+export const createPhotoPrompt = async (
+  db: D1Database,
+  input: CreatePhotoPromptInput
+): Promise<number> => {
+  if (!Number.isInteger(input.householdId) || input.householdId <= 0) {
+    throw new Error(`Invalid householdId for photo prompt: ${input.householdId}`)
+  }
+  const results = await db.batch([
+    db
+      .prepare(
+        "INSERT INTO prompts (category, text_zh, follow_up_zh, image_url, active) VALUES ('photo', ?, ?, ?, 1)"
+      )
+      .bind(input.textZh, input.followUpZh, input.imageUrl),
+    db
+      .prepare(
+        "INSERT INTO config (key, value) VALUES ('prompt_household:' || last_insert_rowid(), ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+      )
+      .bind(String(input.householdId))
+  ])
+  const insertedId = Number(results[0]?.meta?.last_row_id ?? 0)
+  if (!Number.isInteger(insertedId) || insertedId <= 0) {
+    throw new Error("Failed to obtain inserted photo prompt id")
+  }
+  return insertedId
+}
+
+export const getPromptOwnerHouseholdId = async (
+  db: D1Database,
+  promptId: number
+): Promise<number | null> => {
+  const raw = await getConfig(db, promptHouseholdConfigKey(promptId))
+  if (!raw) return null
+  const id = Number(raw)
+  return Number.isInteger(id) && id > 0 ? id : null
+}
+
+// excludePromptId 給「換一題」用：換題不能換到同一題；householdId 確保老照片懷舊題嚴格隔離。
 export const pickNextPrompt = async (
   db: D1Database,
   today: string,
-  excludePromptId?: number
+  excludePromptId?: number,
+  householdId = DEFAULT_HOUSEHOLD_ID
 ): Promise<PromptRow | null> => {
   const cutoff = daysAgoDateStr(NO_REPEAT_DAYS, new Date(`${today}T00:00:00Z`))
   const { clause, params } = excludeSql(excludePromptId)
+  const visParams = promptVisibilityParams(householdId)
   const eligible = await db
     .prepare(
-      `SELECT * FROM prompts WHERE active = 1 AND (last_sent_at IS NULL OR last_sent_at <= ?) ${clause} ORDER BY RANDOM() LIMIT 1`
+      `SELECT p.* FROM prompts p LEFT JOIN config c ON c.key = ('prompt_household:' || p.id) WHERE p.active = 1 AND ${PROMPT_VISIBILITY_SQL} AND (p.last_sent_at IS NULL OR p.last_sent_at <= ?) ${clause} ORDER BY RANDOM() LIMIT 1`
     )
-    .bind(cutoff, ...params)
+    .bind(...visParams, cutoff, ...params)
     .first<PromptRow>()
   if (eligible) return eligible
 
   // 45 天內都用過時退回選最久沒出過的題目，而不是完全不出題。
   return db
-    .prepare(`SELECT * FROM prompts WHERE active = 1 ${clause} ORDER BY last_sent_at ASC LIMIT 1`)
-    .bind(...params)
+    .prepare(
+      `SELECT p.* FROM prompts p LEFT JOIN config c ON c.key = ('prompt_household:' || p.id) WHERE p.active = 1 AND ${PROMPT_VISIBILITY_SQL} ${clause} ORDER BY p.last_sent_at ASC LIMIT 1`
+    )
+    .bind(...visParams, ...params)
     .first<PromptRow>()
 }
 
 export const pickRandomPromptByCategory = (
   db: D1Database,
   category: string,
-  excludePromptId?: number
+  excludePromptId?: number,
+  householdId = DEFAULT_HOUSEHOLD_ID
 ): Promise<PromptRow | null> => {
   const { clause, params } = excludeSql(excludePromptId)
+  const visParams = promptVisibilityParams(householdId)
   return db
     .prepare(
-      `SELECT * FROM prompts WHERE active = 1 AND category = ? ${clause} ORDER BY RANDOM() LIMIT 1`
+      `SELECT p.* FROM prompts p LEFT JOIN config c ON c.key = ('prompt_household:' || p.id) WHERE p.active = 1 AND p.category = ? AND ${PROMPT_VISIBILITY_SQL} ${clause} ORDER BY RANDOM() LIMIT 1`
     )
-    .bind(category, ...params)
+    .bind(category, ...visParams, ...params)
     .first<PromptRow>()
 }
 
@@ -537,8 +613,15 @@ export const reassignSessionPrompt = async (
   await db.prepare("UPDATE sessions SET prompt_id = ? WHERE id = ?").bind(promptId, sessionId).run()
 }
 
-export const getPromptById = (db: D1Database, promptId: number) =>
-  db.prepare("SELECT * FROM prompts WHERE id = ?").bind(promptId).first<PromptRow>()
+export const getPromptById = (db: D1Database, promptId: number, householdId?: number) =>
+  householdId === undefined
+    ? db.prepare("SELECT * FROM prompts WHERE id = ?").bind(promptId).first<PromptRow>()
+    : db
+        .prepare(
+          `SELECT p.* FROM prompts p LEFT JOIN config c ON c.key = ('prompt_household:' || p.id) WHERE p.id = ? AND ${PROMPT_VISIBILITY_SQL}`
+        )
+        .bind(promptId, ...promptVisibilityParams(householdId))
+        .first<PromptRow>()
 
 export const addChatTurn = async (
   db: D1Database,

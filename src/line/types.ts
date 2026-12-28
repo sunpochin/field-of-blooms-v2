@@ -42,4 +42,6 @@ export interface ParsedOtherEvent {
   userId?: string
   groupId?: string
   messageType: "sticker" | "image"
+  // 只有 image 訊息需要攜帶 messageId 供照護者上傳老照片時下載原圖。
+  messageId?: string
 }

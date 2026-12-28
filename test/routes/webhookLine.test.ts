@@ -6,7 +6,12 @@ import { describe, it, expect, vi, afterEach } from "vitest"
 import type { Env } from "../../src/config/env"
 
 vi.mock("../../src/domain/adminCommands", () => ({
-  handleAdminCommand: vi.fn().mockResolvedValue(null)
+  handleAdminCommand: vi.fn().mockResolvedValue(null),
+  isAdmin: vi.fn().mockReturnValue(false)
+}))
+vi.mock("../../src/domain/photoPrompts", () => ({
+  handleAdminPhotoUpload: vi.fn().mockResolvedValue(undefined),
+  handleAdminNonImageWhileDrafting: vi.fn().mockResolvedValue(undefined)
 }))
 vi.mock("../../src/domain/dailyFlow", () => ({
   handleMomMessage: vi.fn().mockResolvedValue(undefined)
@@ -28,6 +33,7 @@ vi.mock("../../src/ops/alert", () => ({ sendOpsAlert: vi.fn().mockResolvedValue(
 const repo = await import("../../src/db/repo")
 const { webhookLineRoute } = await import("../../src/routes/webhookLine")
 const adminCommands = await import("../../src/domain/adminCommands")
+const photoPrompts = await import("../../src/domain/photoPrompts")
 const dailyFlow = await import("../../src/domain/dailyFlow")
 const familyMailbox = await import("../../src/domain/familyMailbox")
 const userResolver = await import("../../src/domain/userResolver")
@@ -393,5 +399,146 @@ describe("POST /webhook/line", () => {
       true
     )
     expect(familyMailbox.handleFamilyMailboxMessage).not.toHaveBeenCalled()
+  })
+
+  it("routes caregiver DM image events to handleAdminPhotoUpload and ignores group images", async () => {
+    vi.mocked(userResolver.resolveIdentity).mockResolvedValueOnce({
+      householdId: 2,
+      role: "caregiver",
+      label: "女兒",
+      canAdmin: true,
+      source: "db"
+    })
+    const { ctx, waitForBackgroundTasks } = createExecutionContext()
+    const dmBody = JSON.stringify({
+      events: [
+        {
+          type: "message",
+          replyToken: "r-img",
+          source: { userId: "CAREGIVER_2" },
+          message: { type: "image", id: "img-999" }
+        }
+      ]
+    })
+    await webhookLineRoute.request(
+      "/webhook/line",
+      {
+        method: "POST",
+        headers: { "x-line-signature": await signBody(dmBody) },
+        body: dmBody
+      },
+      TEST_ENV,
+      ctx
+    )
+    await waitForBackgroundTasks()
+
+    expect(photoPrompts.handleAdminPhotoUpload).toHaveBeenCalledWith(TEST_ENV, TEST_ENV.DB, {
+      householdId: 2,
+      senderId: "CAREGIVER_2",
+      messageId: "img-999",
+      replyToken: "r-img",
+      isAuthorized: true
+    })
+
+    // 非管理員私訊傳圖：仍傳入 isAuthorized: false 讓 handler 明確回覆拒絕
+    vi.clearAllMocks()
+    vi.mocked(userResolver.resolveIdentity).mockResolvedValueOnce({
+      householdId: 2,
+      role: "family",
+      label: "孫女",
+      canAdmin: false,
+      source: "db"
+    })
+    const ctxDeny = createExecutionContext()
+    await webhookLineRoute.request(
+      "/webhook/line",
+      {
+        method: "POST",
+        headers: { "x-line-signature": await signBody(dmBody) },
+        body: dmBody
+      },
+      TEST_ENV,
+      ctxDeny.ctx
+    )
+    await ctxDeny.waitForBackgroundTasks()
+
+    expect(photoPrompts.handleAdminPhotoUpload).toHaveBeenCalledWith(TEST_ENV, TEST_ENV.DB, {
+      householdId: 2,
+      senderId: "CAREGIVER_2",
+      messageId: "img-999",
+      replyToken: "r-img",
+      isAuthorized: false
+    })
+
+    // 群組內非長輩傳圖：完全忽略不插話
+    vi.clearAllMocks()
+    vi.mocked(userResolver.resolveIdentity).mockResolvedValueOnce({
+      householdId: 2,
+      role: "caregiver",
+      label: "女兒",
+      canAdmin: true,
+      source: "db"
+    })
+    const groupBody = JSON.stringify({
+      events: [
+        {
+          type: "message",
+          replyToken: "r-img-g",
+          source: { userId: "CAREGIVER_2", groupId: "G2" },
+          message: { type: "image", id: "img-1000" }
+        }
+      ]
+    })
+    const ctxGroup = createExecutionContext()
+    await webhookLineRoute.request(
+      "/webhook/line",
+      {
+        method: "POST",
+        headers: { "x-line-signature": await signBody(groupBody) },
+        body: groupBody
+      },
+      TEST_ENV,
+      ctxGroup.ctx
+    )
+    await ctxGroup.waitForBackgroundTasks()
+
+    expect(photoPrompts.handleAdminPhotoUpload).not.toHaveBeenCalled()
+    expect(dailyFlow.handleMomMessage).not.toHaveBeenCalled()
+  })
+
+  it("reminds an authorized admin sending a sticker in DM when a photo draft is active", async () => {
+    vi.mocked(userResolver.resolveIdentity).mockResolvedValueOnce({
+      householdId: 2,
+      role: "caregiver",
+      label: "女兒",
+      canAdmin: true,
+      source: "db"
+    })
+    const { ctx, waitForBackgroundTasks } = createExecutionContext()
+    const body = JSON.stringify({
+      events: [
+        {
+          type: "message",
+          replyToken: "r-st",
+          source: { userId: "CAREGIVER_2" },
+          message: { type: "sticker" }
+        }
+      ]
+    })
+    await webhookLineRoute.request(
+      "/webhook/line",
+      { method: "POST", headers: { "x-line-signature": await signBody(body) }, body },
+      TEST_ENV,
+      ctx
+    )
+    await waitForBackgroundTasks()
+
+    expect(photoPrompts.handleAdminNonImageWhileDrafting).toHaveBeenCalledWith(
+      TEST_ENV,
+      TEST_ENV.DB,
+      2,
+      "CAREGIVER_2",
+      "r-st"
+    )
   })
 })

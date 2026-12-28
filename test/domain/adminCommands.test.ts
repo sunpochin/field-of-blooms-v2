@@ -206,4 +206,40 @@ describe("handleAdminCommand", () => {
     )
     expect(offlineReply).toContain("目前沒有待機連線中的平板")
   })
+
+  it("新增照片 / 取消照片 stage in DM and redirect to DM when called inside a group", async () => {
+    const groupReply = await handleAdminCommand(
+      baseEnv,
+      asD1(fake),
+      "line",
+      "SON_LINE",
+      "新增照片 這是外婆嗎？",
+      { lineGroupId: "G1" }
+    )
+    expect(groupReply).toContain("1 對 1 私聊")
+    expect(fake.config.has("photo_draft:1:SON_LINE")).toBe(false)
+
+    const dmReply = await handleAdminCommand(
+      baseEnv,
+      asD1(fake),
+      "line",
+      "SON_LINE",
+      "新增照片 這是外婆嗎？｜那天去哪裡？"
+    )
+    expect(dmReply).toContain("10 分鐘內")
+    expect(fake.config.has("photo_draft:1:SON_LINE")).toBe(true)
+
+    const cancelReply = await handleAdminCommand(
+      baseEnv,
+      asD1(fake),
+      "line",
+      "SON_LINE",
+      "取消照片"
+    )
+    expect(cancelReply).toContain("已取消")
+    expect(fake.config.has("photo_draft:1:SON_LINE")).toBe(false)
+
+    const helpReply = await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "指令")
+    expect(helpReply).toContain("新增照片")
+  })
 })

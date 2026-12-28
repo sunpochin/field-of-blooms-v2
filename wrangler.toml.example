@@ -59,7 +59,8 @@ database_name = "field-of-blooms"
 database_id = "<YOUR_D1_DATABASE_ID>"
 migrations_dir = "migrations"
 
-# 語音檔儲存（lifecycle 90 天自動刪除建議設為 rule: expire-voice-90d）：
+# 語音與照片儲存（⚠️ lifecycle expire-voice-90d 僅能套用於 voice/、tts/、mailbox/，
+# 絕對不可套用於全 bucket 或 photos/，以免永久老照片 90 天後遭誤刪；可用 scripts/check-r2-lifecycle.ts 檢查）：
 [[r2_buckets]]
 binding = "VOICE_BUCKET"
 bucket_name = "field-of-blooms-voice"

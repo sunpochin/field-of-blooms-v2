@@ -11,6 +11,7 @@ import { todayDateStr } from "./time"
 import * as repo from "../db/repo"
 import { getElderDeliveryTarget } from "./memberDelivery"
 import { lineQuickReply } from "./dailyFlow"
+import { buildEphemeralVoiceKey } from "../config/r2Keys"
 
 // 家人語音信箱（主幹三）：小花田是橋，不是終點。
 // 兒子傳語音/文字給 bot → 小花田轉交媽媽；她的回覆本來就會轉回兒子，雙向閉環。
@@ -87,7 +88,10 @@ const relayVoiceToMom = async (
     return
   }
 
-  const key = `mailbox/${todayDateStr()}-${Date.now()}-${crypto.randomUUID()}.m4a`
+  const key = buildEphemeralVoiceKey(
+    "mailbox/",
+    `${todayDateStr()}-${Date.now()}-${crypto.randomUUID()}.m4a`
+  )
   try {
     await env.VOICE_BUCKET.put(key, fetched.bytes, {
       httpMetadata: { contentType: fetched.mimeType }

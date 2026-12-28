@@ -192,4 +192,31 @@ export class FakeD1 {
     }
     return stmt
   }
+
+  // 對齊 Cloudflare D1 batch 交易語意：任何一句失敗即整體 ROLLBACK，確保 last_insert_rowid() 與原子寫入在測試中真實生效。
+  async batch<T = Record<string, unknown>>(
+    statements: Array<{
+      run: () => Promise<{ success: boolean; meta: { changes: number; last_row_id: number } }>
+    }>
+  ): Promise<
+    Array<{ success: boolean; results: T[]; meta: { changes: number; last_row_id: number } }>
+  > {
+    this.db.exec("BEGIN")
+    try {
+      const results: Array<{
+        success: boolean
+        results: T[]
+        meta: { changes: number; last_row_id: number }
+      }> = []
+      for (const stmt of statements) {
+        const res = await stmt.run()
+        results.push({ success: res.success, results: [], meta: res.meta })
+      }
+      this.db.exec("COMMIT")
+      return results
+    } catch (error) {
+      this.db.exec("ROLLBACK")
+      throw error
+    }
+  }
 }

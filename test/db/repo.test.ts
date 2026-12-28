@@ -233,3 +233,89 @@ describe("dual-layer per-household settings (Option A + Option B) & isolation", 
     expect(await repo.getHouseholdFamilyFacts(asD1(fake), 2)).toBeNull()
   })
 })
+
+describe("photo prompt isolation and atomicity", () => {
+  it("atomically stores photo prompts with config ownership and isolates households", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 1 })
+    fake.addHousehold({ id: 2 })
+    const hh2PromptId = await repo.createPhotoPrompt(asD1(fake), {
+      householdId: 2,
+      textZh: "第 2 戶的老照片",
+      followUpZh: "還記得嗎？",
+      imageUrl: "https://pub.example/photos/2/abc-uuid.jpg"
+    })
+    expect(await repo.getPromptOwnerHouseholdId(asD1(fake), hh2PromptId)).toBe(2)
+
+    // 家庭 2 可取得自家照片；家庭 1 不可見
+    expect((await repo.pickNextPrompt(asD1(fake), "2026-12-29", undefined, 2))?.id).toBe(
+      hh2PromptId
+    )
+    expect(await repo.pickNextPrompt(asD1(fake), "2026-12-29", undefined, 1)).toBeNull()
+    expect((await repo.pickRandomPromptByCategory(asD1(fake), "photo", undefined, 2))?.id).toBe(
+      hh2PromptId
+    )
+    expect(await repo.pickRandomPromptByCategory(asD1(fake), "photo", undefined, 1)).toBeNull()
+    expect(await repo.getPromptById(asD1(fake), hh2PromptId, 1)).toBeNull()
+    expect((await repo.getPromptById(asD1(fake), hh2PromptId, 2))?.id).toBe(hh2PromptId)
+  })
+
+  it("restricts legacy flat photo URLs to household 1 and keeps shared non-photo prompts visible", async () => {
+    const fake = new FakeD1()
+    const legacyPhoto = fake.addPrompt({
+      category: "photo",
+      text_zh: "舊版扁平照片題",
+      image_url: "https://pub.example/photos/2026-07-07-legacy.jpg"
+    })
+    const shared = fake.addPrompt({
+      category: "choice",
+      text_zh: "今天想喝豆漿還是牛奶？"
+    })
+
+    expect((await repo.pickNextPrompt(asD1(fake), "2026-12-29", undefined, 2))?.id).toBe(shared.id)
+    expect(await repo.getPromptById(asD1(fake), legacyPhoto.id, 2)).toBeNull()
+    expect((await repo.getPromptById(asD1(fake), legacyPhoto.id, 1))?.id).toBe(legacyPhoto.id)
+  })
+
+  it("fails closed when config owner is missing or mismatches the /photos/<id>/ URL path", async () => {
+    const fake = new FakeD1()
+    // 缺 config 列但 URL 指向 /photos/2/：家庭 1 不得誤讀，家庭 2 仍能受限於自家
+    const orphanHh2 = fake.addPrompt({
+      category: "photo",
+      text_zh: "缺歸屬列的第 2 戶照片",
+      image_url: "https://pub.example/photos/2/orphan.jpg"
+    })
+    expect(await repo.getPromptById(asD1(fake), orphanHh2.id, 1)).toBeNull()
+    expect((await repo.getPromptById(asD1(fake), orphanHh2.id, 2))?.id).toBe(orphanHh2.id)
+
+    // 大小寫混淆路徑 /PHOTOS/2/ 也不得繞過隔離
+    const mixedCase = fake.addPrompt({
+      category: "photo",
+      text_zh: "大寫路徑第 2 戶照片",
+      image_url: "https://pub.example/PHOTOS/2/upper.jpg"
+    })
+    expect(await repo.getPromptById(asD1(fake), mixedCase.id, 1)).toBeNull()
+
+    // config 與 URL 路徑衝突（config=1, URL=photos/2/）：兩戶皆拒讀
+    const mismatched = fake.addPrompt({
+      category: "photo",
+      text_zh: "歸屬衝突照片",
+      image_url: "https://pub.example/photos/2/mismatch.jpg"
+    })
+    await repo.setConfig(asD1(fake), `prompt_household:${mismatched.id}`, "1")
+    expect(await repo.getPromptById(asD1(fake), mismatched.id, 1)).toBeNull()
+    expect(await repo.getPromptById(asD1(fake), mismatched.id, 2)).toBeNull()
+  })
+
+  it("prevents /photos/20/ from leaking into household 2 via prefix match", async () => {
+    const fake = new FakeD1()
+    const hh20 = await repo.createPhotoPrompt(asD1(fake), {
+      householdId: 20,
+      textZh: "第 20 戶照片",
+      followUpZh: "追問",
+      imageUrl: "https://pub.example/photos/20/abc.jpg"
+    })
+    expect(await repo.getPromptById(asD1(fake), hh20, 2)).toBeNull()
+    expect((await repo.getPromptById(asD1(fake), hh20, 20))?.id).toBe(hh20)
+  })
+})

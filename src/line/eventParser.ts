@@ -38,19 +38,20 @@ export const parseAudioEvents = (body: LineWebhookBody): ParsedAudioEvent[] =>
       ...(typeof event.message.duration === "number" ? { durationMs: event.message.duration } : {})
     }))
 
-// 解析長輩常傳的貼圖與照片（早安圖、微笑、拍照），避免系統完全已讀不回。
+// 解析長輩常傳的貼圖與照片（早安圖、微笑、拍照），同時保留 image 的 messageId 供管理員私訊新增老照片懷舊題。
 export const parseOtherEvents = (body: LineWebhookBody): ParsedOtherEvent[] =>
   body.events
     .filter(
       (
         event
       ): event is LineEvent & {
-        message: { type: "sticker" | "image" }
+        message: { type: "sticker" | "image"; id?: string }
       } => isMessageEventOfType(event, "sticker") || isMessageEventOfType(event, "image")
     )
     .map((event) => ({
       replyToken: event.replyToken,
       userId: event.source.userId,
       ...(event.source.groupId ? { groupId: event.source.groupId } : {}),
-      messageType: event.message.type
+      messageType: event.message.type,
+      ...(event.message.type === "image" && event.message.id ? { messageId: event.message.id } : {})
     }))

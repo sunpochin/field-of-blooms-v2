@@ -14,10 +14,66 @@ export interface VoiceAttachment {
   durationMs: number
 }
 
-export interface FetchedAudio {
+export interface FetchedMedia {
   bytes: ArrayBuffer
   mimeType: string
 }
+
+export type FetchedAudio = FetchedMedia
+
+// 共用 LINE Content API 下載流程，避免語音與老照片各自重複錯誤處理與狀態碼日誌。
+const fetchLineContent = async (
+  messageId: string,
+  channelAccessToken: string,
+  defaultMimeType: string,
+  errorLogType: string,
+  failureLogType: string
+): Promise<FetchedMedia | null> => {
+  try {
+    const response = await fetch(`${LINE_CONTENT_ENDPOINT}/${messageId}/content`, {
+      headers: { Authorization: `Bearer ${channelAccessToken}` }
+    })
+
+    if (!response.ok) {
+      safeLog({ type: errorLogType, status: response.status })
+      return null
+    }
+
+    const bytes = await response.arrayBuffer()
+    const contentType = response.headers.get("content-type")
+    return {
+      bytes,
+      mimeType: contentType ? contentType.split(";")[0]!.trim() : defaultMimeType
+    }
+  } catch {
+    safeLog({ type: failureLogType })
+    return null
+  }
+}
+
+export const fetchAudioContent = (
+  messageId: string,
+  channelAccessToken: string
+): Promise<FetchedAudio | null> =>
+  fetchLineContent(
+    messageId,
+    channelAccessToken,
+    "audio/m4a",
+    "line_audio_fetch_error",
+    "line_audio_fetch_failed"
+  )
+
+export const fetchImageContent = (
+  messageId: string,
+  channelAccessToken: string
+): Promise<FetchedMedia | null> =>
+  fetchLineContent(
+    messageId,
+    channelAccessToken,
+    "application/octet-stream",
+    "line_image_fetch_error",
+    "line_image_fetch_failed"
+  )
 
 // 統一執行 LINE Messaging JSON POST 並記錄非 2xx 狀態碼（不記內容或 userId），避免靜默吞掉 400/429 錯誤。
 const postLineJson = async (
@@ -154,29 +210,3 @@ export const pushAudio = (
     },
     "push_audio"
   )
-
-export const fetchAudioContent = async (
-  messageId: string,
-  channelAccessToken: string
-): Promise<FetchedAudio | null> => {
-  try {
-    const response = await fetch(`${LINE_CONTENT_ENDPOINT}/${messageId}/content`, {
-      headers: { Authorization: `Bearer ${channelAccessToken}` }
-    })
-
-    if (!response.ok) {
-      safeLog({ type: "line_audio_fetch_error", status: response.status })
-      return null
-    }
-
-    const bytes = await response.arrayBuffer()
-    const contentType = response.headers.get("content-type")
-    return {
-      bytes,
-      mimeType: contentType ? contentType.split(";")[0]!.trim() : "audio/m4a"
-    }
-  } catch {
-    safeLog({ type: "line_audio_fetch_failed" })
-    return null
-  }
-}
