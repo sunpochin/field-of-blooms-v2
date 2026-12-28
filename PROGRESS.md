@@ -93,7 +93,7 @@
 - [x] Plan 1 Phase 1 結構瘦身（2026-12-26）：移除死排程碼、擱置音箱 spike、暫停中的 Worker Telegram 通道與過時計畫文件，保留 Eval CI Telegram 通知。
 - [x] Plan 1 Phase 2 結構瘦身（2026-12-26）：改以真實 `node:sqlite` 執行 `migrations/*.sql` 取代 regex `FakeD1`、移除過重開發依賴（`sharp`、`@vitest/coverage-v8`、`husky`、`lint-staged`）並壓縮 `evals/` 重複樣板（維持 25 檔 / 254 tests 與 22 題 Eval 全數通過）。
 - [x] Plan 1 Phase 3 核心無損去重複（2026-12-26）：收斂 `repo.ts` 過時 pre-0007/0009 schema 例外分支與排程 slot 搶佔樣板、統一 `chat.ts` / `prompt.ts` 生成與敏感詞防線管線及通道轉接層（`src/` 由 4,930 行降至 4,237 行，全倉自 23,510 行降至 16,446 行，零現役功能犧牲）。
-- [x] 輕量 PR 審查與合併閘門（#12，2026-12-26）：新增 `reviewlatch.json`（鎖定 `test` check、Codex 審查驗證與 `squash` 合併）及 `$PATH` 版 `pr:*`／`agy:review-post` scripts。
+- [x] 輕量 PR 審查與合併閘門（#12，2026-12-26；#23 切換為 CodeRabbit）：新增 `reviewlatch.json`（鎖定 `test` check、CodeRabbit 審查驗證與 `squash` 合併）及 `$PATH` 版 `pr:*`／`agy:review-post` scripts。
 - [x] 每日樓下大廳散步與具體是非題照護關心（#13，2026-12-26）：於 `households.settings_json` 新增 `enableWalkCheckIn`（第 1 戶預設開、其餘戶 opt-in），將日間輪替擴充為 4 項（`duolingo` / `wisdom` / `meal` / `walk`），並以具體是非題關心取代籠統問法（Eval 同步擴增至 27 題）。
 - [x] 孫輩／親戚加入家人信箱（`FAMILY_LINE_USER_IDS` 白名單；`FAMILY_TELEGRAM_CHAT_IDS` 已隨 Worker Telegram 通道移除）(2026-07-07)
 
@@ -103,4 +103,4 @@
 2. 永不糾正、永不評分、永不說「妳忘了嗎」
 3. 政治只傾聽；不做認知推論；參與統計只看參與
 4. 所有失敗都有保底回覆＋告警，絕不無聲失敗
-5. 個人資料不進 git；聊天短期記憶（`chat_turns`）只留 7 天（每日 03:10 Cron 自動清理）；語音 90 天自動刪
+5. 個人資料不進 git；聊天短期記憶（`chat_turns`）只留 7 天（每日台北時間 03:10 Cron 自動清理）；語音 90 天自動刪

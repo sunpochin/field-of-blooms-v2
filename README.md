@@ -14,7 +14,7 @@ A voice-first daily active-output and companionship AI bot for non-typing senior
 
 - **Production 架構**：Multi-tenant Cloudflare Workers（Hono 4 + TypeScript 5.7）+ Durable Objects（`VoiceCallRoom` 即時語音通話）+ D1 + R2 + Cloudflare Queues + Cron。Plan 1 Phase 1–3 曾將全倉瘦身至 101 檔 / 16,446 行（`src/` 4,237 行）；加入每日大廳散步關心（#13）、即時雙向語音通話（#14）與經典電話鈴聲（#15）後，目前為 **109 檔 / 19,240 文字行**（不含 `assets/richmenu-default.png`；`src/` 37 檔 / 6,194 行）。
 - **測試與評測覆蓋**：**28 個測試檔 / 279 項 Vitest 單元測試**（直接以 `node:sqlite` 執行真實 `migrations/*.sql` 驗證），搭配 **27 題兩層式零飄移 LLM Eval Harness**（`npm run eval:dry` 離線硬閘門 + 跨模型 LLM-as-a-Judge）。
-- **自動化 CI/CD 與審查閘門**：GitHub Actions 自動執行格式檢查、TypeScript 型別檢查、單元測試與離線 Eval；Prompt／經文／安全規則／模型異動 PR 自動觸發實機 Eval 並推送 LINE／Telegram 私訊報告（Worker 端已移除暫停中的 Telegram 通道，僅保留 Eval 通知）。根目錄新增輕量 [`reviewlatch.json`](reviewlatch.json) 鎖定 `test` check、`chatgpt-codex-connector[bot]` 審查證據與 `squash` 合併策略。
+- **自動化 CI/CD 與審查閘門**：GitHub Actions 自動執行格式檢查、TypeScript 型別檢查、單元測試與離線 Eval；Prompt／經文／安全規則／模型異動 PR 自動觸發實機 Eval 並推送 LINE／Telegram 私訊報告（Worker 端已移除暫停中的 Telegram 通道，僅保留 Eval 通知）。根目錄新增輕量 [`reviewlatch.json`](reviewlatch.json) 鎖定 `test` check、`coderabbitai[bot]`（CodeRabbit）審查證據與 `squash` 合併策略。
 - 階段進度見 **[PROGRESS.md](PROGRESS.md)**；架構決策、排除方案與程式導航見 **[TECHNICAL.md](TECHNICAL.md)** 與 **[docs/AGENT_MAP.md](docs/AGENT_MAP.md)**。
 
 ## 系統架構 / System Architecture
@@ -56,7 +56,7 @@ Cron (*/10 * * * *) ─> 依每戶設定分流 dispatcher ─> Cloudflare Queue 
    - Queue 分片發送（每批 100 筆）避開 Cloudflare Workers 50 個併發 subrequest 限制；搭配單一 SQLite UPSERT 排程 slot 冪等防重（`runWithClaimedSlot`）與重試耗盡 Fail-loudly 主動告警。
 5. **AI-Native 工程治理（AI-Native Governance）**
    - 以 [`AGENTS.md`](AGENTS.md)、[`docs/AGENT_MAP.md`](docs/AGENT_MAP.md)、[`TECHNICAL.md`](TECHNICAL.md)（含 Rejected Alternatives）與 [`POSTMORTEM.md`](POSTMORTEM.md) 建立人機協作規範，包含 D1 遠端 migration 預先核准閘門、修改 Prompt 自動觸發 Eval 規則，以及公開 repo 禁用 self-hosted runner 之安全邊界。
-   - 根目錄配置零 vendor 複製的 [`reviewlatch.json`](reviewlatch.json)，搭配 `package.json` 的 `pr:status`、`pr:threads`、`pr:merge` 與 `agy:review-post` 直接呼叫 `$PATH` 上的共用 `reviewlatch` CLI（僅鎖定 CI `test` 與 Codex 審查，避免 `paths:` 過濾的 `eval` workflow 卡住非 prompt PR）。
+   - 根目錄配置零 vendor 複製的 [`reviewlatch.json`](reviewlatch.json)，搭配 `package.json` 的 `pr:status`、`pr:threads`、`pr:merge` 與 `agy:review-post` 直接呼叫 `$PATH` 上的共用 `reviewlatch` CLI（僅鎖定 CI `test` 與 CodeRabbit 審查，避免 `paths:` 過濾的 `eval` workflow 卡住非 prompt PR）。
 
 ## 邊界與隱私保護 / Boundaries & Privacy
 
