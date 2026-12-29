@@ -65,6 +65,18 @@ describe("voiceCallRoute", () => {
     expect(html).toContain("stopRingtone")
     expect(html).toContain("toggleRingtonePreview")
     expect(html).toContain("ringShake")
+    // 確認家人語音留言板提示卡、播放／收起／重聽按鈕與 URL 安全檢查完整存在
+    expect(html).toContain("mailboxCard")
+    expect(html).toContain("btnPlayMailbox")
+    expect(html).toContain("btnDismissMailbox")
+    expect(html).toContain("btnReplayMailbox")
+    expect(html).toContain("家人留了一段語音給您")
+    expect(html).toContain("mailbox_voice_dismiss")
+    expect(html).toContain("isSafeAudioUrl")
+    // 確認手動停止播放時會將 queuedMailbox 提升為 currentMailbox，避免新留言被卡住。
+    expect(html).toMatch(
+      /function stopMailboxAudio\(resetStatus\)[\s\S]*?if \(queuedMailbox\)[\s\S]*?currentMailbox = queuedMailbox;/
+    )
     const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/)
     expect(scriptMatch?.[1]).toBeTruthy()
     expect(() => new Function(scriptMatch![1]!)).not.toThrow()

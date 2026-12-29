@@ -1,6 +1,6 @@
-// 檔案用途：產生高對比、大字體且支援響鈴與雙向語音通話的客廳平板 PWA 頁面與 Manifest。
+// 檔案用途：產生高對比、大字體且支援響鈴、家人語音留言播放與雙向語音通話的客廳平板 PWA 頁面與 Manifest。
 // 所在層：src/routes；由 src/routes/voiceCall.ts 驗證密碼後回傳給長輩客廳平板使用。
-// 主要關聯：src/routes/voiceCall.ts、src/voice/voiceCallRoom.ts。
+// 主要關聯：src/routes/voiceCall.ts、src/voice/voiceCallRoom.ts、src/domain/familyMailbox.ts。
 
 export const renderVoiceCallManifest = (): string =>
   JSON.stringify(
@@ -196,6 +196,64 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       color: var(--green);
       border: 2px solid #b7dfc4;
     }
+    .standby-tools {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+    }
+    /* 家人語音留言卡採暖橘高對比配色（與綠色通話鈕、紅色掛斷鈕明確區分），字體放大且不閃爍以免干擾長輩。 */
+    .mailbox-card {
+      display: none;
+      width: 100%;
+      flex-direction: column;
+      gap: 14px;
+      padding: 20px;
+      border-radius: 28px;
+      background: #fff7ed;
+      border: 3px solid #c2410c;
+      text-align: center;
+    }
+    .mailbox-card.active { display: flex; }
+    .btn-mailbox {
+      min-height: 112px;
+      flex-direction: column;
+      gap: 6px;
+      background: #9a3412;
+      color: #ffffff;
+      line-height: 1.3;
+    }
+    .btn-mailbox-title {
+      font-size: clamp(26px, 4.4vw, 34px);
+      font-weight: 800;
+    }
+    .btn-mailbox-action {
+      font-size: clamp(20px, 3.2vw, 24px);
+      font-weight: 700;
+      opacity: 0.96;
+    }
+    .mailbox-status {
+      margin: 0;
+      font-size: 20px;
+      line-height: 1.4;
+      color: #433227;
+      font-weight: 600;
+    }
+    .mailbox-status.error {
+      color: var(--red);
+    }
+    .btn-mailbox-dismiss {
+      min-height: 64px;
+      font-size: 22px;
+      border-radius: 20px;
+    }
+    .btn-mailbox-replay {
+      display: none;
+      background: #ffedd5;
+      color: #9a3412;
+      border-color: #fdba74;
+    }
+    .btn-mailbox-replay.active { display: inline-flex; }
     .footer {
       display: flex;
       justify-content: space-between;
@@ -247,9 +305,20 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
     <section id="panelStandby" class="panel active">
       <div class="avatar">🌼</div>
       <h1 class="headline">小花田待命中</h1>
+      <div id="mailboxCard" class="mailbox-card" role="region" aria-label="家人語音留言">
+        <button id="btnPlayMailbox" class="btn btn-mailbox" type="button">
+          <span id="mailboxTitle" class="btn-mailbox-title">家人留了一段語音給您 💌</span>
+          <span id="mailboxAction" class="btn-mailbox-action">▶️ 點一下播放</span>
+        </button>
+        <p id="mailboxStatus" class="mailbox-status" role="status" aria-live="polite"></p>
+        <button id="btnDismissMailbox" class="btn btn-secondary btn-mailbox-dismiss" type="button">收起</button>
+      </div>
       <p id="standbySubtext" class="subtext">平時放在客廳桌上看著就好，想聊天時隨時按下面綠色大按鈕。</p>
       <button id="btnCallOut" class="btn btn-primary btn-callout" type="button">想跟小花田聊天 📞</button>
-      <button id="btnTestSound" class="btn btn-small" type="button">🔔 測試鈴聲 / 開啟聲音</button>
+      <div class="standby-tools">
+        <button id="btnReplayMailbox" class="btn btn-small btn-mailbox-replay" type="button">💌 再聽剛剛的留言</button>
+        <button id="btnTestSound" class="btn btn-small" type="button">🔔 測試鈴聲 / 開啟聲音</button>
+      </div>
     </section>
 
     <section id="panelRinging" class="panel">
@@ -328,6 +397,20 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       var btnCallOut = document.getElementById("btnCallOut");
       var btnAnswer = document.getElementById("btnAnswer");
       var btnTestSound = document.getElementById("btnTestSound");
+      var mailboxCard = document.getElementById("mailboxCard");
+      var btnPlayMailbox = document.getElementById("btnPlayMailbox");
+      var mailboxTitleEl = document.getElementById("mailboxTitle");
+      var mailboxActionEl = document.getElementById("mailboxAction");
+      var mailboxStatusEl = document.getElementById("mailboxStatus");
+      var btnDismissMailbox = document.getElementById("btnDismissMailbox");
+      var btnReplayMailbox = document.getElementById("btnReplayMailbox");
+
+      var currentMailbox = null;
+      var queuedMailbox = null;
+      var lastMailbox = null;
+      var mailboxAudio = null;
+      var isMailboxPlaying = false;
+      var activeMailboxPlayId = "";
 
       var audioCtx = null;
       var micStream = null;
@@ -347,6 +430,182 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       var RING_CYCLE_MS = 3000;
       var DEFAULT_RING_TIMEOUT_MS = 90000;
       var PREVIEW_RING_CYCLES = 3;
+
+      function isSafeAudioUrl(raw) {
+        if (typeof raw !== "string" || !raw.trim()) return false;
+        try {
+          var parsed = new URL(raw.trim(), window.location.href);
+          return parsed.protocol === "https:" || parsed.protocol === "http:";
+        } catch (e) {
+          return false;
+        }
+      }
+
+      function formatMailboxTime(ts) {
+        var d = typeof ts === "number" && ts > 0 ? new Date(ts) : new Date();
+        return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+      }
+
+      function formatMailboxDuration(ms) {
+        if (typeof ms !== "number" || ms <= 0) return "";
+        var sec = Math.max(1, Math.round(ms / 1000));
+        if (sec < 60) return "約 " + sec + " 秒";
+        var min = Math.floor(sec / 60);
+        var rem = sec % 60;
+        return rem > 0 ? "約 " + min + " 分 " + rem + " 秒" : "約 " + min + " 分鐘";
+      }
+
+      function formatMailboxMeta(item) {
+        var timeText = formatMailboxTime(item.sentAt) + " 傳來";
+        var durText = formatMailboxDuration(item.durationMs);
+        return durText ? timeText + "（" + durText + "）" : timeText;
+      }
+
+      function renderMailboxCard(statusOverride, isError) {
+        btnReplayMailbox.classList.toggle("active", Boolean(!currentMailbox && lastMailbox));
+        if (!currentMailbox) {
+          mailboxCard.classList.remove("active");
+          mailboxStatusEl.textContent = "";
+          mailboxStatusEl.className = "mailbox-status";
+          return;
+        }
+        var label = currentMailbox.senderLabel || "家人";
+        mailboxTitleEl.textContent = label + "留了一段語音給您 💌";
+        if (isMailboxPlaying) {
+          mailboxActionEl.textContent = "⏹ 播放中…（點一下停止）";
+        } else if (isError) {
+          mailboxActionEl.textContent = "🔁 再試一次";
+        } else {
+          mailboxActionEl.textContent = "▶️ 點一下播放";
+        }
+        mailboxStatusEl.textContent = statusOverride || formatMailboxMeta(currentMailbox);
+        mailboxStatusEl.className = "mailbox-status" + (isError ? " error" : "");
+        mailboxCard.classList.add("active");
+      }
+
+      function stopMailboxAudio(resetStatus) {
+        if (mailboxAudio) {
+          try {
+            mailboxAudio.pause();
+            mailboxAudio.currentTime = 0;
+          } catch (e) {}
+        }
+        isMailboxPlaying = false;
+        activeMailboxPlayId = "";
+        if (resetStatus) {
+          // 播放途中若有新留言排隊，手動停止後立即切換顯示新留言，避免新留言被卡在佇列裡看不到。
+          if (queuedMailbox) {
+            if (currentMailbox) lastMailbox = currentMailbox;
+            currentMailbox = queuedMailbox;
+            queuedMailbox = null;
+          }
+          renderMailboxCard("", false);
+        }
+      }
+
+      function sendMailboxDismiss(messageId) {
+        if (standbyWs && standbyWs.readyState === 1) {
+          standbyWs.send(JSON.stringify({ type: "mailbox_voice_dismiss", messageId: messageId || "" }));
+        }
+      }
+
+      function finishOrDismissMailbox(messageId, notifyServer) {
+        var targetId = messageId || (currentMailbox ? currentMailbox.messageId : "");
+        if (currentMailbox && (!targetId || currentMailbox.messageId === targetId)) {
+          lastMailbox = currentMailbox;
+          currentMailbox = null;
+        }
+        if (notifyServer && targetId) sendMailboxDismiss(targetId);
+        if (queuedMailbox) {
+          currentMailbox = queuedMailbox;
+          queuedMailbox = null;
+        }
+        renderMailboxCard("", false);
+      }
+
+      function handleIncomingMailboxVoice(msg) {
+        if (!isSafeAudioUrl(msg.audioUrl)) return;
+        var item = {
+          messageId: typeof msg.messageId === "string" && msg.messageId ? msg.messageId : String(Date.now()),
+          audioUrl: msg.audioUrl.trim(),
+          senderLabel: typeof msg.senderLabel === "string" && msg.senderLabel.trim() ? msg.senderLabel.trim() : "家人",
+          durationMs: typeof msg.durationMs === "number" && msg.durationMs > 0 ? msg.durationMs : 0,
+          sentAt: typeof msg.sentAt === "number" && msg.sentAt > 0 ? msg.sentAt : Date.now()
+        };
+        if (currentMailbox && currentMailbox.messageId === item.messageId) return;
+        if (isMailboxPlaying) {
+          // 播放中不硬切斷當前留言，等這則播完或按下停止再切換顯示新留言。
+          queuedMailbox = item;
+          return;
+        }
+        currentMailbox = item;
+        lastMailbox = item;
+        renderMailboxCard("", false);
+      }
+
+      function ensureMailboxAudio() {
+        if (mailboxAudio) return mailboxAudio;
+        // 直接使用原生 Audio 元素播放 R2 的 m4a 音檔，避免 fetch+decodeAudioData 受到跨網域 CORS 限制。
+        var audio = new Audio();
+        audio.preload = "none";
+        audio.addEventListener("ended", function () {
+          var finishedId = activeMailboxPlayId;
+          isMailboxPlaying = false;
+          activeMailboxPlayId = "";
+          if (finishedId) {
+            finishOrDismissMailbox(finishedId, true);
+          } else {
+            renderMailboxCard("", false);
+          }
+        });
+        audio.addEventListener("error", function () {
+          if (!isMailboxPlaying && !activeMailboxPlayId) return;
+          isMailboxPlaying = false;
+          activeMailboxPlayId = "";
+          renderMailboxCard("這段語音暫時播不出來，可以再點一次，或請家人幫忙在 LINE 聽喔。", true);
+        });
+        mailboxAudio = audio;
+        return audio;
+      }
+
+      function toggleMailboxPlayback() {
+        if (!currentMailbox) return;
+        if (isMailboxPlaying) {
+          stopMailboxAudio(true);
+          return;
+        }
+        // 避免測試鈴聲或殘留音效跟家人語音重疊。
+        stopRingtone();
+        var item = currentMailbox;
+        var audio = ensureMailboxAudio();
+        try {
+          if (audio.src !== item.audioUrl) {
+            audio.src = item.audioUrl;
+          } else {
+            audio.currentTime = 0;
+          }
+        } catch (e) {}
+        activeMailboxPlayId = item.messageId;
+        isMailboxPlaying = true;
+        renderMailboxCard("正在播放家人語音，想停止就再點一下…", false);
+        var playPromise;
+        try {
+          playPromise = audio.play();
+        } catch (e) {
+          isMailboxPlaying = false;
+          activeMailboxPlayId = "";
+          renderMailboxCard("這段語音暫時播不出來，可以再點一次，或請家人幫忙在 LINE 聽喔。", true);
+          return;
+        }
+        if (playPromise && typeof playPromise.catch === "function") {
+          playPromise.catch(function () {
+            if (activeMailboxPlayId !== item.messageId) return;
+            isMailboxPlaying = false;
+            activeMailboxPlayId = "";
+            renderMailboxCard("平板暫時沒辦法播放聲音，請再點一下上方按鈕重試喔。", true);
+          });
+        }
+      }
 
       function showPanel(name) {
         document.body.classList.toggle("ringing", name === "ringing");
@@ -581,6 +840,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
           return;
         }
         stopRingtone();
+        stopMailboxAudio(true);
         ringPreviewActive = true;
         btnTestSound.textContent = "🔕 停止測試鈴聲";
         var cyclesPlayed = 0;
@@ -826,6 +1086,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
           try {
             var msg = JSON.parse(ev.data);
             if (msg.type === "incoming_call" && !callWs && !callStarting) {
+              stopMailboxAudio(true);
               currentRingCallId = msg.callId || "";
               standbySubtext.textContent = DEFAULT_STANDBY_SUBTEXT;
               ringReasonEl.textContent = msg.reason || "小花田想跟您說說話";
@@ -834,6 +1095,15 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
             } else if ((msg.type === "call_answered" || msg.type === "call_declined") && !callWs && !callStarting) {
               stopRingtone();
               showPanel("standby");
+            } else if (msg.type === "mailbox_voice") {
+              handleIncomingMailboxVoice(msg);
+            } else if (msg.type === "mailbox_voice_dismissed") {
+              if (queuedMailbox && (!msg.messageId || queuedMailbox.messageId === msg.messageId)) {
+                queuedMailbox = null;
+              }
+              if (!isMailboxPlaying && currentMailbox && (!msg.messageId || currentMailbox.messageId === msg.messageId)) {
+                finishOrDismissMailbox(msg.messageId || currentMailbox.messageId, false);
+              }
             }
           } catch (e) {}
         };
@@ -857,6 +1127,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         btnAnswer.disabled = true;
         standbySubtext.textContent = DEFAULT_STANDBY_SUBTEXT;
         stopRingtone();
+        stopMailboxAudio(true);
         showPanel("inCall");
         callStatusTitle.textContent = "正在接通小花田…";
         setConnState("calling", "通話中");
@@ -942,6 +1213,21 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         setConnState(standbyWs && standbyWs.readyState === 1 ? "online" : "", standbyWs && standbyWs.readyState === 1 ? "待機連線中" : "正在連線…");
         showPanel("standby");
       }
+
+      btnPlayMailbox.addEventListener("click", toggleMailboxPlayback);
+
+      btnDismissMailbox.addEventListener("click", function () {
+        var dismissedId = currentMailbox ? currentMailbox.messageId : "";
+        stopMailboxAudio(false);
+        finishOrDismissMailbox(dismissedId, true);
+      });
+
+      btnReplayMailbox.addEventListener("click", function () {
+        if (!lastMailbox) return;
+        currentMailbox = lastMailbox;
+        renderMailboxCard("", false);
+        toggleMailboxPlayback();
+      });
 
       document.getElementById("btnTestSound").addEventListener("click", toggleRingtonePreview);
 

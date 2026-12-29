@@ -64,6 +64,10 @@ describe("parseCliArgs", () => {
     })
   })
 
+  it("accepts voice_call as a valid --category filter", () => {
+    expect(parseCliArgs(["--category", "voice_call", "--dry-run"]).category).toBe("voice_call")
+  })
+
   it("throws when value-taking flags lack values or swallow a subsequent flag", () => {
     const invalidCases: [string[], string][] = [
       [["--model"], "Missing or invalid value for --model"],

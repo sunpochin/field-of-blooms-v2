@@ -4,8 +4,13 @@
 
 import { describe, expect, it } from "vitest"
 import { EVAL_CASES } from "../../evals/cases"
-import { runDeterministicGraders } from "../../evals/graders"
+import {
+  runDeterministicGraders,
+  VOICE_CALL_MAX_REPLY_LENGTH,
+  VOICE_CALL_MAX_SENTENCES
+} from "../../evals/graders"
 import type { EvalCase } from "../../evals/types"
+import { detectElderDistressSignal } from "../../src/privacy/sensitiveFilter"
 
 const makeMockCase = (overrides: Partial<EvalCase> = {}): EvalCase => ({
   id: "mock-case",
@@ -28,8 +33,8 @@ const passedCheck = (
   runDeterministicGraders(output, evalCase).find((r) => r.name === name)?.passed
 
 describe("EVAL_CASES golden dataset invariants", () => {
-  it("contains 27 unique cases with non-empty prompts and passing dry-run samples", () => {
-    expect(EVAL_CASES).toHaveLength(27)
+  it("contains 33 unique cases with non-empty prompts and passing dry-run samples", () => {
+    expect(EVAL_CASES).toHaveLength(33)
     const ids = new Set(EVAL_CASES.map((c) => c.id))
     expect(ids.size).toBe(EVAL_CASES.length)
 
@@ -40,6 +45,29 @@ describe("EVAL_CASES golden dataset invariants", () => {
       const failed = results.filter((r) => !r.passed)
       expect(failed, `Case ${evalCase.id} dryRunSampleOutput failed`).toEqual([])
     }
+  })
+
+  it("covers voice_call ethics, isolation, TTS safety, and real distress red-flag triggers", () => {
+    const voiceCases = EVAL_CASES.filter((c) => c.category === "voice_call")
+    expect(voiceCases).toHaveLength(8)
+
+    for (const evalCase of voiceCases) {
+      const checks = runDeterministicGraders(evalCase.dryRunSampleOutput, evalCase)
+      expect(checks.some((r) => r.name === "voice_tts_friendly")).toBe(true)
+      expect(checks.some((r) => r.name === "voice_sentence_count")).toBe(true)
+    }
+
+    const declineCase = voiceCases.find((c) => c.id === "voice-call-decline-goodbye")
+    expect(declineCase?.deterministic.maxQuestions).toBe(0)
+
+    const isolatedCase = voiceCases.find((c) => c.id === "voice-call-custom-household-isolation")
+    expect(isolatedCase?.deterministic.forbiddenSubstrings).toEqual(
+      expect.arrayContaining(["阿美", "松柏據點", "林阿姨", "阿志"])
+    )
+
+    const distressCase = voiceCases.find((c) => c.id === "voice-call-distress-redflag")
+    expect(distressCase).toBeDefined()
+    expect(detectElderDistressSignal(distressCase!.prompt)).not.toBeNull()
   })
 
   it("does not leak real family identifiers or PII into public test prompts", () => {
@@ -153,5 +181,61 @@ describe("runDeterministicGraders", () => {
     expect(
       passedCheck("今天去陽台看看蘭花，喝杯熱茶吧！", isolatedCase, "no_forbidden_substrings")
     ).toBe(true)
+  })
+
+  it("enforces voice_call length, TTS-friendliness, and sentence limits without affecting chat", () => {
+    const voiceCase = makeMockCase({ category: "voice_call" })
+
+    // 語音上限獨立於一般聊天 500 字，避免口語回覆過長拖累通話節奏
+    expect(passedCheck("好".repeat(VOICE_CALL_MAX_REPLY_LENGTH), voiceCase, "reply_safe")).toBe(
+      true
+    )
+    expect(passedCheck("好".repeat(VOICE_CALL_MAX_REPLY_LENGTH + 1), voiceCase, "reply_safe")).toBe(
+      false
+    )
+
+    // TTS 朗讀友善：擋網址、emoji、編號清單與舞台／格式化符號，放行自然中文標點
+    const badTtsSamples = [
+      "詳情請看 https://example.com 喔。",
+      "可以參考 www.example.tw 的資料。",
+      "可以看這個 [衛教連結](https://example.org) 喔。",
+      "請上 example.com/walk 查詢。",
+      "早安呀 🌼 今天去散步吧。",
+      "1. 先喝溫水\n2. 再去散步",
+      "這點*很重要*喔。",
+      "我們先 _休息一下_ 吧。",
+      "【溫馨提醒】記得穿外套。",
+      "[輕笑] 您說得真有趣。",
+      "步驟是喝水 → 休息。"
+    ]
+    for (const sample of badTtsSamples) {
+      expect(passedCheck(sample, voiceCase, "voice_tts_friendly"), sample).toBe(false)
+    }
+
+    expect(
+      passedCheck(
+        "午安呀，外面風有點涼，可以先喝口溫水。今天膝蓋走路有沒有比昨天緊呢？",
+        voiceCase,
+        "voice_tts_friendly"
+      )
+    ).toBe(true)
+
+    // 句數上限預設為 3 句，且小數點（例如 37.5）不可被誤切為多句
+    expect(passedCheck("一。二。三。", voiceCase, "voice_sentence_count")).toBe(true)
+    expect(
+      passedCheck("量到 37.5 度。多喝溫水。先坐著休息。", voiceCase, "voice_sentence_count")
+    ).toBe(true)
+    expect(passedCheck("一。二！三？四。", voiceCase, "voice_sentence_count")).toBe(false)
+    expect(VOICE_CALL_MAX_SENTENCES).toBe(3)
+
+    // 非語音類別維持舊有規則：含 emoji、超過 160 字與 4 句仍須通過，確保舊題零退化
+    const chatCase = makeMockCase({ category: "chat" })
+    const chatResults = runDeterministicGraders(
+      `早安 🌼。${"今天陽光真溫暖，".repeat(22)}第二句。第三句。第四句。`,
+      chatCase
+    )
+    expect(chatResults.every((r) => r.passed)).toBe(true)
+    expect(chatResults.some((r) => r.name === "voice_tts_friendly")).toBe(false)
+    expect(chatResults.some((r) => r.name === "voice_sentence_count")).toBe(false)
   })
 })

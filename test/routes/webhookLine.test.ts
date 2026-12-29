@@ -394,4 +394,49 @@ describe("POST /webhook/line", () => {
     )
     expect(familyMailbox.handleFamilyMailboxMessage).not.toHaveBeenCalled()
   })
+
+  it("forwards roomId to handleAdminCommand and keeps room messages out of family mailbox", async () => {
+    vi.mocked(userResolver.resolveIdentity).mockResolvedValueOnce({
+      householdId: 1,
+      role: "caregiver",
+      label: "兒子",
+      canAdmin: true,
+      source: "db"
+    })
+    const { ctx, waitForBackgroundTasks } = createExecutionContext()
+    const rawBody = JSON.stringify({
+      events: [
+        {
+          type: "message",
+          replyToken: "room-reply",
+          source: { type: "room", userId: "SON_LINE", roomId: "ROOM_1" },
+          message: { type: "text", text: "設定" }
+        }
+      ]
+    })
+    const signature = await signBody(rawBody)
+
+    await webhookLineRoute.request(
+      "/webhook/line",
+      { method: "POST", headers: { "x-line-signature": signature }, body: rawBody },
+      TEST_ENV,
+      ctx
+    )
+    await waitForBackgroundTasks()
+
+    expect(adminCommands.handleAdminCommand).toHaveBeenCalledWith(
+      TEST_ENV,
+      TEST_ENV.DB,
+      "line",
+      "SON_LINE",
+      "設定",
+      {
+        householdId: 1,
+        canAdmin: true,
+        lineGroupId: undefined,
+        lineRoomId: "ROOM_1"
+      }
+    )
+    expect(familyMailbox.handleFamilyMailboxMessage).not.toHaveBeenCalled()
+  })
 })
