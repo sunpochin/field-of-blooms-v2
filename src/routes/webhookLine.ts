@@ -8,9 +8,10 @@ import { verifyLineSignature } from "../line/signature"
 import { parseAudioEvents, parseOtherEvents, parseTextEvents } from "../line/eventParser"
 import type { LineWebhookBody } from "../line/types"
 import { replyText } from "../line/client"
-import { handleAdminCommand } from "../domain/adminCommands"
+import { handleAdminCommand, isAdmin } from "../domain/adminCommands"
 import { handleMomMessage } from "../domain/dailyFlow"
 import { handleFamilyMailboxMessage } from "../domain/familyMailbox"
+import { handleAdminNonImageWhileDrafting, handleAdminPhotoUpload } from "../domain/photoPrompts"
 import { resolveIdentity } from "../domain/userResolver"
 import { classifyIntent, isSharedFeatureIntent } from "../domain/stateMachine"
 import { sendOpsAlert } from "../ops/alert"
@@ -181,23 +182,50 @@ webhookLineRoute.post("/webhook/line", async (c) => {
       "LINE 貼圖／照片訊息處理失敗",
       async (userId) => {
         const identity = await resolveIdentity(env, env.DB, "line", userId)
-        // 只接住長輩傳的貼圖／照片，避免家人在群組貼圖時觸發小花田插話。
-        if (!identity || identity.role !== "elder") return
+        if (!identity) return
         if (event.groupId) await bindLineGroupIfUnset(env.DB, event.groupId, identity.householdId)
 
-        await handleMomMessage(
-          env,
-          env.DB,
-          userId,
-          {
-            channel: "line",
-            kind: "other",
-            lineReplyToken: event.replyToken,
-            lineReplyTargetId: event.groupId ?? event.roomId ?? userId
-          },
-          identity.householdId,
-          true
-        )
+        if (identity.role === "elder") {
+          await handleMomMessage(
+            env,
+            env.DB,
+            userId,
+            {
+              channel: "line",
+              kind: "other",
+              lineReplyToken: event.replyToken,
+              lineReplyTargetId: event.groupId ?? event.roomId ?? userId
+            },
+            identity.householdId,
+            true
+          )
+          return
+        }
+
+        // 群組與多人聊天室內家人貼圖／照片屬於日常交流，絕不插話；僅 1 對 1 私聊才承接管理員新增老照片懷舊題。
+        if (event.groupId || event.roomId) return
+        const isAuthorized = Boolean(identity.canAdmin || isAdmin(env, "line", userId))
+
+        if (event.messageType === "image" && event.messageId) {
+          await handleAdminPhotoUpload(env, env.DB, {
+            householdId: identity.householdId,
+            senderId: userId,
+            messageId: event.messageId,
+            replyToken: event.replyToken,
+            isAuthorized
+          })
+          return
+        }
+
+        if (isAuthorized) {
+          await handleAdminNonImageWhileDrafting(
+            env,
+            env.DB,
+            identity.householdId,
+            userId,
+            event.replyToken
+          )
+        }
       }
     )
   }

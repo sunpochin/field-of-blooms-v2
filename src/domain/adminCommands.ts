@@ -10,9 +10,10 @@ import { resendToday } from "./dailyFlow"
 import { daysAgoDateStr, formatTaipeiDateTime, todayDateStr, weekdayLabelTaipei } from "./time"
 import { formatParticipationStatsLine, formatWeeklyDigestMarkdown } from "./participationSummary"
 import { getHouseholdVoiceStatus, triggerHouseholdVoiceRing } from "../voice/voiceCallRoom"
+import { cancelPhotoPromptDraft, parsePhotoCommand, stagePhotoPromptDraft } from "./photoPrompts"
 
 const HELP_TEXT =
-  "可用指令：狀態｜設定｜開啟/關閉 <功能>｜避開主題／新增避開／移除避開（請私訊）｜立即出題｜跳過今天｜暫停｜恢復｜綁定此群組｜出題時間 HH｜打電話｜最近7天｜最近30天｜週摘要匯出"
+  "可用指令：狀態｜設定｜開啟/關閉 <功能>｜避開主題／新增避開／移除避開（請私訊）｜立即出題｜跳過今天｜暫停｜恢復｜綁定此群組｜出題時間 HH｜打電話｜新增照片 [問題]｜取消照片｜最近7天｜最近30天｜週摘要匯出"
 
 const WISDOM_LABELS: Record<repo.WisdomTradition, string> = {
   quran: "古蘭經",
@@ -397,6 +398,18 @@ export const handleAdminCommand = async (
   if (trimmed === "恢復") {
     await repo.setHouseholdPaused(db, householdId, false)
     return "已恢復，明天會照常出題"
+  }
+
+  const photoCommand = parsePhotoCommand(trimmed)
+  if (photoCommand) {
+    // 為了不干擾家庭群組與多人聊天室裡的日常照片分享，新增老照片懷舊題僅限 1 對 1 私聊進行。
+    if (isSharedChat) {
+      return "為了不洗版家庭群組，請改在「與小花田的 1 對 1 私聊」裡傳送「新增照片 問題」，再接著傳照片喔 📷"
+    }
+    if (photoCommand.action === "cancel") {
+      return cancelPhotoPromptDraft(db, householdId, senderId)
+    }
+    return stagePhotoPromptDraft(db, householdId, senderId, photoCommand)
   }
 
   if (trimmed === "打電話" || trimmed.startsWith("打電話 ")) {

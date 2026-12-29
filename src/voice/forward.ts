@@ -13,6 +13,7 @@ import { safeLog } from "../privacy/logGuard"
 import { todayDateStr } from "../domain/time"
 import * as repo from "../db/repo"
 import { getCaregiverLineTargetIds } from "../domain/memberDelivery"
+import { buildEphemeralVoiceKey } from "../config/r2Keys"
 
 export interface VoiceSource {
   channel: "line"
@@ -86,8 +87,11 @@ export const forwardVoiceToSon = async (
     return notifyFallback()
   }
 
-  // 加上隨機 UUID 防止公開網址僅靠時間戳被枚舉，也避免同毫秒併發覆寫。
-  const key = `voice/${todayDateStr()}-${Date.now()}-${crypto.randomUUID()}.m4a`
+  // 加上隨機 UUID 防止公開網址僅靠時間戳被枚舉，也避免同毫秒併發覆寫；並經由 r2Keys 護欄鎖定暫存語音前綴。
+  const key = buildEphemeralVoiceKey(
+    "voice/",
+    `${todayDateStr()}-${Date.now()}-${crypto.randomUUID()}.m4a`
+  )
   try {
     await env.VOICE_BUCKET.put(key, fetched.bytes, {
       httpMetadata: { contentType: fetched.mimeType }

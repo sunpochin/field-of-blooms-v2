@@ -42,13 +42,53 @@ Cloudflare Cron (*/10 * * * *)
 |---|---|---|
 | **對話引擎（B+C 方案）** | 以 `gemini-2.5-flash` 支援多輪自由聊天、7 天短期記憶、智慧追問與固定按鈕分流；經文解釋支援 `OPENAI_API_KEY` 切換 GPT，未設 key 則無縫退回 Gemini。 | v1 原案「完全不接 AI 自由聊天」過於僵化；改用 B+C 並以雙層測試護欄控管風險。 |
 | **照護安全與隱私隔離** | `sensitiveFilter` 阻擋失智／憂鬱／「妳忘了嗎」等禁詞（聊天上限 500 字、經文 `SCRIPTURE_MAX_REPLY_LENGTH = 900`）；`detectElderDistressSignal` 偵測跌倒／胸痛等紅旗詞即時私訊照護者；告警、週摘要與長輩語音備份優先私訊 `caregiver`，絕不貼進家庭群組；`safeLog` 嚴禁記錄對話原文。 | 將所有訊息統一貼進家庭群組（造成照護告警暴露與回音洗版）；或在 log 中印出使用者語音逐字稿。 |
-| **R2 語音與照片儲存** | TTS 與轉送語音一律附 `crypto.randomUUID()` 防枚舉與同毫秒覆寫；`durationMs` 夾限 `>= 1` ms 符合 LINE API；TTS 語音文字清洗自動略過 URL 與長段印尼文譯文（`MAX_SPEECH_LENGTH = 600`）。**實機注意**：`field-of-blooms-voice` 的 `expire-voice-90d` 規則目前套用全 prefix，正式匯入永久老照片前須限定該規則於 `voice/`、`tts/`、`mailbox/` 或拆分照片 bucket。 | 僅用日期與 `Date.now()` 當檔名（易遭枚舉與併發覆寫）。 |
+| **R2 語音與照片儲存** | `src/config/r2Keys.ts` 集中管理前綴常數與防誤刪護欄：暫存語音固定 `voice/`、`tts/`、`mailbox/`（附 `crypto.randomUUID()` 防枚舉與覆寫）；永久老照片固定 `photos/<householdId>/<uuid>.<ext>` 並以 `config` `prompt_household:<id>` 雙重隔離，免改 D1 schema。`scripts/check-r2-lifecycle.ts` 提供唯讀 lifecycle 檢查與安全範本。**實機注意**：`expire-voice-90d` 規則僅能套用於 `voice/`、`tts/`、`mailbox/`，絕對不可套用於全 bucket（空 prefix）或 `photos/`。 | 僅用日期與 `Date.now()` 當檔名（易遭枚舉與併發覆寫）；或將 lifecycle 刪除規則套用於全 bucket（會誤刪老照片）。 |
 | **排程冪等與 Fail-Loudly** | `scheduled()` 使用 `event.scheduledTime` 避免 >60s 延遲漏發；`tryClaimSlot` / `releaseClaimedSlot` 複用 `config` 表單一 SQLite UPSERT 搶佔 `last_sent_slot`；Queue 採單筆 `ack()`/`retry()` 隔離並於達上限時 `sendOpsAlert`；`sendOpsAlert` 查 D1 失敗時立刻退回 `env` 目標。 | 在 Cron 迴圈直接同步推播所有家庭（會觸發 Workers 50 併發 subrequest 上限）；或 D1 故障時連告警一起失效。 |
 | **多租戶設定與隔離** | `migrations/0009_household_settings.sql`（`households.settings_json`）搭配列尚未建立／欄位 `NULL` 時的 `config` 表 `household_settings:<id>` 退回機制，`listActiveHouseholdSettings` 批次查詢避免 N+1；只有 `householdId === 1` 才允許退回 `env` 個人化預設與 `config.family_facts`，`hasCaregiver: false` 的家庭自動省略看護與印尼文假設。 | 保留已全數套用完畢之 `no such table` / `no such column` 舊例外分支（徒增維護雜訊）；或讓第 2 戶以上繼承第 1 戶個人參數。 |
 | **兩層零飄移 LLM Eval** | `evals/cases.ts` 直接引用線上 `src/gemini/prompt.ts` 與 `sensitiveFilter.ts`（33 題合成案例，含 `voice_call` 8 題 TTS 朗讀友善／句數／倫理／紅旗詞／跨戶防洩漏 `forbiddenSubstrings`）；Layer 1 離線決定性硬閘門 + Layer 2 跨模型 LLM-as-a-Judge（fail-closed JSON）。PR 改動 prompt 時透過 `.github/workflows/eval.yml` 自動跑實機評測、比對基準線並發送 LINE／Telegram 私訊通知。 | 重度外部 eval 框架（增加依賴與 prompt 漂移風險）；或使用 self-hosted runner 跑公開 repo PR（有任意程式碼執行風險）。 |
 | **即時雙向語音通話（取代 20.4s 串行 Spike）** | 以 Cloudflare Durable Object（`VoiceCallRoom`）結合 WebSocket Hibernation 待機與 Gemini Multimodal Live API（`BidiGenerateContent`）雙向即時串流，搭配客廳平板 PWA 響鈴接聽（零境外來電 7 秒防詐警示與通話費），將原本三段串行（STT→LLM→TTS）實測 **P50=20.4s / P95=23.7s** 瓶頸重構為原生雙向低延遲通話，並設 3 分鐘硬熔斷防出站 WebSocket 長駐計費。 | 維持三段串行 HTTP 語音；或直接接 Twilio 外撥（受台灣電信境外來電 7 秒防詐語音警示干擾且無互動對話）。 |
 | **Open-Source Hygiene** | `wrangler.toml` 與 `.dev.vars` 列入 `.gitignore`；個人化稱呼與據點透過 `CAREGIVER_NAME`、`GATHERING_PLACE_NAME`、`ELDER_PROFILE_HINT` 注入；公開測試與 Eval 一律使用去識別化合成資料。 | 將舊私有儲存庫直接轉公開（歷史 commit 含真實 ID 與家庭細節）。 |
 | **輕量 PR 審查與合併閘門 (`reviewlatch.json`)** | 根目錄僅放無註解純政策檔 `reviewlatch.json`（鎖定 `baseBranches: ["main"]`、`releaseBranches: []`、GitHub Actions `test` `appId: 15368`、`coderabbitai[bot]` `coderabbit` 審查證據與 `squash` 合併），並由 `package.json` 的 `pr:status`、`pr:threads`、`pr:merge`、`agy:review-post` 直接呼叫 `$PATH` 上的共用 `reviewlatch` CLI。`eval` 因有 `paths:` 過濾不列入 `requiredChecks`，以免非 prompt PR 卡死。2026-12-29 起由 `codex` 切為 `coderabbit`，對齊公開 repo 採用 CodeRabbit 的設定，避免政策與實際審查 bot 不一致及 Codex usage limit 卡關。 | 複製整包 `vendor/reviewlatch` 原始碼進專案（違背方案 1 零冗餘瘦身原則）；在公開 `package.json` 硬編本機個人家目錄絕對路徑；或維持鎖定 `chatgpt-codex-connector[bot]` 與公開 repo 的 CodeRabbit 流程脫節。 |
+
+## 2026-12-29 — LINE 一鍵新增老照片懷舊題與 R2 防誤刪安全閥
+
+### English
+
+Implemented a two-step LINE 1-on-1 photo nostalgia upload flow for caregivers/admins, zero-migration multi-tenant photo prompt isolation, and centralized R2 anti-deletion guardrails without mutating live Cloudflare R2 buckets or D1 schema:
+
+1. **Two-Step DM Upload Flow (`src/domain/photoPrompts.ts`, `src/domain/adminCommands.ts`, `src/routes/webhookLine.ts`, `src/line/client.ts`)**:
+   - Because LINE cannot attach captions directly to `image` events, admins send `新增照片 [問題]｜[追問句]` (or `加照片` / `上傳照片` / `老照片`, cancelled via `取消照片`) in a 1-on-1 DM, staging a 10-minute draft under `config` key `photo_draft:<householdId>:<senderId>` after checking `containsBlockedWord` and length limits.
+   - Sending the image in 1-on-1 DM downloads the media via `fetchImageContent`, enforces a 10 MB cap and strict JPEG/PNG magic bytes, uploads to `photos/<householdId>/<uuid>.<ext>`, atomically inserts `prompts` (`category='photo'`) + `config` (`prompt_household:<id>`) via `db.batch()`, clears the draft, and replies confirmation (`replyToken` with DM `pushText` fallback).
+   - Non-admin DMs receive an explicit denial; group images/stickers from non-elders are ignored to avoid disrupting family chat. Unsolicited images without a draft, invalid formats, R2 failures, and D1 failures all fail loudly (with caregiver feedback, `sendOpsAlert`, best-effort R2 object cleanup on D1 failure, and draft retention for retry).
+2. **Zero-Migration Multi-Tenant Photo Isolation (`src/db/repo.ts`, `src/domain/dailyFlow.ts`)**:
+   - Added `createPhotoPrompt` using transactional `db.batch` + `last_insert_rowid()`.
+   - Updated `pickNextPrompt`, `pickRandomPromptByCategory`, and `getPromptById` with fail-closed `PROMPT_VISIBILITY_SQL`: photo URLs under `/photos/<n>/` must match `householdId`, `config` ownership `prompt_household:<id>` must match `householdId`, and legacy flat photo URLs are restricted strictly to household `1`.
+3. **Centralized R2 Prefix & Lifecycle Guardrails (`src/config/r2Keys.ts`, `scripts/check-r2-lifecycle.ts`, `scripts/import-photo.sh`)**:
+   - Consolidated all R2 writes (`forward.ts`, `tts.ts`, `familyMailbox.ts`, `photoPrompts.ts`) onto `buildEphemeralVoiceKey` (`voice/`, `tts/`, `mailbox/`) and `buildPhotoR2Key` (`photos/<householdId>/<uuid>.<ext>`).
+   - Added read-only `scripts/check-r2-lifecycle.ts` (`--example` / `--file`) to catch all-prefix (`""`) or `photos/`-overlapping deletion rules without touching live R2, and updated `scripts/import-photo.sh` to enforce `household_id`, JPEG/PNG extension checks, prefix checks, and atomic `prompts` + `config` inserts.
+4. **Rejected Alternatives**:
+   - Adding `migrations/0010_prompts_household_id.sql` right now (unnecessary schema churn and deploy-order coupling when `config` + URL path isolation deliver atomic fail-closed multi-tenancy immediately; can be promoted to an indexed column in a future schema pass).
+   - Silently turning every DM image into a prompt (would accidentally archive screenshots, bills, or medicine labels).
+   - Auto-mutating live Cloudflare R2 lifecycle rules from code or scripts (violates operational safety; lifecycle updates must be reviewed and applied manually).
+
+### 中文版
+
+上線「LINE 1 對 1 一鍵新增老照片懷舊題」與「R2 防誤刪安全閥」，在**不修改線上 D1 schema 與不主動異動線上 Cloudflare R2 設定**的前提下，完成端到端上傳、跨戶隔離與維運防呆：
+
+1. **兩段式私訊上傳流程（`src/domain/photoPrompts.ts`、`src/domain/adminCommands.ts`、`src/routes/webhookLine.ts`、`src/line/client.ts`）**：
+   - 因 LINE 圖片事件無法直接附帶文字說明，管理員先在 1 對 1 私聊傳「`新增照片 問題｜追問句`」（支援 `加照片`／`上傳照片`／`老照片`，可用 `取消照片` 取消），通過 `containsBlockedWord` 與長度檢查後暫存 10 分鐘草稿於 `config`（`photo_draft:<householdId>:<senderId>`）。
+   - 接著傳入 JPG/PNG 圖片即自動下載、檢查 10 MB 上限與檔案 magic bytes、上傳至 R2 `photos/<householdId>/<uuid>.<ext>`，並透過 `db.batch()` 原子寫入 `prompts` 與 `config`（`prompt_household:<id>`），完成後回覆確認（`replyToken` 失敗時自動退回 DM `pushText`）。
+   - 非管理員私訊傳圖明確拒絕；群組內非長輩的貼圖／照片完全不插話；未先下指令就傳圖、格式錯誤、R2 失敗或 D1 失敗一律明確回報並觸發告警（D1 失敗時盡力刪除剛上傳的 R2 副本並保留草稿方便重試）。
+2. **免 Migration 雙重跨戶隔離（`src/db/repo.ts`、`src/domain/dailyFlow.ts`）**：
+   - 新增交易型 `createPhotoPrompt`；在 `pickNextPrompt`、`pickRandomPromptByCategory`、`getPromptById` 全面套用 fail-closed `PROMPT_VISIBILITY_SQL`（同時比對 `config` 歸屬與 URL `/photos/<n>/` 路徑），舊版扁平 `photos/` 照片嚴格限定只有第 1 戶可見。
+3. **集中化 R2 前綴與生命週期安全閥（`src/config/r2Keys.ts`、`scripts/check-r2-lifecycle.ts`、`scripts/import-photo.sh`）**：
+   - 所有語音暫存寫入（`forward.ts`、`tts.ts`、`familyMailbox.ts`）改走 `buildEphemeralVoiceKey`（限定 `voice/`、`tts/`、`mailbox/`），老照片改走 `buildPhotoR2Key`（限定 `photos/<householdId>/`）。
+   - 新增唯讀檢查工具 `scripts/check-r2-lifecycle.ts`（`--example`／`--file`）攔截全 bucket（空 prefix）或覆蓋 `photos/` 的刪除規則，並更新 `scripts/import-photo.sh` 支援 `household_id`、副檔名檢查、前綴護欄與原子寫入。
+4. **排除方案**：立刻新增 `migrations/0010_prompts_household_id.sql`（增加部署順序耦合與遠端 migration 成本，後續多租戶重整時可再升級為原生欄位）；自動將任何私訊圖片直接收進題庫（易誤存帳單或截圖）；由程式自動改動線上 R2 lifecycle 設定（違反維運安全原則）。
+
+### 小朋友版
+
+以前想幫長輩加一張老照片，得用電腦打指令慢慢上傳，而且還怕倉庫（R2）每 90 天大掃除時不小心把珍貴的老照片也一起丟掉！現在家人只要跟小花田說悄悄話「新增照片 這張是誰呀？」，再把照片傳過去，小花田就會自己檢查是不是真的照片、收進專屬家庭的「永久相簿抽屜（`photos/`）」裡面，貼好門牌（只有自己家看得到，別人家不會偷看到），再跟家人說「收好囉，不會被 90 天大掃除丟掉！」。另外我們也做了一個只看不改的小警報器（`check-r2-lifecycle.ts`），幫忙檢查倉庫大掃除清單是不是只清語音、絕不碰老照片，如果有問題馬上大聲提醒！
 
 ## 2026-12-26 — Plan 1 Phase 1 結構瘦身（移除死碼、已停用通道與歷史日記）
 

@@ -181,7 +181,7 @@ export const askToday = async (
     return
   }
 
-  const prompt = await repo.pickNextPrompt(db, today)
+  const prompt = await repo.pickNextPrompt(db, today, undefined, householdId)
   if (!prompt) {
     safeLog({ type: "ask_failed_no_prompt" })
     await sendOpsAlert("今天沒有可用的題目（題庫可能是空的），出題失敗", env, householdId)
@@ -218,7 +218,7 @@ export const resendToday = async (
     await askToday(env, db, householdId)
     return
   }
-  const prompt = await repo.getPromptById(db, session.prompt_id)
+  const prompt = await repo.getPromptById(db, session.prompt_id, householdId)
   if (prompt) {
     await pushPhotoIfAny(env, db, prompt.image_url, householdId)
     await pushToMomWithAlert(env, db, prompt.text_zh, true, undefined, householdId, "resend_today")
@@ -328,10 +328,12 @@ export const handleMomMessage = async (
   const session = paused ? null : await repo.getSessionByDate(db, today, householdId)
 
   if (session && intent === "SKIP" && session.state === "ASKED") {
-    const newPrompt = await repo.pickNextPrompt(db, today, session.prompt_id)
+    const newPrompt = await repo.pickNextPrompt(db, today, session.prompt_id, householdId)
     if (!newPrompt) return
     await repo.reassignSessionPrompt(db, session.id, newPrompt.id)
     await repo.markPromptSent(db, newPrompt.id, today)
+    // 換題抽到老照片懷舊題時比照 askToday / resendToday 先推圖再送題目文字，避免只看到文字問照片。
+    await pushPhotoIfAny(env, db, newPrompt.image_url, householdId)
     await sendReply(newPrompt.text_zh, true, "skip")
     safeLog({ type: "mom_skip_requested" })
     return
@@ -346,7 +348,7 @@ export const handleMomMessage = async (
 
   if (intent === "MUSIC") {
     await declineActiveSession(db, session, "music")
-    const prompt = await repo.pickRandomPromptByCategory(db, "music")
+    const prompt = await repo.pickRandomPromptByCategory(db, "music", undefined, householdId)
     if (prompt) {
       await sendReply(prompt.text_zh, true, "music")
       safeLog({ type: "mom_music_requested", detail: String(prompt.id) })
@@ -415,7 +417,7 @@ export const handleMomMessage = async (
       await repo.recordAnswer(db, session.id, msg.channel, answerType, durationSec)
       await repo.updateSessionState(db, session.id, "FOLLOWED_UP")
 
-      const prompt = await repo.getPromptById(db, session.prompt_id)
+      const prompt = await repo.getPromptById(db, session.prompt_id, householdId)
       const reply =
         (await generateMomReply(env, db, {
           mode: "follow_up",

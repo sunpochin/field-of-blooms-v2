@@ -6,6 +6,7 @@ import type { Env } from "../config/env"
 import { callGeminiTts } from "../gemini/client"
 import { safeLog } from "../privacy/logGuard"
 import { todayDateStr } from "../domain/time"
+import { buildEphemeralVoiceKey } from "../config/r2Keys"
 
 // LINE 官方文件只承認 m4a，但實測（2026-07-06，Android/iOS 皆有人驗證）
 // 手機端用系統播放器、WAV 播放正常。WAV 可以在 Worker 內純 TS 產生
@@ -104,8 +105,11 @@ export const synthesizeToR2 = async (env: Env, text: string): Promise<Synthesize
   try {
     const pcm = base64ToBytes(pcmB64)
     const wav = wavFromPcm(pcm)
-    // 加上隨機 UUID 防止公開 R2 網址遭時間戳枚舉或併發寫入覆蓋。
-    const key = `tts/${todayDateStr()}-${Date.now()}-${crypto.randomUUID()}.wav`
+    // 加上隨機 UUID 防止公開 R2 網址遭時間戳枚舉或併發寫入覆蓋；並經由 r2Keys 護欄鎖定暫存語音前綴。
+    const key = buildEphemeralVoiceKey(
+      "tts/",
+      `${todayDateStr()}-${Date.now()}-${crypto.randomUUID()}.wav`
+    )
 
     await env.VOICE_BUCKET.put(key, wav, { httpMetadata: { contentType: "audio/wav" } })
 
