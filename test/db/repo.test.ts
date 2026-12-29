@@ -88,6 +88,46 @@ describe("getParticipationStats", () => {
     expect(stats.answeredDays).toBe(2)
     expect(stats.declinedDays).toBe(1)
     expect(stats.avgVoiceDurationSec).toBe(30)
+    expect(stats.voiceCallCount).toBe(0)
+    expect(stats.voiceCallMissedCount).toBe(0)
+    expect(stats.voiceCallTotalDurationSec).toBe(0)
+  })
+
+  it("aggregates voice call stats from config per household without prefix collision (1 vs 10)", async () => {
+    const fake = new FakeD1()
+    await repo.recordVoiceCallStats(asD1(fake), 1, "2026-07-01", {
+      answeredCalls: 1,
+      durationSec: 65,
+      turns: 4
+    })
+    await repo.recordVoiceCallStats(asD1(fake), 1, "2026-07-01", {
+      answeredCalls: 1,
+      missedCalls: 1,
+      durationSec: 55,
+      turns: 3
+    })
+    // 日期早於查詢起點與他戶 householdId=10 都不應被誤算進 household 1
+    await repo.recordVoiceCallStats(asD1(fake), 1, "2026-06-20", {
+      answeredCalls: 9,
+      durationSec: 900
+    })
+    await repo.recordVoiceCallStats(asD1(fake), 10, "2026-07-02", {
+      answeredCalls: 5,
+      missedCalls: 2,
+      durationSec: 300
+    })
+    await repo.setConfig(asD1(fake), "voice_call_stats:1:2026-07-03", "{not-json")
+
+    const hh1 = await repo.getParticipationStats(asD1(fake), "2026-07-01", 1)
+    expect(hh1.voiceCallCount).toBe(2)
+    expect(hh1.voiceCallMissedCount).toBe(1)
+    expect(hh1.voiceCallTotalDurationSec).toBe(120)
+    expect(hh1.voiceCallTurnCount).toBe(7)
+
+    const hh10 = await repo.getParticipationStats(asD1(fake), "2026-07-01", 10)
+    expect(hh10.voiceCallCount).toBe(5)
+    expect(hh10.voiceCallMissedCount).toBe(2)
+    expect(hh10.voiceCallTotalDurationSec).toBe(300)
   })
 })
 

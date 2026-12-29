@@ -1,13 +1,16 @@
-// 檔案用途：Cloudflare Durable Object 語音通話房間，負責客廳平板待機 Hibernation WebSocket、遠端響鈴廣播、家人語音留言通知與 Gemini Live 雙向音訊橋接。
+// 檔案用途：Cloudflare Durable Object 語音通話房間，負責客廳平板待機 Hibernation WebSocket、心跳追蹤、遠端響鈴廣播、家人語音留言通知、通話回報與 Gemini Live 雙向音訊橋接。
 // 所在層：src/voice；由 src/routes/voiceCall.ts 透過 VOICE_CALL_ROOM binding 調度，並於 src/index.ts 匯出類別。
-// 主要關聯：src/voice/liveProtocol.ts、src/domain/familyMailbox.ts、src/gemini/prompt.ts、src/domain/chat.ts 與 src/privacy/sensitiveFilter.ts。
+// 主要關聯：src/voice/liveProtocol.ts、src/domain/familyMailbox.ts、src/gemini/prompt.ts、src/domain/chat.ts、src/domain/participationSummary.ts、src/ops/alert.ts 與 src/privacy/sensitiveFilter.ts。
 
 import type { Env } from "../config/env"
 import * as repo from "../db/repo"
 import { loadHouseholdPersonaOptions } from "../domain/chat"
 import { getCaregiverLineTargetIds } from "../domain/memberDelivery"
+import { formatDurationZh } from "../domain/participationSummary"
+import { todayDateStr } from "../domain/time"
 import { buildVoiceCallSystemPrompt, type ChatTurn } from "../gemini/prompt"
 import { pushText as linePush } from "../line/client"
+import { sendOpsAlert } from "../ops/alert"
 import { safeLog } from "../privacy/logGuard"
 import { detectElderDistressSignal } from "../privacy/sensitiveFilter"
 import {
@@ -26,6 +29,7 @@ const DEFAULT_TTS_VOICE = "Leda"
 // 保留 90 秒讓長輩從其他房間慢慢走到客廳平板接聽，避免急著起身跌倒或來不及接起。
 const PENDING_RING_TTL_MS = 90_000
 const PENDING_RING_STORAGE_KEY = "pendingRing"
+const LAST_HEARTBEAT_STORAGE_KEY = "lastHeartbeatAt"
 // 家人語音留言保留 7 天未讀提示，避免平板斷線重連或長輩隔天看螢幕時錯過留言；實際 R2 音檔保留 90 天。
 const PENDING_MAILBOX_VOICE_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const PENDING_MAILBOX_VOICE_STORAGE_KEY = "pendingMailboxVoice"
@@ -35,6 +39,14 @@ const KINSHIP_LABEL_PATTERN =
   /^(?:[大小二三四五老表堂外內]?(?:兒子|女兒|孫子|孫女|孫輩|媳婦|女婿|哥哥|姐姐|姊姊|弟弟|妹妹|阿姨|叔叔|伯伯|姑姑|舅舅|爸爸|媽媽|阿公|阿嬤|老公|老婆|先生|太太|姪子|姪女|外甥|外甥女)|家人|親友|照護者|照顧者|看護)$/
 const DEFAULT_CALL_GREETING =
   "請以小花田的身分用一句溫暖親切的台語或國語習慣問候開場，跟她打聲招呼並問一個具體輕鬆的小問題。"
+
+export interface VoiceCallRoomStatus {
+  standbyCount: number
+  online: boolean
+  inCall: boolean
+  activeCallId: string | null
+  lastHeartbeatAt: number | null
+}
 
 export interface MailboxVoicePayload {
   messageId: string
@@ -53,6 +65,7 @@ export interface VoiceCallRoomDeps {
 
 interface PendingRing {
   callId: string
+  householdId?: number
   reason: string
   greetingPrompt: string
   ringingAt: number
@@ -85,6 +98,63 @@ interface ActiveCallSession {
   cleanedUp: boolean
   distressAlerted: boolean
   distressAlertPromise: Promise<void> | null
+  opsAlerted: boolean
+}
+
+const formatCallEndReason = (reason: string): string => {
+  if (reason === "client_hangup" || reason === "client_closed") return "已掛斷"
+  if (reason === "max_duration_reached") return "已達單次最長 3 分鐘上限"
+  if (reason === "idle_timeout") return "無語音互動自動結束"
+  if (reason === "gemini_closed" || reason === "gemini_error") return "系統連線中斷"
+  if (reason === "replaced_by_new_call") return "重新發起新通話"
+  if (reason === "client_error") return "平板連線中斷"
+  return "通話結束"
+}
+
+const formatCallEndedCaregiverMessage = (
+  durationSec: number,
+  turnCount: number,
+  reason: string
+): string =>
+  [
+    "📞 小花田語音通話已結束",
+    `通話時長：${formatDurationZh(durationSec)}`,
+    `對話輪數：${turnCount} 輪`,
+    `結束方式：${formatCallEndReason(reason)}`
+  ].join("\n")
+
+const isGeminiFailureReason = (reason: string): boolean =>
+  reason === "gemini_error" ||
+  reason === "gemini_closed" ||
+  reason === "gemini_setup_failed" ||
+  reason === "max_duration_reached" ||
+  reason === "idle_timeout"
+
+const safeCloseCodeFromEvent = (event: unknown): number | null => {
+  if (!event || typeof event !== "object") return null
+  const code = Reflect.get(event, "code")
+  return typeof code === "number" && Number.isFinite(code) ? code : null
+}
+
+const parseVoiceCallRoomStatus = (raw: unknown): VoiceCallRoomStatus | null => {
+  if (!raw || typeof raw !== "object") return null
+  const standbyCount = Reflect.get(raw, "standbyCount")
+  const inCall = Reflect.get(raw, "inCall")
+  const online = Reflect.get(raw, "online")
+  const activeCallId = Reflect.get(raw, "activeCallId")
+  const lastHeartbeatAt = Reflect.get(raw, "lastHeartbeatAt")
+  if (typeof standbyCount !== "number" || !Number.isFinite(standbyCount)) return null
+  if (typeof inCall !== "boolean") return null
+  return {
+    standbyCount,
+    online: typeof online === "boolean" ? online : standbyCount > 0 || inCall,
+    inCall,
+    activeCallId: typeof activeCallId === "string" ? activeCallId : null,
+    lastHeartbeatAt:
+      typeof lastHeartbeatAt === "number" && Number.isFinite(lastHeartbeatAt)
+        ? lastHeartbeatAt
+        : null
+  }
 }
 
 const jsonResponse = (body: unknown, status = 200): Response =>
@@ -165,6 +235,8 @@ export class VoiceCallRoom implements DurableObject {
 
   private pendingRing: PendingRing | null = null
   private pendingRingVersion = 0
+  private lastHeartbeatAt: number | null = null
+  private lastHeartbeatVersion = 0
   private pendingMailboxVoice: PendingMailboxVoice | null = null
   private pendingMailboxVersion = 0
   private activeSession: ActiveCallSession | null = null
@@ -242,25 +314,41 @@ export class VoiceCallRoom implements DurableObject {
     return voice
   }
 
-  // 待機期間 DO 會進入 Hibernation 而清空記憶體欄位，因此來電響鈴必須落盤到 ctx.storage。
+  // 待機期間 DO 會進入 Hibernation 而清空記憶體欄位，因此來電響鈴與 90 秒未接聽 alarm 必須落盤到 ctx.storage。
   private async savePendingRing(ring: PendingRing | null): Promise<void> {
     this.pendingRingVersion++
     this.pendingRing = ring
     if (ring) {
       await this.ctx.storage.put(PENDING_RING_STORAGE_KEY, ring)
+      await this.ctx.storage.setAlarm?.(ring.ringingAt + PENDING_RING_TTL_MS)
     } else {
       await this.ctx.storage.delete(PENDING_RING_STORAGE_KEY)
+      await this.ctx.storage.deleteAlarm?.()
     }
   }
 
-  private async loadFreshPendingRing(): Promise<PendingRing | null> {
-    if (this.pendingRing) {
-      if (this.now() - this.pendingRing.ringingAt > PENDING_RING_TTL_MS) {
-        await this.savePendingRing(null)
-        return null
-      }
-      return this.pendingRing
+  private async recordHeartbeat(): Promise<number> {
+    const ts = this.now()
+    this.lastHeartbeatVersion++
+    this.lastHeartbeatAt = ts
+    await this.ctx.storage.put(LAST_HEARTBEAT_STORAGE_KEY, ts)
+    return ts
+  }
+
+  private async loadLastHeartbeatAt(): Promise<number | null> {
+    if (this.lastHeartbeatAt !== null) return this.lastHeartbeatAt
+    const versionBeforeRead = this.lastHeartbeatVersion
+    const saved = (await this.ctx.storage.get<number>(LAST_HEARTBEAT_STORAGE_KEY)) ?? null
+    // 讀取 storage 期間若有新心跳到達，不可用舊值覆蓋最新時間戳。
+    if (versionBeforeRead !== this.lastHeartbeatVersion) {
+      return this.lastHeartbeatAt
     }
+    this.lastHeartbeatAt = typeof saved === "number" && Number.isFinite(saved) ? saved : null
+    return this.lastHeartbeatAt
+  }
+
+  private async loadPendingRingRaw(): Promise<PendingRing | null> {
+    if (this.pendingRing) return this.pendingRing
     const versionBeforeRead = this.pendingRingVersion
     const ring = (await this.ctx.storage.get<PendingRing>(PENDING_RING_STORAGE_KEY)) ?? null
     // 若 await storage.get 期間有新的響鈴寫入或清除，不可用舊讀取結果覆寫最新狀態。
@@ -268,12 +356,96 @@ export class VoiceCallRoom implements DurableObject {
       return this.pendingRing
     }
     if (!ring) return null
-    if (this.now() - ring.ringingAt > PENDING_RING_TTL_MS) {
-      await this.savePendingRing(null)
-      return null
-    }
     this.pendingRing = ring
     return ring
+  }
+
+  private async handleExpiredPendingRing(ring: PendingRing): Promise<void> {
+    // 同步核對並清空記憶體 callId，確保 alarm() 與重連補推併發時只會送出一次未接聽通知。
+    if (!this.pendingRing || this.pendingRing.callId !== ring.callId) return
+    await this.savePendingRing(null)
+
+    const householdId = ring.householdId ?? repo.DEFAULT_HOUSEHOLD_ID
+    try {
+      await repo.recordVoiceCallStats(
+        this.env.DB,
+        householdId,
+        todayDateStr(new Date(ring.ringingAt)),
+        { missedCalls: 1 }
+      )
+    } catch {
+      safeLog({ type: "voice_call_stat_persist_failed", detail: String(householdId) })
+    }
+
+    safeLog({ type: "voice_call_ring_missed", detail: String(householdId) })
+    await this.notifyCaregivers(
+      householdId,
+      "📵 小花田剛才響鈴 90 秒未接聽\n若方便，稍後可再傳「打電話」或親自關心長輩。",
+      "voice_call_missed_push_failed"
+    )
+  }
+
+  private async loadFreshPendingRing(): Promise<PendingRing | null> {
+    const ring = await this.loadPendingRingRaw()
+    if (!ring) return null
+    if (this.now() - ring.ringingAt >= PENDING_RING_TTL_MS) {
+      await this.handleExpiredPendingRing(ring)
+      return null
+    }
+    return ring
+  }
+
+  private async notifyCaregivers(
+    householdId: number,
+    text: string,
+    errorLogType: string
+  ): Promise<void> {
+    try {
+      const targets = await getCaregiverLineTargetIds(this.env.DB, this.env, householdId)
+      if (targets.length === 0) return
+      const results = await Promise.all(
+        targets.map((id) => linePush(id, text, this.env.LINE_CHANNEL_ACCESS_TOKEN))
+      )
+      if (results.every((ok) => !ok)) {
+        safeLog({ type: errorLogType, detail: String(householdId) })
+      }
+    } catch {
+      safeLog({ type: errorLogType, detail: String(householdId) })
+    }
+  }
+
+  private async alertGeminiFailureOnce(
+    session: ActiveCallSession,
+    reason: string,
+    closeCode: number | null = null
+  ): Promise<void> {
+    if (session.opsAlerted) return
+    session.opsAlerted = true
+    const stage = session.geminiReady ? "通話中途異常中斷" : "連線／設定失敗"
+    const codeNote = closeCode !== null ? `（close code=${closeCode}）` : ""
+    safeLog({
+      type: "voice_call_gemini_failure",
+      status: closeCode ?? undefined,
+      detail: `reason=${reason},ready=${session.geminiReady}`
+    })
+    await sendOpsAlert(
+      `Gemini Live ${stage}：${reason}${codeNote}，請檢查 API 金鑰、模型設定或網路狀態`,
+      this.env,
+      session.householdId
+    )
+  }
+
+  // Durable Object 定時喚醒：響鈴滿 90 秒仍未被接聽或婉拒時，記錄未接統計並私訊照護者。
+  async alarm(): Promise<void> {
+    const ring = await this.loadPendingRingRaw()
+    if (!ring) return
+    const elapsedMs = this.now() - ring.ringingAt
+    if (elapsedMs < PENDING_RING_TTL_MS) {
+      // 若平台提早喚醒 alarm，補排回正確到期時間，避免提前誤發未接通知。
+      await this.ctx.storage.setAlarm?.(ring.ringingAt + PENDING_RING_TTL_MS)
+      return
+    }
+    await this.handleExpiredPendingRing(ring)
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -286,18 +458,43 @@ export class VoiceCallRoom implements DurableObject {
       } catch {
         // 允許無 body 的預設響鈴呼叫
       }
+      const householdId = parsePositiveInt(
+        body.householdId !== undefined ? String(body.householdId) : null,
+        repo.DEFAULT_HOUSEHOLD_ID
+      )
       const callId = crypto.randomUUID()
       const reason = body.reason?.trim() || "家人請小花田打電話來陪您聊天"
       const greetingPrompt = body.greetingPrompt?.trim() || DEFAULT_CALL_GREETING
-      await this.savePendingRing({ callId, reason, greetingPrompt, ringingAt: this.now() })
-
-      const delivered = this.broadcastStandby({
-        type: "incoming_call",
+      await this.savePendingRing({
         callId,
+        householdId,
         reason,
-        ringTimeoutMs: PENDING_RING_TTL_MS
+        greetingPrompt,
+        ringingAt: this.now()
       })
+
+      const standbyCount = this.ctx.getWebSockets("standby").filter((ws) => {
+        const attached = getAttachedHouseholdId(ws)
+        return attached === null || attached === householdId
+      }).length
+      const delivered = this.broadcastStandby(
+        {
+          type: "incoming_call",
+          callId,
+          reason,
+          ringTimeoutMs: PENDING_RING_TTL_MS
+        },
+        householdId
+      )
       safeLog({ type: "voice_call_ring_requested", status: delivered })
+      // 若房間確實有待機 socket 卻一則都送不出去，代表連線寫入異常，必須立即告警而非無聲吞掉。
+      if (standbyCount > 0 && delivered === 0) {
+        await sendOpsAlert(
+          "客廳平板響鈴送達失敗（偵測到待機連線但訊息無法送出）",
+          this.env,
+          householdId
+        )
+      }
       return jsonResponse({ delivered, callId })
     }
 
@@ -376,11 +573,17 @@ export class VoiceCallRoom implements DurableObject {
     }
 
     if (request.method === "GET" && url.pathname === "/internal/status") {
-      return jsonResponse({
-        standbyCount: this.ctx.getWebSockets("standby").length,
-        inCall: Boolean(this.activeSession),
-        activeCallId: this.activeSession?.callId ?? null
-      })
+      const standbyCount = this.ctx.getWebSockets("standby").length
+      const inCall = Boolean(this.activeSession)
+      const lastHeartbeatAt = await this.loadLastHeartbeatAt()
+      const status: VoiceCallRoomStatus = {
+        standbyCount,
+        online: standbyCount > 0 || inCall,
+        inCall,
+        activeCallId: this.activeSession?.callId ?? null,
+        lastHeartbeatAt
+      }
+      return jsonResponse(status)
     }
 
     if (url.pathname === "/ws") {
@@ -398,6 +601,7 @@ export class VoiceCallRoom implements DurableObject {
         // 只有純待機長連線走 Hibernation API（0 記憶體駐留計費）；實際通話因連出 Gemini WS 本就釘住記憶體，改用一般 accept()。
         this.ctx.acceptWebSocket(server, ["standby"])
         server.serializeAttachment?.({ householdId, mode: "standby" })
+        await this.recordHeartbeat()
         safeSendJson(server, { type: "ready", mode: "standby" })
         const [freshRing, freshMailbox] = await Promise.all([
           this.loadFreshPendingRing(),
@@ -433,6 +637,8 @@ export class VoiceCallRoom implements DurableObject {
       }
 
       if (!this.env.GEMINI_API_KEY) {
+        safeLog({ type: "voice_call_missing_gemini_key", detail: String(householdId) })
+        await sendOpsAlert("語音通話無法啟動：未設定 GEMINI_API_KEY", this.env, householdId)
         return jsonResponse({ error: "GEMINI_API_KEY is not configured" }, 503)
       }
 
@@ -486,8 +692,13 @@ export class VoiceCallRoom implements DurableObject {
     const callIdField = typeof parsedRaw.callId === "string" ? parsedRaw.callId : undefined
     const messageIdField = typeof parsedRaw.messageId === "string" ? parsedRaw.messageId : undefined
     if (type === "ping") {
+      await this.recordHeartbeat()
       safeSendJson(ws, { type: "pong" })
+    } else if (type === "heartbeat") {
+      const ts = await this.recordHeartbeat()
+      safeSendJson(ws, { type: "heartbeat_ack", ts })
     } else if (type === "decline_call") {
+      await this.recordHeartbeat()
       const freshRing = await this.loadFreshPendingRing()
       if (callIdField && freshRing && callIdField !== freshRing.callId) {
         return
@@ -496,6 +707,7 @@ export class VoiceCallRoom implements DurableObject {
       await this.savePendingRing(null)
       this.broadcastStandby({ type: "call_declined", callId })
     } else if (type === "mailbox_voice_dismiss") {
+      await this.recordHeartbeat()
       const freshMailbox = await this.loadFreshPendingMailboxVoice()
       const senderHouseholdId = getAttachedHouseholdId(ws)
       if (
@@ -558,6 +770,11 @@ export class VoiceCallRoom implements DurableObject {
       safeLog({ type: "voice_call_bridge_init_failed" })
       safeSendJson(clientWs, { type: "call_ended", reason: "init_failed" })
       safeCloseWs(clientWs, 1011, "init_failed")
+      await sendOpsAlert(
+        "語音通話初始化失敗（無法建立 Gemini Live 連線），請檢查 API 金鑰與資料庫狀態",
+        this.env,
+        householdId
+      )
       return
     }
 
@@ -582,6 +799,7 @@ export class VoiceCallRoom implements DurableObject {
       cleanedUp: false,
       distressAlerted: false,
       distressAlertPromise: null,
+      opsAlerted: false,
       maxTimer: setTimeout(() => {
         void this.endCall(session, "max_duration_reached")
       }, maxDurationMs),
@@ -605,7 +823,9 @@ export class VoiceCallRoom implements DurableObject {
         voiceName: this.env.GEMINI_TTS_VOICE?.trim() || DEFAULT_TTS_VOICE,
         systemInstruction
       })
-      safeSendJson(geminiWs, setupPayload)
+      if (!safeSendJson(geminiWs, setupPayload)) {
+        void this.endCall(session, "gemini_setup_failed")
+      }
     }
 
     if (geminiWs.readyState === 1) {
@@ -617,8 +837,8 @@ export class VoiceCallRoom implements DurableObject {
     geminiWs.addEventListener("message", (event) => {
       void this.handleGeminiMessage(session, event.data, maxDurationMs, greetingPrompt)
     })
-    geminiWs.addEventListener("close", () => {
-      void this.endCall(session, "gemini_closed")
+    geminiWs.addEventListener("close", (event) => {
+      void this.endCall(session, "gemini_closed", safeCloseCodeFromEvent(event))
     })
     geminiWs.addEventListener("error", () => {
       void this.endCall(session, "gemini_error")
@@ -765,7 +985,11 @@ export class VoiceCallRoom implements DurableObject {
     }
   }
 
-  private async endCall(session: ActiveCallSession, reason: string): Promise<void> {
+  private async endCall(
+    session: ActiveCallSession,
+    reason: string,
+    closeCode: number | null = null
+  ): Promise<void> {
     if (session.cleanedUp) return
     session.cleanedUp = true
     clearTimeout(session.maxTimer)
@@ -791,7 +1015,55 @@ export class VoiceCallRoom implements DurableObject {
       status: durationSec,
       detail: `reason=${reason},turns=${session.turnCount},p50TtfaMs=${p50TtfaMs}`
     })
+
+    // 連線失敗、設定未完成或通話中途 Gemini 非正常關閉（closeCode !== 1000）皆須立即告警，避免無聲斷線；
+    // 未完成連線設定者不計入已完成通話統計以免污染週摘要。
+    if (
+      reason === "gemini_error" ||
+      (!session.geminiReady && isGeminiFailureReason(reason)) ||
+      (reason === "gemini_closed" && closeCode !== 1000)
+    ) {
+      await this.alertGeminiFailureOnce(session, reason, closeCode)
+    }
+    if (!session.geminiReady) return
+
+    try {
+      await repo.recordVoiceCallStats(
+        this.env.DB,
+        session.householdId,
+        todayDateStr(new Date(session.startedAt)),
+        {
+          answeredCalls: 1,
+          durationSec,
+          turns: session.turnCount
+        }
+      )
+    } catch {
+      safeLog({ type: "voice_call_stat_persist_failed", detail: String(session.householdId) })
+    }
+
+    // 避免瞬間連點覆寫的空通話重複洗版照護者私訊。
+    if (reason === "replaced_by_new_call" && durationSec === 0 && session.turnCount === 0) return
+
+    await this.notifyCaregivers(
+      session.householdId,
+      formatCallEndedCaregiverMessage(durationSec, session.turnCount, reason),
+      "voice_call_summary_push_failed"
+    )
   }
+}
+
+// 供管理員「狀態」指令查詢客廳平板待機連線數與最後心跳時間；未綁定 VOICE_CALL_ROOM 時安全回 null。
+export const getHouseholdVoiceStatus = async (
+  env: Env,
+  householdId: number
+): Promise<VoiceCallRoomStatus | null> => {
+  if (!env.VOICE_CALL_ROOM) return null
+  const id = env.VOICE_CALL_ROOM.idFromName(`household-${householdId}`)
+  const stub = env.VOICE_CALL_ROOM.get(id)
+  const response = await stub.fetch("https://voice-room.internal/internal/status")
+  if (!response.ok) return null
+  return parseVoiceCallRoomStatus(await response.json())
 }
 
 // 供排程或 LINE admin 指令喚醒指定家庭的待機平板響鈴；未綁定 VOICE_CALL_ROOM 時安全回 null。

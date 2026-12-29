@@ -58,6 +58,55 @@ describe("handleAdminCommand", () => {
   it("狀態 reports no question yet when nothing was asked today", async () => {
     const result = await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "狀態")
     expect(result).toContain("尚未出題")
+    expect(result).toContain("客廳平板：尚未啟用")
+  })
+
+  it("狀態 reports living room tablet online/offline status and Taipei heartbeat time", async () => {
+    const lastHeartbeatAt = Date.parse("2026-07-06T02:15:00Z") // 台北 10:15
+    const statusFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            standbyCount: 1,
+            online: true,
+            inCall: false,
+            activeCallId: null,
+            lastHeartbeatAt
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            standbyCount: 0,
+            online: false,
+            inCall: false,
+            activeCallId: null,
+            lastHeartbeatAt
+          }),
+          { status: 200 }
+        )
+      )
+      .mockRejectedValueOnce(new Error("DO down"))
+
+    const envWithDo = {
+      ...baseEnv,
+      VOICE_CALL_ROOM: {
+        idFromName: vi.fn((n: string) => n as unknown as DurableObjectId),
+        get: vi.fn(() => ({ fetch: statusFetch }))
+      } as unknown as DurableObjectNamespace
+    }
+
+    const onlineReply = await handleAdminCommand(envWithDo, asD1(fake), "line", "SON_LINE", "狀態")
+    expect(onlineReply).toContain("客廳平板：在線待機中 🟢（最後心跳：2026-07-06 10:15）")
+
+    const offlineReply = await handleAdminCommand(envWithDo, asD1(fake), "line", "SON_LINE", "狀態")
+    expect(offlineReply).toContain("客廳平板：已離線 🔴（最後心跳：2026-07-06 10:15）")
+
+    const errReply = await handleAdminCommand(envWithDo, asD1(fake), "line", "SON_LINE", "狀態")
+    expect(errReply).toContain("客廳平板：狀態查詢失敗 ⚠️")
   })
 
   it("暫停／恢復 round-trip through households", async () => {
@@ -426,5 +475,15 @@ describe("handleAdminCommand", () => {
       "打電話"
     )
     expect(offlineReply).toContain("目前沒有待機連線中的平板")
+
+    const lineClient = await import("../../src/line/client")
+    ringFetch.mockRejectedValueOnce(new Error("DO timeout"))
+    const errReply = await handleAdminCommand(envWithDo, asD1(fake), "line", "SON_LINE", "打電話")
+    expect(errReply).toContain("暫時性錯誤")
+    expect(lineClient.pushText).toHaveBeenCalledWith(
+      "SON_LINE",
+      expect.stringContaining("小花田告警"),
+      "line-token"
+    )
   })
 })

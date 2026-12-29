@@ -127,12 +127,14 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       line-height: 1.25;
       font-weight: 800;
       letter-spacing: 0.02em;
+      text-wrap: balance;
     }
     .subtext {
       margin: 0;
       font-size: clamp(22px, 3.6vw, 28px);
       line-height: 1.45;
       color: var(--muted);
+      text-wrap: pretty;
     }
     .timer {
       font-size: 40px;
@@ -154,9 +156,27 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       justify-content: center;
       gap: 12px;
       transition: transform 0.08s ease;
+      touch-action: manipulation;
     }
     .btn:active { transform: scale(0.98); }
+    .btn:focus-visible {
+      outline: 4px solid #f59e0b;
+      outline-offset: 4px;
+    }
+    .btn:disabled {
+      opacity: 0.7;
+      cursor: not-allowed;
+    }
     .btn-primary { background: var(--green); color: #ffffff; }
+    /* 待機頁主動撥打鍵強化對比與點擊面積，讓長輩在客廳遠距離一眼看清並輕鬆按下。 */
+    .btn-callout {
+      min-height: 124px;
+      font-size: clamp(30px, 5vw, 40px);
+      background: #175933;
+      color: #ffffff;
+      border: 3px solid #0f3f23;
+      box-shadow: 0 8px 20px rgba(15, 63, 35, 0.28);
+    }
     .btn-danger { background: var(--red); color: #ffffff; }
     .btn-secondary {
       min-height: 72px;
@@ -294,7 +314,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         <button id="btnDismissMailbox" class="btn btn-secondary btn-mailbox-dismiss" type="button">收起</button>
       </div>
       <p id="standbySubtext" class="subtext">平時放在客廳桌上看著就好，想聊天時隨時按下面綠色大按鈕。</p>
-      <button id="btnCallOut" class="btn btn-primary" type="button">📞 主動打給小花田</button>
+      <button id="btnCallOut" class="btn btn-primary btn-callout" type="button">想跟小花田聊天 📞</button>
       <div class="standby-tools">
         <button id="btnReplayMailbox" class="btn btn-small btn-mailbox-replay" type="button">💌 再聽剛剛的留言</button>
         <button id="btnTestSound" class="btn btn-small" type="button">🔔 測試鈴聲 / 開啟聲音</button>
@@ -364,6 +384,10 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
 
       var standbyWs = null;
       var standbyPingTimer = null;
+      var standbyHeartbeatTimer = null;
+      var lastHeartbeatSentAt = 0;
+      var HEARTBEAT_INTERVAL_MS = 300000;
+      var HEARTBEAT_MIN_GAP_MS = 60000;
       var standbyRetryDelay = 1000;
       var callWs = null;
       var callStarting = false;
@@ -605,7 +629,10 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       }
 
       document.addEventListener("visibilitychange", function () {
-        if (document.visibilityState === "visible") requestWakeLock();
+        if (document.visibilityState === "visible") {
+          requestWakeLock();
+          sendStandbyHeartbeat(standbyWs, false);
+        }
       });
 
       function syncAudioBadge() {
@@ -1018,6 +1045,16 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         return u;
       }
 
+      function sendStandbyHeartbeat(ws, force) {
+        if (!ws || ws.readyState !== 1) return;
+        var now = Date.now();
+        if (!force && now - lastHeartbeatSentAt < HEARTBEAT_MIN_GAP_MS) return;
+        lastHeartbeatSentAt = now;
+        try {
+          ws.send(JSON.stringify({ type: "heartbeat" }));
+        } catch (e) {}
+      }
+
       function connectStandby() {
         if (standbyWs) {
           try { standbyWs.close(); } catch (e) {}
@@ -1032,10 +1069,16 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
           standbyRetryDelay = 1000;
           if (!callWs && !callStarting) setConnState("online", "待機連線中");
           requestWakeLock();
+          // 另送獨立 heartbeat 喚醒 DO 更新最後心跳時間，避開 ping/pong 被 Cloudflare 邊緣自動回覆而不觸發 webSocketMessage 的坑。
+          sendStandbyHeartbeat(ws, true);
           if (standbyPingTimer) clearInterval(standbyPingTimer);
           standbyPingTimer = setInterval(function () {
             if (ws.readyState === 1) ws.send(JSON.stringify({ type: "ping" }));
           }, 30000);
+          if (standbyHeartbeatTimer) clearInterval(standbyHeartbeatTimer);
+          standbyHeartbeatTimer = setInterval(function () {
+            sendStandbyHeartbeat(ws, true);
+          }, HEARTBEAT_INTERVAL_MS);
         };
 
         ws.onmessage = function (ev) {
@@ -1068,6 +1111,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         ws.onclose = function () {
           if (ws !== standbyWs) return;
           if (standbyPingTimer) { clearInterval(standbyPingTimer); standbyPingTimer = null; }
+          if (standbyHeartbeatTimer) { clearInterval(standbyHeartbeatTimer); standbyHeartbeatTimer = null; }
           if (!callWs && !callStarting) setConnState("", "重新連線中…");
           var waitMs = standbyRetryDelay;
           standbyRetryDelay = Math.min(15000, standbyRetryDelay * 2);

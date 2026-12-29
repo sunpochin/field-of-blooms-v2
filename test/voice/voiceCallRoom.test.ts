@@ -48,7 +48,7 @@ class MockWebSocket {
     return this.attachment
   }
 
-  emit(type: string, ev: { data?: unknown } = {}): void {
+  emit(type: string, ev: { data?: unknown; code?: number } = {}): void {
     for (const cb of this.listeners.get(type) ?? []) cb(ev)
   }
 
@@ -59,7 +59,9 @@ class MockWebSocket {
 
 const createMockDoState = (sharedStore = new Map<string, unknown>()) => {
   const accepted = new Map<WebSocket, string[]>()
+  const alarmState: { scheduledAt: number | null } = { scheduledAt: null }
   return {
+    alarmState,
     storage: {
       async get<T>(key: string): Promise<T | undefined> {
         return sharedStore.get(key) as T | undefined
@@ -69,6 +71,13 @@ const createMockDoState = (sharedStore = new Map<string, unknown>()) => {
       },
       async delete(key: string): Promise<boolean> {
         return sharedStore.delete(key)
+      },
+      async setAlarm(scheduledTime: number | Date): Promise<void> {
+        alarmState.scheduledAt =
+          scheduledTime instanceof Date ? scheduledTime.getTime() : scheduledTime
+      },
+      async deleteAlarm(): Promise<void> {
+        alarmState.scheduledAt = null
       }
     },
     acceptWebSocket(ws: WebSocket, tags: string[] = []) {
@@ -80,7 +89,7 @@ const createMockDoState = (sharedStore = new Map<string, unknown>()) => {
         .map(([ws]) => ws)
         .filter((ws) => ws.readyState === 1)
     }
-  } as unknown as DurableObjectState
+  } as unknown as DurableObjectState & { alarmState: { scheduledAt: number | null } }
 }
 
 const asD1 = (fake: FakeD1) => fake as unknown as D1Database
@@ -280,11 +289,23 @@ describe("VoiceCallRoom Durable Object", () => {
     await Promise.resolve()
     expect(tabletWs.parsedSent()).toContainEqual({ type: "interrupted" })
 
-    // 5. 平板掛斷
+    // 5. 平板掛斷後應自動私訊照護者通話摘要（不含對話原文），並寫入參與統計
+    clock = 66_000
     tabletWs.emit("message", { data: JSON.stringify({ type: "hangup" }) })
     await new Promise((r) => setTimeout(r, 10))
     expect(tabletWs.readyState).toBe(3)
     expect(geminiWs.readyState).toBe(3)
+    expect(lineClient.pushText).toHaveBeenCalledWith(
+      "SON_1",
+      expect.stringContaining("小花田語音通話已結束"),
+      "line-tok"
+    )
+    const summaryCall = vi
+      .mocked(lineClient.pushText)
+      .mock.calls.find(([, text]) => text.includes("小花田語音通話已結束"))
+    expect(summaryCall?.[1]).toContain("對話輪數：1 輪")
+    expect(summaryCall?.[1]).toContain("通話時長：1 分 5 秒")
+    expect(summaryCall?.[1]).not.toContain("跌倒")
   })
 
   it("enforces hard max duration circuit breaker to avoid pinned outbound WebSocket cost", async () => {
@@ -412,7 +433,10 @@ describe("VoiceCallRoom Durable Object", () => {
       data: JSON.stringify({ serverContent: { inputTranscription: { text: "在客廳" } } })
     })
     await new Promise((r) => setTimeout(r, 10))
-    expect(lineClient.pushText).toHaveBeenCalledTimes(1)
+    // 改為精準檢查緊急紅旗告警僅送出一次；掛斷後的通話摘要不得重複紅旗推播或夾帶原文。
+    const distressCalls = () =>
+      vi.mocked(lineClient.pushText).mock.calls.filter(([, text]) => text.includes("跌倒"))
+    expect(distressCalls()).toHaveLength(1)
 
     const hangupPromise = (async () => {
       tabletWs.emit("message", { data: JSON.stringify({ type: "hangup" }) })
@@ -421,7 +445,7 @@ describe("VoiceCallRoom Durable Object", () => {
     await hangupPromise
     await new Promise((r) => setTimeout(r, 10))
 
-    expect(lineClient.pushText).toHaveBeenCalledTimes(1)
+    expect(distressCalls()).toHaveLength(1)
   })
 
   it("expires stale pendingRing after TTL and handles decline_call safely", async () => {
@@ -489,7 +513,7 @@ describe("VoiceCallRoom Durable Object", () => {
       ringTimeoutMs: 29_000
     })
 
-    // 超過 90 秒 TTL 後新連線不應收到過期來電
+    // 超過 90 秒 TTL 後新連線不應收到過期來電，且會自動觸發一次未接聽通知
     clock += 30_000
     await room.fetch(
       new Request("https://voice-room.internal/ws?mode=standby&household=1", {
@@ -497,6 +521,145 @@ describe("VoiceCallRoom Durable Object", () => {
       })
     )
     expect(pairs[3]!.server.parsedSent().map((m) => m.type)).toEqual(["ready"])
+    expect(lineClient.pushText).toHaveBeenCalledWith(
+      "SON_1",
+      expect.stringContaining("響鈴 90 秒未接聽"),
+      "line-tok"
+    )
+  })
+
+  it("tracks standby heartbeat across hibernation and reports online status", async () => {
+    let clock = Date.parse("2026-07-06T02:00:00Z")
+    const sharedStore = new Map<string, unknown>()
+    const { room } = makeRoom({}, () => clock, sharedStore)
+
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=standby&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const standbyWs = pairs[0]!.server
+
+    clock += 120_000
+    await room.webSocketMessage(
+      standbyWs as unknown as WebSocket,
+      JSON.stringify({ type: "heartbeat" })
+    )
+    expect(standbyWs.parsedSent().at(-1)).toEqual({ type: "heartbeat_ack", ts: clock })
+
+    const onlineRes = await room.fetch(new Request("https://voice-room.internal/internal/status"))
+    expect(await onlineRes.json()).toEqual({
+      standbyCount: 1,
+      online: true,
+      inCall: false,
+      activeCallId: null,
+      lastHeartbeatAt: clock
+    })
+
+    // 模擬 DO 休眠後重啟且平板已斷線，仍保留最後心跳時間戳
+    const { room: afterWake } = makeRoom({}, () => clock + 60_000, sharedStore)
+    const offlineRes = await afterWake.fetch(
+      new Request("https://voice-room.internal/internal/status")
+    )
+    expect(await offlineRes.json()).toEqual({
+      standbyCount: 0,
+      online: false,
+      inCall: false,
+      activeCallId: null,
+      lastHeartbeatAt: clock
+    })
+  })
+
+  it("schedules DO alarm for 90s unanswered ring, reschedules early wakeup, and records missed stats once", async () => {
+    let clock = Date.parse("2026-07-06T02:00:00Z")
+    const sharedStore = new Map<string, unknown>()
+    const { room, state } = makeRoom({}, () => clock, sharedStore)
+
+    await room.fetch(
+      new Request("https://voice-room.internal/internal/ring", {
+        method: "POST",
+        body: JSON.stringify({ householdId: 1, reason: "早安關心" })
+      })
+    )
+    expect(state.alarmState.scheduledAt).toBe(clock + 90_000)
+
+    // 提早喚醒時不可誤發未接通知，應補排回原到期時間
+    clock += 30_000
+    await room.alarm()
+    expect(lineClient.pushText).not.toHaveBeenCalled()
+    expect(state.alarmState.scheduledAt).toBe(Date.parse("2026-07-06T02:00:00Z") + 90_000)
+
+    // 滿 90 秒後只發送一次照護者未接私訊並累加未接統計
+    clock += 60_000
+    await room.alarm()
+    await room.alarm()
+    expect(lineClient.pushText).toHaveBeenCalledTimes(1)
+    expect(lineClient.pushText).toHaveBeenCalledWith(
+      "SON_1",
+      expect.stringContaining("響鈴 90 秒未接聽"),
+      "line-tok"
+    )
+    const repo = await import("../../src/db/repo")
+    const stats = await repo.getParticipationStats(asD1(fake), "2026-07-06", 1)
+    expect(stats.voiceCallMissedCount).toBe(1)
+  })
+
+  it("triggers sendOpsAlert fail-loudly on Gemini connection/setup failures and broken standby ring delivery", async () => {
+    // 1. 缺 GEMINI_API_KEY
+    const { room: noKeyRoom } = makeRoom({ GEMINI_API_KEY: undefined })
+    await noKeyRoom.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    expect(lineClient.pushText).toHaveBeenCalledWith(
+      "SON_1",
+      expect.stringContaining("未設定 GEMINI_API_KEY"),
+      "line-tok"
+    )
+
+    // 2. Gemini WS error 後接 close 僅告警一次（避免重複轟炸）
+    vi.clearAllMocks()
+    const { room: failRoom } = makeRoom()
+    await failRoom.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const geminiWs = upstreamSockets.at(-1)!
+    geminiWs.emit("error")
+    geminiWs.emit("close", { data: undefined })
+    await new Promise((r) => setTimeout(r, 10))
+    const alertCalls = vi
+      .mocked(lineClient.pushText)
+      .mock.calls.filter(([, text]) => text.includes("小花田告警"))
+    expect(alertCalls).toHaveLength(1)
+    expect(alertCalls[0]?.[1]).toContain("Gemini Live")
+
+    // 3. 待機連線存在但寫入失敗（delivered === 0）
+    vi.clearAllMocks()
+    const { room: ringFailRoom } = makeRoom()
+    await ringFailRoom.fetch(
+      new Request("https://voice-room.internal/ws?mode=standby&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const standbyWs = pairs.at(-1)!.server
+    standbyWs.send = () => {
+      throw new Error("socket write failed")
+    }
+    const res = await ringFailRoom.fetch(
+      new Request("https://voice-room.internal/internal/ring", {
+        method: "POST",
+        body: JSON.stringify({ householdId: 1, reason: "測試寫入失敗" })
+      })
+    )
+    expect(await res.json()).toMatchObject({ delivered: 0 })
+    expect(lineClient.pushText).toHaveBeenCalledWith(
+      "SON_1",
+      expect.stringContaining("客廳平板響鈴送達失敗"),
+      "line-tok"
+    )
   })
 
   it("sanitizes mailbox sender labels to kinship terms or generic 家人", () => {
@@ -709,5 +872,44 @@ describe("VoiceCallRoom Durable Object", () => {
         audioUrl: "https://pub.example/mailbox/b.m4a"
       })
     ).toBeNull()
+  })
+
+  it("alerts ops on abnormal mid-call gemini_closed (code !== 1000) but stays quiet on clean close 1000", async () => {
+    // 1. 通話中途異常斷線（1006，未觸發 error 事件）仍須發送營運告警。
+    vi.clearAllMocks()
+    const { room: abnormalRoom } = makeRoom()
+    await abnormalRoom.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const abnormalGemini = upstreamSockets.at(-1)!
+    abnormalGemini.emit("open")
+    abnormalGemini.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    abnormalGemini.emit("close", { code: 1006 })
+    await new Promise((r) => setTimeout(r, 10))
+    const abnormalAlerts = vi
+      .mocked(lineClient.pushText)
+      .mock.calls.filter(([, text]) => text.includes("小花田告警"))
+    expect(abnormalAlerts).toHaveLength(1)
+    expect(abnormalAlerts[0]?.[1]).toContain("close code=1006")
+
+    // 2. 正常關閉（1000）不應誤發系統異常告警。
+    vi.clearAllMocks()
+    const { room: cleanRoom } = makeRoom()
+    await cleanRoom.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const cleanGemini = upstreamSockets.at(-1)!
+    cleanGemini.emit("open")
+    cleanGemini.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    cleanGemini.emit("close", { code: 1000 })
+    await new Promise((r) => setTimeout(r, 10))
+    const cleanAlerts = vi
+      .mocked(lineClient.pushText)
+      .mock.calls.filter(([, text]) => text.includes("小花田告警"))
+    expect(cleanAlerts).toHaveLength(0)
   })
 })

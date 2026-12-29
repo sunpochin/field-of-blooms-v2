@@ -51,11 +51,22 @@ export interface ChatTurnRow {
   created_at: string
 }
 
+export interface VoiceCallDailyStats {
+  answeredCalls: number
+  missedCalls: number
+  totalDurationSec: number
+  totalTurns: number
+}
+
 export interface ParticipationStats {
   answeredDays: number
   declinedDays: number
   totalDays: number
   avgVoiceDurationSec: number | null
+  voiceCallCount?: number
+  voiceCallMissedCount?: number
+  voiceCallTotalDurationSec?: number
+  voiceCallTurnCount?: number
 }
 
 type OptionalPersonaSettings = {
@@ -800,6 +811,57 @@ export const purgeOldChatTurns = async (db: D1Database): Promise<void> => {
   await db.prepare("DELETE FROM chat_turns WHERE created_at < datetime('now', '-7 days')").run()
 }
 
+const voiceCallStatsKeyPrefix = (householdId: number): string => `voice_call_stats:${householdId}:`
+
+// 免新增 D1 migration，複用 config 表以家庭＋台北日期分桶並用 SQLite JSON 原子累加，避免併發事件覆寫統計。
+export const recordVoiceCallStats = async (
+  db: D1Database,
+  householdId: number,
+  date: string,
+  delta: { answeredCalls?: number; missedCalls?: number; durationSec?: number; turns?: number }
+): Promise<void> => {
+  const answeredCalls = Math.max(0, Math.trunc(delta.answeredCalls ?? 0))
+  const missedCalls = Math.max(0, Math.trunc(delta.missedCalls ?? 0))
+  const totalDurationSec = Math.max(0, Math.trunc(delta.durationSec ?? 0))
+  const totalTurns = Math.max(0, Math.trunc(delta.turns ?? 0))
+  if (answeredCalls === 0 && missedCalls === 0 && totalDurationSec === 0 && totalTurns === 0) return
+
+  const key = `${voiceCallStatsKeyPrefix(householdId)}${date}`
+  const initial = JSON.stringify({ answeredCalls, missedCalls, totalDurationSec, totalTurns })
+  await db
+    .prepare(
+      `INSERT INTO config (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = json_object(
+         'answeredCalls', COALESCE(CAST(json_extract(config.value, '$.answeredCalls') AS INTEGER), 0) + ?,
+         'missedCalls', COALESCE(CAST(json_extract(config.value, '$.missedCalls') AS INTEGER), 0) + ?,
+         'totalDurationSec', COALESCE(CAST(json_extract(config.value, '$.totalDurationSec') AS INTEGER), 0) + ?,
+         'totalTurns', COALESCE(CAST(json_extract(config.value, '$.totalTurns') AS INTEGER), 0) + ?
+       )`
+    )
+    .bind(key, initial, answeredCalls, missedCalls, totalDurationSec, totalTurns)
+    .run()
+}
+
+const readNonNegativeIntProp = (obj: object, key: string): number => {
+  const value = Reflect.get(obj, key)
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0
+}
+
+const parseVoiceCallDailyStats = (raw: string): VoiceCallDailyStats | null => {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== "object") return null
+    return {
+      answeredCalls: readNonNegativeIntProp(parsed, "answeredCalls"),
+      missedCalls: readNonNegativeIntProp(parsed, "missedCalls"),
+      totalDurationSec: readNonNegativeIntProp(parsed, "totalDurationSec"),
+      totalTurns: readNonNegativeIntProp(parsed, "totalTurns")
+    }
+  } catch {
+    return null
+  }
+}
+
 export const getParticipationStats = async (
   db: D1Database,
   sinceDate: string,
@@ -820,10 +882,41 @@ export const getParticipationStats = async (
       declined_days: number | null
       avg_voice_duration_sec: number | null
     }>()
+
+  // ':' (ASCII 58) 大於數字 '0'-'9' (48-57)，因此以 prefix 夾住日期範圍不會誤撈到 household 10/11 等前綴相似的家庭。
+  const prefix = voiceCallStatsKeyPrefix(householdId)
+  const voiceRows =
+    (
+      await db
+        .prepare("SELECT key, value FROM config WHERE key >= ? AND key <= ?")
+        .bind(`${prefix}${sinceDate}`, `${prefix}9999-12-31`)
+        .all<{ key: string; value: string }>()
+    ).results ?? []
+
+  let voiceCallCount = 0
+  let voiceCallMissedCount = 0
+  let voiceCallTotalDurationSec = 0
+  let voiceCallTurnCount = 0
+  for (const voiceRow of voiceRows) {
+    if (!voiceRow.key.startsWith(prefix)) continue
+    const datePart = voiceRow.key.slice(prefix.length)
+    if (datePart < sinceDate) continue
+    const daily = parseVoiceCallDailyStats(voiceRow.value)
+    if (!daily) continue
+    voiceCallCount += daily.answeredCalls
+    voiceCallMissedCount += daily.missedCalls
+    voiceCallTotalDurationSec += daily.totalDurationSec
+    voiceCallTurnCount += daily.totalTurns
+  }
+
   return {
     totalDays: row?.total_days ?? 0,
     answeredDays: row?.answered_days ?? 0,
     declinedDays: row?.declined_days ?? 0,
-    avgVoiceDurationSec: row?.avg_voice_duration_sec ?? null
+    avgVoiceDurationSec: row?.avg_voice_duration_sec ?? null,
+    voiceCallCount,
+    voiceCallMissedCount,
+    voiceCallTotalDurationSec,
+    voiceCallTurnCount
   }
 }
