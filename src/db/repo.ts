@@ -333,19 +333,48 @@ export const resolveHouseholdSettings = (
 const selectHousehold = <T>(db: D1Database, cols: string, householdId: number) =>
   db.prepare(`SELECT ${cols} FROM households WHERE id = ?`).bind(householdId).first<T>()
 
+// 用單一 SQLite SELECT 快照同時讀取 households.settings_json 與 config fallback，
+// 避免併發搬遷在兩次查詢之間刪除 config key，讓無異動早退誤判為預設值。
+const readHouseholdSettingsSnapshot = async (
+  db: D1Database,
+  householdId: number,
+  configKey: string
+): Promise<{
+  rowExists: boolean
+  rowSettings: string | null
+  configRaw: string | null
+}> => {
+  const snapshot = await db
+    .prepare(
+      `SELECT
+        (SELECT settings_json FROM households WHERE id = ?) AS settings_json,
+        (SELECT 1 FROM households WHERE id = ?) AS row_exists,
+        (SELECT value FROM config WHERE key = ?) AS config_value`
+    )
+    .bind(householdId, householdId, configKey)
+    .first<{
+      settings_json: string | null
+      row_exists: number | null
+      config_value: string | null
+    }>()
+  return {
+    rowExists: snapshot?.row_exists === 1,
+    rowSettings: snapshot?.settings_json ?? null,
+    configRaw: snapshot?.config_value ?? null
+  }
+}
+
 // 遠端 D1 0001..0009 已全數套用；仍保留欄位值為 NULL 或列尚未建立時的 config 退回，兼容既有設定資料。
 const readRawHouseholdSettings = async (
   db: D1Database,
   householdId: number
 ): Promise<HouseholdSettings> => {
-  const row = await selectHousehold<{ settings_json: string | null }>(
+  const snapshot = await readHouseholdSettingsSnapshot(
     db,
-    "settings_json",
-    householdId
+    householdId,
+    hk("household_settings", householdId)
   )
-  const raw = row?.settings_json?.trim()
-    ? row.settings_json
-    : await getConfig(db, hk("household_settings", householdId))
+  const raw = snapshot.rowSettings?.trim() ? snapshot.rowSettings : snapshot.configRaw
   return parseHouseholdSettings(raw)
 }
 
@@ -398,24 +427,20 @@ const mutateHouseholdSettings = async <T>(
 ): Promise<T> => {
   const configKey = hk("household_settings", householdId)
   for (let attempt = 0; attempt < MAX_SETTINGS_CAS_ATTEMPTS; attempt++) {
-    const row = await selectHousehold<{ settings_json: string | null }>(
-      db,
-      "settings_json",
-      householdId
-    )
-    const hasRowSettings = Boolean(row?.settings_json?.trim())
-    const configRaw = hasRowSettings ? null : await getConfig(db, configKey)
-    const currentRaw = parseHouseholdSettings(hasRowSettings ? row!.settings_json : configRaw)
+    const snapshot = await readHouseholdSettingsSnapshot(db, householdId, configKey)
+    const hasRowSettings = Boolean(snapshot.rowSettings?.trim())
+    const configRaw = hasRowSettings ? null : snapshot.configRaw
+    const currentRaw = parseHouseholdSettings(hasRowSettings ? snapshot.rowSettings : configRaw)
     const currentResolved = resolveHouseholdSettings(householdId, currentRaw)
     const outcome = updater(currentRaw, currentResolved)
     if (!outcome.changed) return outcome.result
 
     const serialized = JSON.stringify(sanitizeHouseholdSettingsObject(outcome.next))
-    if (row !== null) {
+    if (snapshot.rowExists) {
       // SQLite `IS ?` 可同時正確比對 NULL 與字串值，確保讀取後未被其他請求修改。
       const res = await db
         .prepare("UPDATE households SET settings_json = ? WHERE id = ? AND settings_json IS ?")
-        .bind(serialized, householdId, row.settings_json)
+        .bind(serialized, householdId, snapshot.rowSettings)
         .run()
       if ((res.meta?.changes ?? 0) > 0) {
         await db.prepare("DELETE FROM config WHERE key = ?").bind(configKey).run()

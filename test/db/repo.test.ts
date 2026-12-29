@@ -387,4 +387,56 @@ describe("dual-layer per-household settings (Option A + Option B) & isolation", 
     expect(cfgResult).toEqual({ status: "added", topic: "房價", avoidTopics: ["債務", "房價"] })
     expect(fake.config.has("household_settings:9")).toBe(true)
   })
+
+  it("reads settings_json and config fallback in a single snapshot so concurrent migration cannot skip enabling wisdom", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 1, settings_json: null })
+    await repo.setConfig(
+      asD1(fake),
+      "household_settings:1",
+      JSON.stringify({ enabledWisdomTraditions: [] })
+    )
+
+    let snapshotReads = 0
+    let injectedMigration = false
+    const snapshotSpyDb = {
+      prepare(sql: string) {
+        const stmt = fake.prepare(sql)
+        return {
+          bind(...params: unknown[]) {
+            stmt.bind(...params)
+            return this
+          },
+          async first() {
+            if (sql.includes("AS config_value") && sql.includes("AS row_exists")) {
+              snapshotReads++
+            }
+            return stmt.first()
+          },
+          all: () => stmt.all(),
+          async run() {
+            // 模擬讀取快照後、條件 UPDATE 前，另一個請求先搬遷並清除 config fallback。
+            if (!injectedMigration && sql.startsWith("UPDATE households SET settings_json")) {
+              injectedMigration = true
+              await repo.updateHouseholdSettings(asD1(fake), 1, { enableDuolingo: false })
+            }
+            return stmt.run()
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const updated = await repo.updateHouseholdSettings(snapshotSpyDb, 1, (_raw, current) =>
+      current.enabledWisdomTraditions.length > 0
+        ? null
+        : { enabledWisdomTraditions: [...repo.ALL_WISDOM_TRADITIONS] }
+    )
+    expect(injectedMigration).toBe(true)
+    expect(snapshotReads).toBe(2)
+    expect(updated.enabledWisdomTraditions).toEqual(["quran", "bible", "sutra"])
+    expect(fake.config.has("household_settings:1")).toBe(false)
+    const persisted = await repo.getHouseholdSettings(asD1(fake), 1)
+    expect(persisted.enableDuolingo).toBe(false)
+    expect(persisted.enabledWisdomTraditions).toEqual(["quran", "bible", "sutra"])
+  })
 })
