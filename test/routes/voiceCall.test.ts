@@ -130,6 +130,7 @@ describe("voiceCallRoute", () => {
     expect(html).toContain("audioHintBanner")
     expect(html).toContain("storageWarning")
     expect(html).toContain("btnReopenSetup")
+    expect(html).toContain("setupInput.value = token")
     expect(html).toContain("persistAuth")
     expect(html).toContain("AUTH_TIMEOUT_MS")
     expect(html).toContain("fetchAuthWithTimeout")

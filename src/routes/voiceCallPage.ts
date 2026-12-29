@@ -1606,7 +1606,9 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
 
       btnReopenSetup.addEventListener("click", function () {
         setupHousehold.value = household || "1";
-        setupStatus.textContent = "若此裝置處於無痕模式，請先關閉無痕後再貼上連結儲存。";
+        // 若先前由網址帶入的密鑰尚在記憶體中但本機寫入失敗，先回填輸入框讓家人直接重試儲存，無須重新尋找連結。
+        if (token && !setupInput.value) setupInput.value = token;
+        setupStatus.textContent = "若此裝置處於無痕模式，請先關閉無痕後再重新按「儲存並連線」。";
         showPanel("setup");
       });
 
