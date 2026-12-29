@@ -9,10 +9,20 @@ import type { Env } from "../../src/config/env"
 vi.mock("../../src/line/client", () => ({
   pushText: vi.fn().mockResolvedValue(true)
 }))
+vi.mock("../../src/voice/fcmPush", () => ({
+  hasFcmConfig: vi.fn().mockReturnValue(false),
+  sendFcmIncomingCallPush: vi.fn().mockResolvedValue({ sent: 0, invalidTokens: [], failed: 0 })
+}))
 
 const lineClient = await import("../../src/line/client")
-const { VoiceCallRoom, sanitizeMailboxSenderLabel, triggerHouseholdMailboxVoice } =
-  await import("../../src/voice/voiceCallRoom")
+const fcmPush = await import("../../src/voice/fcmPush")
+const repo = await import("../../src/db/repo")
+const {
+  VoiceCallRoom,
+  sanitizeMailboxSenderLabel,
+  triggerHouseholdMailboxVoice,
+  triggerHouseholdVoiceRing
+} = await import("../../src/voice/voiceCallRoom")
 
 class MockWebSocket {
   readyState = 1
@@ -911,5 +921,107 @@ describe("VoiceCallRoom Durable Object", () => {
       .mocked(lineClient.pushText)
       .mock.calls.filter(([, text]) => text.includes("小花田告警"))
     expect(cleanAlerts).toHaveLength(0)
+  })
+
+  it("handles POST /internal/decline safely and ignores mismatched callId", async () => {
+    const { room } = makeRoom()
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=standby&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const standbyServer = pairs[0]!.server
+    const ringRes = await room.fetch(
+      new Request("https://voice-room.internal/internal/ring", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ householdId: 1, reason: "測試響鈴" })
+      })
+    )
+    const { callId } = (await ringRes.json()) as { delivered: number; callId: string }
+
+    // 舊或錯配的 callId 不可清掉正在響的來電。
+    const ignoredRes = await room.fetch(
+      new Request("https://voice-room.internal/internal/decline", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ householdId: 1, callId: "old-call-id" })
+      })
+    )
+    expect(await ignoredRes.json()).toEqual({ ok: true, ignored: true, callId: "old-call-id" })
+    expect(standbyServer.parsedSent().some((m) => m.type === "call_declined")).toBe(false)
+
+    // 相符 callId 應清除 pendingRing 並廣播 call_declined 停止平板響鈴。
+    const declinedRes = await room.fetch(
+      new Request("https://voice-room.internal/internal/decline", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ householdId: 1, callId })
+      })
+    )
+    expect(await declinedRes.json()).toEqual({ ok: true, callId })
+    expect(standbyServer.parsedSent().some((m) => m.type === "call_declined")).toBe(true)
+  })
+
+  it("fans out triggerHouseholdVoiceRing to Android FCM, prunes invalid tokens, and marks valid tokens pushed", async () => {
+    const fake = new FakeD1()
+    const validToken = "android_fcm_valid_token_12345678901234567890"
+    const staleToken = "android_fcm_stale_token_12345678901234567890"
+    await repo.upsertPushDevice(fake as unknown as D1Database, {
+      householdId: 1,
+      platform: "android_fcm",
+      deviceToken: validToken,
+      deviceLabel: "Galaxy A55"
+    })
+    await repo.upsertPushDevice(fake as unknown as D1Database, {
+      householdId: 1,
+      platform: "android_fcm",
+      deviceToken: staleToken,
+      deviceLabel: "舊手機"
+    })
+
+    const envWithFcm = {
+      DB: fake as unknown as D1Database,
+      VOICE_CALL_ROOM: {
+        idFromName: vi.fn((n: string) => n as unknown as DurableObjectId),
+        get: vi.fn(() => ({
+          fetch: vi.fn(
+            async () =>
+              new Response(JSON.stringify({ delivered: 1, callId: "dual-call-1" }), { status: 200 })
+          )
+        }))
+      } as unknown as DurableObjectNamespace
+    } as Env
+
+    vi.mocked(fcmPush.hasFcmConfig).mockReturnValueOnce(true)
+    vi.mocked(fcmPush.sendFcmIncomingCallPush).mockResolvedValueOnce({
+      sent: 1,
+      invalidTokens: [staleToken],
+      failed: 0
+    })
+
+    const res = await triggerHouseholdVoiceRing(envWithFcm, 1, { reason: "雙通道測試" })
+    expect(res).toEqual({ delivered: 2, wsDelivered: 1, fcmSent: 1, callId: "dual-call-1" })
+    expect(fcmPush.sendFcmIncomingCallPush).toHaveBeenCalledWith(
+      envWithFcm,
+      expect.arrayContaining([validToken, staleToken]),
+      { callId: "dual-call-1", householdId: 1, reason: "雙通道測試" }
+    )
+
+    const remaining = await repo.listPushDevicesByHousehold(
+      fake as unknown as D1Database,
+      1,
+      "android_fcm"
+    )
+    expect(remaining).toHaveLength(1)
+    expect(remaining[0]?.device_token).toBe(validToken)
+    expect(remaining[0]?.last_pushed_at).not.toBeNull()
+
+    // 無 FCM secrets 時向下相容純平板 WebSocket。
+    vi.mocked(fcmPush.hasFcmConfig).mockReturnValueOnce(false)
+    vi.mocked(fcmPush.sendFcmIncomingCallPush).mockClear()
+    const wsOnlyRes = await triggerHouseholdVoiceRing(envWithFcm, 1, { reason: "純平板" })
+    expect(wsOnlyRes).toEqual({ delivered: 1, wsDelivered: 1, fcmSent: 0, callId: "dual-call-1" })
+    expect(fcmPush.sendFcmIncomingCallPush).not.toHaveBeenCalled()
   })
 })

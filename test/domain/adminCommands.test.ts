@@ -437,7 +437,7 @@ describe("handleAdminCommand", () => {
     vi.useRealTimers()
   })
 
-  it("打電話 triggers VOICE_CALL_ROOM ring and reports standby connection status", async () => {
+  it("打電話 triggers VOICE_CALL_ROOM ring and reports tablet/Android delivery status", async () => {
     const unconfigured = await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "打電話")
     expect(unconfigured).toContain("尚未啟用")
 
@@ -461,7 +461,7 @@ describe("handleAdminCommand", () => {
       "SON_LINE",
       "打電話 關心膝蓋"
     )
-    expect(deliveredReply).toContain("已響鈴呼叫客廳平板")
+    expect(deliveredReply).toContain("已響鈴呼叫客廳平板（1 台）")
     expect(ringFetch).toHaveBeenCalledOnce()
 
     ringFetch.mockResolvedValueOnce(
@@ -474,7 +474,8 @@ describe("handleAdminCommand", () => {
       "SON_LINE",
       "打電話"
     )
-    expect(offlineReply).toContain("目前沒有待機連線中的平板")
+    expect(offlineReply).toContain("目前沒有在線待機的客廳平板或已註冊的 Android 手機")
+    expect(offlineReply).not.toContain("tablet-secret")
 
     const lineClient = await import("../../src/line/client")
     ringFetch.mockRejectedValueOnce(new Error("DO timeout"))

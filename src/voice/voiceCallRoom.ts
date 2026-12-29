@@ -13,6 +13,7 @@ import { pushText as linePush } from "../line/client"
 import { sendOpsAlert } from "../ops/alert"
 import { safeLog } from "../privacy/logGuard"
 import { detectElderDistressSignal } from "../privacy/sensitiveFilter"
+import { hasFcmConfig, sendFcmIncomingCallPush } from "./fcmPush"
 import {
   buildGeminiLiveAudioChunk,
   buildGeminiLiveClientGreeting,
@@ -496,6 +497,34 @@ export class VoiceCallRoom implements DurableObject {
         )
       }
       return jsonResponse({ delivered, callId })
+    }
+
+    if (request.method === "POST" && url.pathname === "/internal/decline") {
+      let rawBody: unknown = null
+      try {
+        rawBody = await request.json()
+      } catch {
+        // 允許無 body 或最小參數，避免手機端拒接通知因格式問題回 500。
+      }
+      const rawHousehold = isRecord(rawBody) ? Reflect.get(rawBody, "householdId") : undefined
+      const householdId = parsePositiveInt(
+        typeof rawHousehold === "number" || typeof rawHousehold === "string"
+          ? String(rawHousehold)
+          : null,
+        repo.DEFAULT_HOUSEHOLD_ID
+      )
+      const rawCallId = isRecord(rawBody) ? Reflect.get(rawBody, "callId") : undefined
+      const requestedCallId = typeof rawCallId === "string" ? rawCallId.trim() : ""
+
+      const freshRing = await this.loadFreshPendingRing()
+      // 若手機回報的 callId 與目前進行中的響鈴不一致，不可誤關另一通新來電。
+      if (requestedCallId && freshRing && requestedCallId !== freshRing.callId) {
+        return jsonResponse({ ok: true, ignored: true, callId: requestedCallId })
+      }
+      const callId = requestedCallId || freshRing?.callId || ""
+      await this.savePendingRing(null)
+      this.broadcastStandby({ type: "call_declined", callId }, householdId)
+      return jsonResponse({ ok: true, callId })
     }
 
     if (request.method === "POST" && url.pathname === "/internal/mailbox-voice") {
@@ -1066,12 +1095,19 @@ export const getHouseholdVoiceStatus = async (
   return parseVoiceCallRoomStatus(await response.json())
 }
 
-// 供排程或 LINE admin 指令喚醒指定家庭的待機平板響鈴；未綁定 VOICE_CALL_ROOM 時安全回 null。
+export interface TriggerVoiceRingResult {
+  delivered: number
+  wsDelivered: number
+  fcmSent: number
+  callId: string
+}
+
+// 供排程或 LINE admin 指令喚醒指定家庭的待機平板與已註冊 Android 手機響鈴；未綁定 VOICE_CALL_ROOM 時安全回 null。
 export const triggerHouseholdVoiceRing = async (
   env: Env,
   householdId: number,
   payload: { reason: string; greetingPrompt?: string }
-): Promise<{ delivered: number; callId: string } | null> => {
+): Promise<TriggerVoiceRingResult | null> => {
   if (!env.VOICE_CALL_ROOM) return null
   const id = env.VOICE_CALL_ROOM.idFromName(`household-${householdId}`)
   const stub = env.VOICE_CALL_ROOM.get(id)
@@ -1081,7 +1117,52 @@ export const triggerHouseholdVoiceRing = async (
     body: JSON.stringify({ householdId, ...payload })
   })
   if (!response.ok) return null
-  return (await response.json()) as { delivered: number; callId: string }
+
+  const data: unknown = await response.json()
+  if (!isRecord(data) || typeof data.delivered !== "number" || typeof data.callId !== "string") {
+    return null
+  }
+  const wsDelivered = data.delivered
+  const callId = data.callId
+  let fcmSent = 0
+
+  // FCM 推播失敗或 D1 查詢異常只記安全 log，絕不拖累已經送出的客廳平板響鈴。
+  if (env.DB && hasFcmConfig(env)) {
+    try {
+      const devices = await repo.listPushDevicesByHousehold(env.DB, householdId, "android_fcm")
+      const tokens = devices.map((d) => d.device_token)
+      if (tokens.length > 0) {
+        const fcmResult = await sendFcmIncomingCallPush(env, tokens, {
+          callId,
+          householdId,
+          reason: payload.reason
+        })
+        fcmSent = fcmResult.sent
+
+        const invalidSet = new Set(fcmResult.invalidTokens)
+        if (invalidSet.size > 0) {
+          await Promise.all(
+            fcmResult.invalidTokens.map((invalidToken) =>
+              repo.deletePushDevice(env.DB, householdId, invalidToken)
+            )
+          )
+        }
+        const activeTokens = tokens.filter((token) => !invalidSet.has(token))
+        if (fcmSent > 0 && activeTokens.length > 0) {
+          await repo.markPushDevicePushed(env.DB, activeTokens)
+        }
+      }
+    } catch {
+      safeLog({ type: "fcm_ring_dispatch_failed", detail: String(householdId) })
+    }
+  }
+
+  return {
+    delivered: wsDelivered + fcmSent,
+    wsDelivered,
+    fcmSent,
+    callId
+  }
 }
 
 // 供家人語音信箱通知指定家庭的客廳平板播放 R2 語音；未綁定 VOICE_CALL_ROOM 或格式異常時安全回 null。
