@@ -44,3 +44,14 @@ export const currentWeekdayTaipei = (date: Date = new Date()): number =>
 
 export const daysAgoDateStr = (days: number, date: Date = new Date()): string =>
   todayDateStr(new Date(date.getTime() - days * 24 * 60 * 60 * 1000))
+
+// 供管理員「狀態」指令回報平板最後心跳時間，統一轉為台北時區易讀格式（YYYY-MM-DD HH:mm）。
+export const formatTaipeiDateTime = (timestampMs: number): string => {
+  const shifted = taipeiShifted(new Date(timestampMs))
+  const year = shifted.getUTCFullYear()
+  const month = String(shifted.getUTCMonth() + 1).padStart(2, "0")
+  const day = String(shifted.getUTCDate()).padStart(2, "0")
+  const hour = String(shifted.getUTCHours()).padStart(2, "0")
+  const minute = String(shifted.getUTCMinutes()).padStart(2, "0")
+  return `${year}-${month}-${day} ${hour}:${minute}`
+}

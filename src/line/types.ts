@@ -26,6 +26,7 @@ export interface ParsedTextEvent {
   replyToken?: string
   userId?: string
   groupId?: string
+  roomId?: string
   text: string
 }
 
@@ -33,6 +34,7 @@ export interface ParsedAudioEvent {
   replyToken?: string
   userId?: string
   groupId?: string
+  roomId?: string
   messageId: string
   durationMs?: number
 }
@@ -41,6 +43,7 @@ export interface ParsedOtherEvent {
   replyToken?: string
   userId?: string
   groupId?: string
+  roomId?: string
   messageType: "sticker" | "image"
   // 只有 image 訊息需要攜帶 messageId 供照護者上傳老照片時下載原圖。
   messageId?: string

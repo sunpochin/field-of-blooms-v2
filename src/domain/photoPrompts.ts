@@ -164,9 +164,10 @@ export const stagePhotoPromptDraft = async (
   command: Extract<ParsedPhotoCommand, { action: "stage" }>,
   nowMs: number = Date.now()
 ): Promise<string> => {
+  // 以 Unicode code point 計長，避免含 emoji 或擴充漢字的問題被 UTF-16 length 誤判超長。
   if (
-    command.question.length > MAX_PROMPT_TEXT_LENGTH ||
-    command.followUp.length > MAX_PROMPT_TEXT_LENGTH
+    [...command.question].length > MAX_PROMPT_TEXT_LENGTH ||
+    [...command.followUp].length > MAX_PROMPT_TEXT_LENGTH
   ) {
     return `問題與追問請控制在 ${MAX_PROMPT_TEXT_LENGTH} 字以內，讓長輩在手機上好閱讀喔 🌼`
   }
@@ -274,7 +275,7 @@ export const handleAdminPhotoUpload = async (
     return
   }
 
-  const fetched = await fetchImageContent(messageId, env.LINE_CHANNEL_ACCESS_TOKEN)
+  const fetched = await fetchImageContent(messageId, env.LINE_CHANNEL_ACCESS_TOKEN, MAX_PHOTO_BYTES)
   if (!fetched) {
     safeLog({ type: "photo_fetch_failed" })
     await sendOpsAlert("老照片上傳失敗：無法從 LINE 下載圖片內容", env, householdId)
@@ -287,7 +288,7 @@ export const handleAdminPhotoUpload = async (
     return
   }
 
-  const format = detectAllowedImageFormat(fetched.bytes)
+  const format = fetched.tooLarge ? null : detectAllowedImageFormat(fetched.bytes)
   if (!format) {
     safeLog({ type: "photo_invalid_format" })
     await sendCaregiverFeedback(

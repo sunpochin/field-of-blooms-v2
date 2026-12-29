@@ -390,4 +390,32 @@ describe("photo prompt upload workflow", () => {
     expect(await cancelPhotoPromptDraft(asD1(fake), 1, "SON")).toContain("已取消")
     expect(fake.config.has("photo_draft:1:SON")).toBe(false)
   })
+
+  it("rejects oversized Content-Length responses with a friendly message and no ops alert", async () => {
+    const cmd = parsePhotoCommand("新增照片 老家照片")
+    if (!cmd || cmd.action !== "stage") throw new Error("expected stage command")
+    await stagePhotoPromptDraft(asD1(fake), 1, "SON", cmd, 1000)
+    vi.mocked(lineClient.fetchImageContent).mockResolvedValueOnce({
+      bytes: new ArrayBuffer(0),
+      mimeType: "image/jpeg",
+      tooLarge: true
+    })
+
+    await handleAdminPhotoUpload(makeEnv(), asD1(fake), {
+      householdId: 1,
+      senderId: "SON",
+      messageId: "img-huge",
+      replyToken: "r-huge",
+      isAuthorized: true,
+      nowMs: 2000
+    })
+
+    expect(lineClient.fetchImageContent).toHaveBeenCalledWith("img-huge", "token", MAX_PHOTO_BYTES)
+    expect(opsAlert.sendOpsAlert).not.toHaveBeenCalled()
+    expect(lineClient.replyText).toHaveBeenCalledWith(
+      "r-huge",
+      expect.stringContaining("超過 10 MB"),
+      "token"
+    )
+  })
 })

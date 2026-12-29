@@ -502,6 +502,66 @@ describe("generateWalkCheckIn", () => {
   })
 })
 
+describe("weather and solar-term opener context injection", () => {
+  let fake: FakeD1
+
+  beforeEach(() => {
+    fake = new FakeD1()
+    vi.clearAllMocks()
+  })
+
+  const sampleWeather = {
+    solarTerm: {
+      name: "冬至",
+      season: "冬" as const,
+      isExactDay: true,
+      daysSince: 0,
+      daysUntilNext: 14,
+      nextName: "小寒",
+      label: "今天正好是冬至",
+      vibe: "冬至是一年裡夜最長的日子，屋裡亮著燈、暖暖的特別安心"
+    },
+    weather: {
+      temperatureC: 17,
+      apparentTemperatureC: 16,
+      weatherCode: 51,
+      conditionLabel: "下著毛毛雨",
+      feelLabel: "涼涼的",
+      atmosphereLine: "外面下著毛毛雨，待在家裡喝杯熱茶很舒服"
+    },
+    promptContext:
+      "節氣與季節：今天正好是冬至（冬季）。\n目前台灣天氣概況：下著毛毛雨、約 17°C（涼涼的）。氛圍參考：「外面下著毛毛雨，待在家裡喝杯熱茶很舒服」。",
+    openerPrefix: "外面下著毛毛雨，待在家裡喝杯熱茶很舒服。"
+  }
+
+  it("injects weather context and non-commanding guardrail into duolingo, meal, and walk prompts", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue("外面下著毛毛雨，待在家裡喝杯熱茶很舒服 🌼")
+
+    await generateDuolingoCheckIn(baseEnv, asD1(fake), 1, sampleWeather)
+    await generateMealCheckIn(baseEnv, asD1(fake), 13, 1, sampleWeather)
+    await generateWalkCheckIn(baseEnv, asD1(fake), 1, sampleWeather)
+
+    expect(gemini.callGemini).toHaveBeenCalledTimes(3)
+    for (const call of vi.mocked(gemini.callGemini).mock.calls) {
+      expect(call[0]).toContain("今天正好是冬至")
+      expect(call[0]).toContain("下著毛毛雨")
+      expect(call[0]).toContain("嚴格禁止變成要求、建議或提醒長輩做事")
+    }
+  })
+
+  it("prepends weather opener phrase to fallback text only when weather context is provided", async () => {
+    const duolingoFb = await generateDuolingoCheckIn({} as Env, asD1(fake), 1, sampleWeather)
+    expect(duolingoFb.startsWith("外面下著毛毛雨，待在家裡喝杯熱茶很舒服。")).toBe(true)
+
+    const mealFb = await generateMealCheckIn({} as Env, asD1(fake), 13, 1, sampleWeather)
+    expect(mealFb.startsWith("外面下著毛毛雨，待在家裡喝杯熱茶很舒服。")).toBe(true)
+
+    const walkFb = await generateWalkCheckIn({} as Env, asD1(fake), 1, sampleWeather)
+    expect(walkFb.startsWith("外面下著毛毛雨，待在家裡喝杯熱茶很舒服。")).toBe(true)
+    expect(walkFb).toContain("樓下大廳")
+  })
+})
+
 describe("multi-tenant persona isolation & hasCaregiver: false", () => {
   let fake: FakeD1
 
@@ -587,5 +647,23 @@ describe("multi-tenant persona isolation & hasCaregiver: false", () => {
     const duolingoPrompt = vi.mocked(gemini.callGemini).mock.calls[0]![0]
     expect(duolingoPrompt).not.toContain("學印尼文")
     expect(duolingoPrompt).not.toContain("外籍照護人員幫助")
+  })
+
+  it("injects avoidTopics into the prompt only for the household that configured them", async () => {
+    await repo.setHouseholdSettings(asD1(fake), 2, {
+      avoidTopics: ["股票虧損", "賣房子"]
+    })
+    vi.mocked(gemini.callGemini).mockResolvedValue("今天天氣很舒服喔 🌼")
+
+    await generateMomReply(baseEnv, asD1(fake), { mode: "chat", momText: "午安", householdId: 1 })
+    const hh1Prompt = vi.mocked(gemini.callGemini).mock.calls[0]![0]
+    expect(hh1Prompt).not.toContain("這戶家庭希望避開的敏感主題")
+    expect(hh1Prompt).not.toContain("股票虧損")
+
+    await generateMomReply(baseEnv, asD1(fake), { mode: "chat", momText: "午安", householdId: 2 })
+    const hh2Prompt = vi.mocked(gemini.callGemini).mock.calls[1]![0]
+    expect(hh2Prompt).toContain("這戶家庭希望避開的敏感主題")
+    expect(hh2Prompt).toContain("- 股票虧損")
+    expect(hh2Prompt).toContain("- 賣房子")
   })
 })

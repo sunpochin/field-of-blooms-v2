@@ -20,6 +20,8 @@ export const parseTextEvents = (body: LineWebhookBody): ParsedTextEvent[] =>
       replyToken: event.replyToken,
       userId: event.source.userId,
       ...(event.source.groupId ? { groupId: event.source.groupId } : {}),
+      // 保留 roomId，讓多人聊天室同樣被視為共享對話而遮蔽敏感避開主題。
+      ...(event.source.roomId ? { roomId: event.source.roomId } : {}),
       text: event.message?.text ?? ""
     }))
 
@@ -34,6 +36,7 @@ export const parseAudioEvents = (body: LineWebhookBody): ParsedAudioEvent[] =>
       replyToken: event.replyToken,
       userId: event.source.userId,
       ...(event.source.groupId ? { groupId: event.source.groupId } : {}),
+      ...(event.source.roomId ? { roomId: event.source.roomId } : {}),
       messageId: event.message.id,
       ...(typeof event.message.duration === "number" ? { durationMs: event.message.duration } : {})
     }))
@@ -52,6 +55,7 @@ export const parseOtherEvents = (body: LineWebhookBody): ParsedOtherEvent[] =>
       replyToken: event.replyToken,
       userId: event.source.userId,
       ...(event.source.groupId ? { groupId: event.source.groupId } : {}),
+      ...(event.source.roomId ? { roomId: event.source.roomId } : {}),
       messageType: event.message.type,
       ...(event.message.type === "image" && event.message.id ? { messageId: event.message.id } : {})
     }))

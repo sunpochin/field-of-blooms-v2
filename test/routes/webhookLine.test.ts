@@ -401,7 +401,7 @@ describe("POST /webhook/line", () => {
     expect(familyMailbox.handleFamilyMailboxMessage).not.toHaveBeenCalled()
   })
 
-  it("routes caregiver DM image events to handleAdminPhotoUpload and ignores group images", async () => {
+  it("routes caregiver DM image events to handleAdminPhotoUpload and ignores group/room images", async () => {
     vi.mocked(userResolver.resolveIdentity).mockResolvedValueOnce({
       householdId: 2,
       role: "caregiver",
@@ -470,40 +470,45 @@ describe("POST /webhook/line", () => {
       isAuthorized: false
     })
 
-    // 群組內非長輩傳圖：完全忽略不插話
-    vi.clearAllMocks()
-    vi.mocked(userResolver.resolveIdentity).mockResolvedValueOnce({
-      householdId: 2,
-      role: "caregiver",
-      label: "女兒",
-      canAdmin: true,
-      source: "db"
-    })
-    const groupBody = JSON.stringify({
-      events: [
+    // 群組與多人聊天室內非長輩傳圖：完全忽略不插話
+    for (const source of [
+      { userId: "CAREGIVER_2", groupId: "G2" },
+      { type: "room", userId: "CAREGIVER_2", roomId: "ROOM_2" }
+    ]) {
+      vi.clearAllMocks()
+      vi.mocked(userResolver.resolveIdentity).mockResolvedValueOnce({
+        householdId: 2,
+        role: "caregiver",
+        label: "女兒",
+        canAdmin: true,
+        source: "db"
+      })
+      const sharedBody = JSON.stringify({
+        events: [
+          {
+            type: "message",
+            replyToken: "r-img-shared",
+            source,
+            message: { type: "image", id: "img-1000" }
+          }
+        ]
+      })
+      const ctxShared = createExecutionContext()
+      await webhookLineRoute.request(
+        "/webhook/line",
         {
-          type: "message",
-          replyToken: "r-img-g",
-          source: { userId: "CAREGIVER_2", groupId: "G2" },
-          message: { type: "image", id: "img-1000" }
-        }
-      ]
-    })
-    const ctxGroup = createExecutionContext()
-    await webhookLineRoute.request(
-      "/webhook/line",
-      {
-        method: "POST",
-        headers: { "x-line-signature": await signBody(groupBody) },
-        body: groupBody
-      },
-      TEST_ENV,
-      ctxGroup.ctx
-    )
-    await ctxGroup.waitForBackgroundTasks()
+          method: "POST",
+          headers: { "x-line-signature": await signBody(sharedBody) },
+          body: sharedBody
+        },
+        TEST_ENV,
+        ctxShared.ctx
+      )
+      await ctxShared.waitForBackgroundTasks()
 
-    expect(photoPrompts.handleAdminPhotoUpload).not.toHaveBeenCalled()
-    expect(dailyFlow.handleMomMessage).not.toHaveBeenCalled()
+      expect(photoPrompts.handleAdminPhotoUpload).not.toHaveBeenCalled()
+      expect(dailyFlow.handleMomMessage).not.toHaveBeenCalled()
+    }
   })
 
   it("reminds an authorized admin sending a sticker in DM when a photo draft is active", async () => {
@@ -540,5 +545,50 @@ describe("POST /webhook/line", () => {
       "CAREGIVER_2",
       "r-st"
     )
+  })
+
+  it("forwards roomId to handleAdminCommand and keeps room messages out of family mailbox", async () => {
+    vi.mocked(userResolver.resolveIdentity).mockResolvedValueOnce({
+      householdId: 1,
+      role: "caregiver",
+      label: "兒子",
+      canAdmin: true,
+      source: "db"
+    })
+    const { ctx, waitForBackgroundTasks } = createExecutionContext()
+    const rawBody = JSON.stringify({
+      events: [
+        {
+          type: "message",
+          replyToken: "room-reply",
+          source: { type: "room", userId: "SON_LINE", roomId: "ROOM_1" },
+          message: { type: "text", text: "設定" }
+        }
+      ]
+    })
+    const signature = await signBody(rawBody)
+
+    await webhookLineRoute.request(
+      "/webhook/line",
+      { method: "POST", headers: { "x-line-signature": signature }, body: rawBody },
+      TEST_ENV,
+      ctx
+    )
+    await waitForBackgroundTasks()
+
+    expect(adminCommands.handleAdminCommand).toHaveBeenCalledWith(
+      TEST_ENV,
+      TEST_ENV.DB,
+      "line",
+      "SON_LINE",
+      "設定",
+      {
+        householdId: 1,
+        canAdmin: true,
+        lineGroupId: undefined,
+        lineRoomId: "ROOM_1"
+      }
+    )
+    expect(familyMailbox.handleFamilyMailboxMessage).not.toHaveBeenCalled()
   })
 })

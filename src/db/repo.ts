@@ -51,11 +51,22 @@ export interface ChatTurnRow {
   created_at: string
 }
 
+export interface VoiceCallDailyStats {
+  answeredCalls: number
+  missedCalls: number
+  totalDurationSec: number
+  totalTurns: number
+}
+
 export interface ParticipationStats {
   answeredDays: number
   declinedDays: number
   totalDays: number
   avgVoiceDurationSec: number | null
+  voiceCallCount?: number
+  voiceCallMissedCount?: number
+  voiceCallTotalDurationSec?: number
+  voiceCallTurnCount?: number
 }
 
 type OptionalPersonaSettings = {
@@ -73,6 +84,7 @@ export interface ResolvedHouseholdSettings extends OptionalPersonaSettings {
   gatheringWeekdays: number[]
   enabledWisdomTraditions: WisdomTradition[]
   daytimeCheckInHours: number[]
+  avoidTopics: string[]
 }
 
 export type HouseholdSettings = OptionalPersonaSettings &
@@ -83,9 +95,24 @@ export interface ActiveHouseholdSettings {
   settings: ResolvedHouseholdSettings
 }
 
+export interface AddAvoidTopicResult {
+  status: "added" | "duplicate" | "empty" | "too_long" | "limit_reached"
+  topic: string
+  avoidTopics: string[]
+}
+
+export interface RemoveAvoidTopicResult {
+  status: "removed" | "empty" | "not_found"
+  topic: string
+  avoidTopics: string[]
+}
+
 export const DEFAULT_HOUSEHOLD_ID = 1
+export const ALL_WISDOM_TRADITIONS: readonly WisdomTradition[] = ["quran", "bible", "sutra"]
+export const MAX_AVOID_TOPICS = 20
+export const MAX_AVOID_TOPIC_LENGTH = 24
 const NO_REPEAT_DAYS = 45
-const VALID_WISDOM_TRADITIONS = new Set<WisdomTradition>(["quran", "bible", "sutra"])
+const VALID_WISDOM_TRADITIONS = new Set<WisdomTradition>(ALL_WISDOM_TRADITIONS)
 
 export const getConfig = async (db: D1Database, key: string): Promise<string | null> =>
   (await db.prepare("SELECT value FROM config WHERE key = ?").bind(key).first<{ value: string }>())
@@ -205,7 +232,34 @@ const sanitizeBoundedInts = (value: unknown, min: number, max: number): number[]
       ]
     : undefined
 
-const sanitizeHouseholdSettingsObject = (obj: Record<string, unknown>): HouseholdSettings => {
+// 清除控制字元並折疊空白（含換行），避免照護者輸入的主題字串破壞提示詞結構或誤判重複。
+export const normalizeAvoidTopic = (raw: string): string =>
+  raw
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+
+const sanitizeAvoidTopics = (value: unknown): string[] | undefined => {
+  if (!Array.isArray(value)) return undefined
+  const unique: string[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (typeof item !== "string") continue
+    const normalized = normalizeAvoidTopic(item)
+    // 以 Unicode code point 計算長度，避免含 emoji 或擴充漢字的主題被 UTF-16 length 誤判超長。
+    if (!normalized || [...normalized].length > MAX_AVOID_TOPIC_LENGTH || seen.has(normalized)) {
+      continue
+    }
+    seen.add(normalized)
+    unique.push(normalized)
+    if (unique.length >= MAX_AVOID_TOPICS) break
+  }
+  return unique
+}
+
+const sanitizeHouseholdSettingsObject = (obj: {
+  [K in keyof HouseholdSettings]?: unknown
+}): HouseholdSettings => {
   const res: HouseholdSettings = {}
   for (const k of ["caregiverName", "gatheringPlaceName", "elderProfileHint"] as const) {
     if (typeof obj[k] === "string" && obj[k].trim()) res[k] = obj[k].trim()
@@ -233,6 +287,8 @@ const sanitizeHouseholdSettingsObject = (obj: Record<string, unknown>): Househol
   }
   const hours = sanitizeBoundedInts(obj.daytimeCheckInHours, 0, 23)
   if (hours !== undefined) res.daytimeCheckInHours = hours
+  const avoidTopics = sanitizeAvoidTopics(obj.avoidTopics)
+  if (avoidTopics !== undefined) res.avoidTopics = avoidTopics
   return res
 }
 
@@ -266,7 +322,8 @@ export const resolveHouseholdSettings = (
           enableGatheringReminder: true,
           gatheringWeekdays: [3, 4],
           enabledWisdomTraditions: ["quran", "bible", "sutra"],
-          daytimeCheckInHours: [8, 13, 16, 19]
+          daytimeCheckInHours: [8, 13, 16, 19],
+          avoidTopics: []
         }
       : {
           hasCaregiver: false,
@@ -276,7 +333,8 @@ export const resolveHouseholdSettings = (
           enableGatheringReminder: false,
           gatheringWeekdays: [],
           enabledWisdomTraditions: [],
-          daytimeCheckInHours: [13, 19]
+          daytimeCheckInHours: [13, 19],
+          avoidTopics: []
         }
   if (!raw) return defaults
   const sanitized = sanitizeHouseholdSettingsObject(raw as Record<string, unknown>)
@@ -286,21 +344,56 @@ export const resolveHouseholdSettings = (
 const selectHousehold = <T>(db: D1Database, cols: string, householdId: number) =>
   db.prepare(`SELECT ${cols} FROM households WHERE id = ?`).bind(householdId).first<T>()
 
+// 用單一 SQLite SELECT 快照同時讀取 households.settings_json 與 config fallback，
+// 避免併發搬遷在兩次查詢之間刪除 config key，讓無異動早退誤判為預設值。
+const readHouseholdSettingsSnapshot = async (
+  db: D1Database,
+  householdId: number,
+  configKey: string
+): Promise<{
+  rowExists: boolean
+  rowSettings: string | null
+  configRaw: string | null
+}> => {
+  const snapshot = await db
+    .prepare(
+      `SELECT
+        (SELECT settings_json FROM households WHERE id = ?) AS settings_json,
+        (SELECT 1 FROM households WHERE id = ?) AS row_exists,
+        (SELECT value FROM config WHERE key = ?) AS config_value`
+    )
+    .bind(householdId, householdId, configKey)
+    .first<{
+      settings_json: string | null
+      row_exists: number | null
+      config_value: string | null
+    }>()
+  return {
+    rowExists: snapshot?.row_exists === 1,
+    rowSettings: snapshot?.settings_json ?? null,
+    configRaw: snapshot?.config_value ?? null
+  }
+}
+
 // 遠端 D1 0001..0009 已全數套用；仍保留欄位值為 NULL 或列尚未建立時的 config 退回，兼容既有設定資料。
+const readRawHouseholdSettings = async (
+  db: D1Database,
+  householdId: number
+): Promise<HouseholdSettings> => {
+  const snapshot = await readHouseholdSettingsSnapshot(
+    db,
+    householdId,
+    hk("household_settings", householdId)
+  )
+  const raw = snapshot.rowSettings?.trim() ? snapshot.rowSettings : snapshot.configRaw
+  return parseHouseholdSettings(raw)
+}
+
 export const getHouseholdSettings = async (
   db: D1Database,
   householdId = DEFAULT_HOUSEHOLD_ID
-): Promise<ResolvedHouseholdSettings> => {
-  const row = await selectHousehold<{ settings_json: string | null }>(
-    db,
-    "settings_json",
-    householdId
-  )
-  const raw = row?.settings_json?.trim()
-    ? row.settings_json
-    : await getConfig(db, hk("household_settings", householdId))
-  return resolveHouseholdSettings(householdId, parseHouseholdSettings(raw))
-}
+): Promise<ResolvedHouseholdSettings> =>
+  resolveHouseholdSettings(householdId, await readRawHouseholdSettings(db, householdId))
 
 export const setHouseholdSettings = async (
   db: D1Database,
@@ -321,6 +414,140 @@ export const setHouseholdSettings = async (
     return
   }
   await setConfig(db, configKey, serialized)
+}
+
+const MAX_SETTINGS_CAS_ATTEMPTS = 5
+
+export type HouseholdSettingsUpdater = (
+  currentRaw: HouseholdSettings,
+  currentResolved: ResolvedHouseholdSettings
+) => HouseholdSettings | null
+
+type SettingsMutationOutcome<T> =
+  { changed: false; result: T } | { changed: true; next: HouseholdSettings; result: T }
+
+// 使用樂觀鎖（CAS）與有限重試保護分戶設定異動，防止多個 Worker 實例併發寫入時互相覆蓋。
+// 既有 household 列會條件寫入 settings_json 並清除舊 config key；列尚未建立時則條件寫入 config fallback。
+const mutateHouseholdSettings = async <T>(
+  db: D1Database,
+  householdId: number,
+  updater: (
+    currentRaw: HouseholdSettings,
+    currentResolved: ResolvedHouseholdSettings
+  ) => SettingsMutationOutcome<T>
+): Promise<T> => {
+  const configKey = hk("household_settings", householdId)
+  for (let attempt = 0; attempt < MAX_SETTINGS_CAS_ATTEMPTS; attempt++) {
+    const snapshot = await readHouseholdSettingsSnapshot(db, householdId, configKey)
+    const hasRowSettings = Boolean(snapshot.rowSettings?.trim())
+    const configRaw = hasRowSettings ? null : snapshot.configRaw
+    const currentRaw = parseHouseholdSettings(hasRowSettings ? snapshot.rowSettings : configRaw)
+    const currentResolved = resolveHouseholdSettings(householdId, currentRaw)
+    const outcome = updater(currentRaw, currentResolved)
+    if (!outcome.changed) return outcome.result
+
+    const serialized = JSON.stringify(sanitizeHouseholdSettingsObject(outcome.next))
+    if (snapshot.rowExists) {
+      // SQLite `IS ?` 可同時正確比對 NULL 與字串值，確保讀取後未被其他請求修改。
+      const res = await db
+        .prepare("UPDATE households SET settings_json = ? WHERE id = ? AND settings_json IS ?")
+        .bind(serialized, householdId, snapshot.rowSettings)
+        .run()
+      if ((res.meta?.changes ?? 0) > 0) {
+        await db.prepare("DELETE FROM config WHERE key = ?").bind(configKey).run()
+        return outcome.result
+      }
+      continue
+    }
+
+    const res =
+      configRaw === null
+        ? await db
+            .prepare("INSERT OR IGNORE INTO config (key, value) VALUES (?, ?)")
+            .bind(configKey, serialized)
+            .run()
+        : await db
+            .prepare("UPDATE config SET value = ? WHERE key = ? AND value = ?")
+            .bind(serialized, configKey, configRaw)
+            .run()
+    if ((res.meta?.changes ?? 0) > 0) return outcome.result
+  }
+  throw new Error(`Concurrent conflict updating household settings for household ${householdId}`)
+}
+
+// 局部更新只合併「原始已儲存」設定而非展開預設值，避免誤把 env/預設欄位固化寫進 settings_json。
+// 呼叫端可傳入函式以便在 CAS 重試時依據最新狀態重算（例如經文清單增減）。
+export const updateHouseholdSettings = async (
+  db: D1Database,
+  householdId: number,
+  patchOrUpdater: HouseholdSettings | HouseholdSettingsUpdater
+): Promise<ResolvedHouseholdSettings> =>
+  mutateHouseholdSettings(db, householdId, (currentRaw, currentResolved) => {
+    const patch =
+      typeof patchOrUpdater === "function"
+        ? patchOrUpdater(currentRaw, currentResolved)
+        : patchOrUpdater
+    if (patch === null) return { changed: false, result: currentResolved }
+    const sanitizedPatch = sanitizeHouseholdSettingsObject(patch)
+    const merged: HouseholdSettings = { ...currentRaw, ...sanitizedPatch }
+    return {
+      changed: true,
+      next: merged,
+      result: resolveHouseholdSettings(householdId, merged)
+    }
+  })
+
+export const addHouseholdAvoidTopic = async (
+  db: D1Database,
+  householdId: number,
+  rawTopic: string
+): Promise<AddAvoidTopicResult> => {
+  const topic = normalizeAvoidTopic(rawTopic)
+  return mutateHouseholdSettings<AddAvoidTopicResult>(db, householdId, (current) => {
+    const currentTopics = current.avoidTopics ?? []
+    if (!topic)
+      return { changed: false, result: { status: "empty", topic, avoidTopics: currentTopics } }
+    if ([...topic].length > MAX_AVOID_TOPIC_LENGTH) {
+      return { changed: false, result: { status: "too_long", topic, avoidTopics: currentTopics } }
+    }
+    if (currentTopics.includes(topic)) {
+      return { changed: false, result: { status: "duplicate", topic, avoidTopics: currentTopics } }
+    }
+    if (currentTopics.length >= MAX_AVOID_TOPICS) {
+      return {
+        changed: false,
+        result: { status: "limit_reached", topic, avoidTopics: currentTopics }
+      }
+    }
+    const nextTopics = [...currentTopics, topic]
+    return {
+      changed: true,
+      next: { ...current, avoidTopics: nextTopics },
+      result: { status: "added", topic, avoidTopics: nextTopics }
+    }
+  })
+}
+
+export const removeHouseholdAvoidTopic = async (
+  db: D1Database,
+  householdId: number,
+  rawTopic: string
+): Promise<RemoveAvoidTopicResult> => {
+  const topic = normalizeAvoidTopic(rawTopic)
+  return mutateHouseholdSettings<RemoveAvoidTopicResult>(db, householdId, (current) => {
+    const currentTopics = current.avoidTopics ?? []
+    if (!topic)
+      return { changed: false, result: { status: "empty", topic, avoidTopics: currentTopics } }
+    if (!currentTopics.includes(topic)) {
+      return { changed: false, result: { status: "not_found", topic, avoidTopics: currentTopics } }
+    }
+    const nextTopics = currentTopics.filter((item) => item !== topic)
+    return {
+      changed: true,
+      next: { ...current, avoidTopics: nextTopics },
+      result: { status: "removed", topic, avoidTopics: nextTopics }
+    }
+  })
 }
 
 export const isPaused = async (
@@ -667,6 +894,57 @@ export const purgeOldChatTurns = async (db: D1Database): Promise<void> => {
   await db.prepare("DELETE FROM chat_turns WHERE created_at < datetime('now', '-7 days')").run()
 }
 
+const voiceCallStatsKeyPrefix = (householdId: number): string => `voice_call_stats:${householdId}:`
+
+// 免新增 D1 migration，複用 config 表以家庭＋台北日期分桶並用 SQLite JSON 原子累加，避免併發事件覆寫統計。
+export const recordVoiceCallStats = async (
+  db: D1Database,
+  householdId: number,
+  date: string,
+  delta: { answeredCalls?: number; missedCalls?: number; durationSec?: number; turns?: number }
+): Promise<void> => {
+  const answeredCalls = Math.max(0, Math.trunc(delta.answeredCalls ?? 0))
+  const missedCalls = Math.max(0, Math.trunc(delta.missedCalls ?? 0))
+  const totalDurationSec = Math.max(0, Math.trunc(delta.durationSec ?? 0))
+  const totalTurns = Math.max(0, Math.trunc(delta.turns ?? 0))
+  if (answeredCalls === 0 && missedCalls === 0 && totalDurationSec === 0 && totalTurns === 0) return
+
+  const key = `${voiceCallStatsKeyPrefix(householdId)}${date}`
+  const initial = JSON.stringify({ answeredCalls, missedCalls, totalDurationSec, totalTurns })
+  await db
+    .prepare(
+      `INSERT INTO config (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = json_object(
+         'answeredCalls', COALESCE(CAST(json_extract(config.value, '$.answeredCalls') AS INTEGER), 0) + ?,
+         'missedCalls', COALESCE(CAST(json_extract(config.value, '$.missedCalls') AS INTEGER), 0) + ?,
+         'totalDurationSec', COALESCE(CAST(json_extract(config.value, '$.totalDurationSec') AS INTEGER), 0) + ?,
+         'totalTurns', COALESCE(CAST(json_extract(config.value, '$.totalTurns') AS INTEGER), 0) + ?
+       )`
+    )
+    .bind(key, initial, answeredCalls, missedCalls, totalDurationSec, totalTurns)
+    .run()
+}
+
+const readNonNegativeIntProp = (obj: object, key: string): number => {
+  const value = Reflect.get(obj, key)
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0
+}
+
+const parseVoiceCallDailyStats = (raw: string): VoiceCallDailyStats | null => {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== "object") return null
+    return {
+      answeredCalls: readNonNegativeIntProp(parsed, "answeredCalls"),
+      missedCalls: readNonNegativeIntProp(parsed, "missedCalls"),
+      totalDurationSec: readNonNegativeIntProp(parsed, "totalDurationSec"),
+      totalTurns: readNonNegativeIntProp(parsed, "totalTurns")
+    }
+  } catch {
+    return null
+  }
+}
+
 export const getParticipationStats = async (
   db: D1Database,
   sinceDate: string,
@@ -687,10 +965,41 @@ export const getParticipationStats = async (
       declined_days: number | null
       avg_voice_duration_sec: number | null
     }>()
+
+  // ':' (ASCII 58) 大於數字 '0'-'9' (48-57)，因此以 prefix 夾住日期範圍不會誤撈到 household 10/11 等前綴相似的家庭。
+  const prefix = voiceCallStatsKeyPrefix(householdId)
+  const voiceRows =
+    (
+      await db
+        .prepare("SELECT key, value FROM config WHERE key >= ? AND key <= ?")
+        .bind(`${prefix}${sinceDate}`, `${prefix}9999-12-31`)
+        .all<{ key: string; value: string }>()
+    ).results ?? []
+
+  let voiceCallCount = 0
+  let voiceCallMissedCount = 0
+  let voiceCallTotalDurationSec = 0
+  let voiceCallTurnCount = 0
+  for (const voiceRow of voiceRows) {
+    if (!voiceRow.key.startsWith(prefix)) continue
+    const datePart = voiceRow.key.slice(prefix.length)
+    if (datePart < sinceDate) continue
+    const daily = parseVoiceCallDailyStats(voiceRow.value)
+    if (!daily) continue
+    voiceCallCount += daily.answeredCalls
+    voiceCallMissedCount += daily.missedCalls
+    voiceCallTotalDurationSec += daily.totalDurationSec
+    voiceCallTurnCount += daily.totalTurns
+  }
+
   return {
     totalDays: row?.total_days ?? 0,
     answeredDays: row?.answered_days ?? 0,
     declinedDays: row?.declined_days ?? 0,
-    avgVoiceDurationSec: row?.avg_voice_duration_sec ?? null
+    avgVoiceDurationSec: row?.avg_voice_duration_sec ?? null,
+    voiceCallCount,
+    voiceCallMissedCount,
+    voiceCallTotalDurationSec,
+    voiceCallTurnCount
   }
 }

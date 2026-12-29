@@ -82,13 +82,12 @@ F_ESCAPED=$(printf '%s' "$FOLLOW_UP" | sed "s/'/''/g")
 TMP_SQL=$(mktemp)
 trap 'rm -f "$TMP_SQL"' EXIT
 cat > "$TMP_SQL" <<SQL
-BEGIN;
+-- Cloudflare D1 wrangler d1 execute --remote 不接受顯式 BEGIN/COMMIT，直接以單檔依序執行。
 INSERT INTO prompts (category, text_zh, follow_up_zh, image_url, active)
 VALUES ('photo', '$Q_ESCAPED', '$F_ESCAPED', '$IMAGE_URL', 1);
 INSERT INTO config (key, value)
 VALUES ('prompt_household:' || last_insert_rowid(), '$HOUSEHOLD_ID')
 ON CONFLICT(key) DO UPDATE SET value = excluded.value;
-COMMIT;
 SQL
 
 npx wrangler d1 execute field-of-blooms --remote --file "$TMP_SQL"

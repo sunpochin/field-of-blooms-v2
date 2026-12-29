@@ -691,4 +691,37 @@ describe("pushToMom — LINE reply fallback 與失敗告警", () => {
       expect.any(Array)
     )
   })
+
+  it("pushes photo image before question text when SKIP switches to a photo prompt", async () => {
+    const oldPrompt = fake.addPrompt({ text_zh: "舊題目" })
+    fake.addPrompt({
+      category: "photo",
+      text_zh: "這張老照片在哪裡拍的？",
+      image_url: "https://pub.example/photos/1/old.jpg"
+    })
+    await repo.createSession(asD1(fake), "2026-07-06", oldPrompt.id)
+    vi.clearAllMocks()
+
+    await handleMomMessage(baseEnv, asD1(fake), "MOM_LINE", {
+      channel: "line",
+      kind: "text",
+      text: "換一題",
+      lineReplyToken: "skip-photo-token"
+    })
+
+    expect(lineClient.pushImage).toHaveBeenCalledWith(
+      "LINE_GROUP",
+      "https://pub.example/photos/1/old.jpg",
+      "line-token"
+    )
+    expect(lineClient.replyText).toHaveBeenCalledWith(
+      "skip-photo-token",
+      "這張老照片在哪裡拍的？",
+      "line-token",
+      expect.any(Array)
+    )
+    const imgOrder = vi.mocked(lineClient.pushImage).mock.invocationCallOrder[0]!
+    const txtOrder = vi.mocked(lineClient.replyText).mock.invocationCallOrder[0]!
+    expect(imgOrder).toBeLessThan(txtOrder)
+  })
 })

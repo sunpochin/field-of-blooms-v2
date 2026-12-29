@@ -86,7 +86,8 @@ webhookLineRoute.post("/webhook/line", async (c) => {
         const adminReply = await handleAdminCommand(env, env.DB, "line", userId, event.text, {
           householdId: identity?.householdId,
           canAdmin: identity?.canAdmin,
-          lineGroupId: event.groupId
+          lineGroupId: event.groupId,
+          lineRoomId: event.roomId
         })
         // null = 不是指令，交給一般訊息流程；"" = 已處理但不需回話（例如立即出題）
         if (adminReply !== null) {
@@ -97,7 +98,7 @@ webhookLineRoute.post("/webhook/line", async (c) => {
         }
         if (!identity) return
 
-        // 群組無 rich menu，家人代按「聽經/點歌/聊天」時也要回在當下聊天室，避免走入信箱轉送。
+        // 群組與多人聊天室無 rich menu，家人代按「聽經/點歌/聊天」時也要回在當下聊天室，避免走入信箱轉送。
         if (identity.role === "elder" || isSharedFeatureIntent(classifyIntent(event.text))) {
           await handleMomMessage(
             env,
@@ -108,13 +109,13 @@ webhookLineRoute.post("/webhook/line", async (c) => {
               kind: "text",
               text: event.text,
               lineReplyToken: event.replyToken,
-              lineReplyTargetId: event.groupId ?? userId
+              lineReplyTargetId: event.groupId ?? event.roomId ?? userId
             },
             identity.householdId,
             true
           )
-        } else if (!event.groupId) {
-          // 僅 1 對 1 私聊傳給 bot 才當作家人信箱轉交；群組對話長輩已直接看得到，不回音洗版。
+        } else if (!event.groupId && !event.roomId) {
+          // 僅 1 對 1 私聊傳給 bot 才當作家人信箱轉交；群組與多人聊天室對話長輩已直接看得到，不回音洗版。
           await handleFamilyMailboxMessage(
             env,
             env.DB,
@@ -149,12 +150,12 @@ webhookLineRoute.post("/webhook/line", async (c) => {
               voiceRefId: event.messageId,
               durationMs: event.durationMs ?? 0,
               lineReplyToken: event.replyToken,
-              lineReplyTargetId: event.groupId ?? userId
+              lineReplyTargetId: event.groupId ?? event.roomId ?? userId
             },
             identity.householdId,
             true
           )
-        } else if (!event.groupId) {
+        } else if (!event.groupId && !event.roomId) {
           await handleFamilyMailboxMessage(
             env,
             env.DB,
@@ -193,7 +194,7 @@ webhookLineRoute.post("/webhook/line", async (c) => {
               channel: "line",
               kind: "other",
               lineReplyToken: event.replyToken,
-              lineReplyTargetId: event.groupId ?? userId
+              lineReplyTargetId: event.groupId ?? event.roomId ?? userId
             },
             identity.householdId,
             true
@@ -201,8 +202,8 @@ webhookLineRoute.post("/webhook/line", async (c) => {
           return
         }
 
-        // 群組內家人貼圖／照片屬於日常交流，絕不插話；僅 1 對 1 私聊才承接管理員新增老照片懷舊題。
-        if (event.groupId) return
+        // 群組與多人聊天室內家人貼圖／照片屬於日常交流，絕不插話；僅 1 對 1 私聊才承接管理員新增老照片懷舊題。
+        if (event.groupId || event.roomId) return
         const isAuthorized = Boolean(identity.canAdmin || isAdmin(env, "line", userId))
 
         if (event.messageType === "image" && event.messageId) {

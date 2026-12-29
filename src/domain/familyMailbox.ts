@@ -1,6 +1,6 @@
-// 檔案用途：處理家人傳話與語音信箱，把白名單家人的內容轉交給長輩。
-// 所在層：src/domain；承接 LINE webhook 的家人訊息並使用照護通知目標。
-// 主要關聯：src/domain/dailyFlow.ts、src/domain/memberDelivery.ts、src/voice/forward.ts。
+// 檔案用途：處理家人傳話與語音信箱，把白名單家人的內容轉交給長輩並連動客廳平板待機提示。
+// 所在層：src/domain；承接 LINE webhook 的家人訊息並使用照護通知目標與 VoiceCallRoom。
+// 主要關聯：src/domain/dailyFlow.ts、src/domain/memberDelivery.ts、src/voice/forward.ts、src/voice/voiceCallRoom.ts。
 
 import type { Env } from "../config/env"
 import { fetchAudioContent, pushAudio as linePushAudio, replyText } from "../line/client"
@@ -12,6 +12,7 @@ import * as repo from "../db/repo"
 import { getElderDeliveryTarget } from "./memberDelivery"
 import { lineQuickReply } from "./dailyFlow"
 import { buildEphemeralVoiceKey } from "../config/r2Keys"
+import { sanitizeMailboxSenderLabel, triggerHouseholdMailboxVoice } from "../voice/voiceCallRoom"
 
 // 家人語音信箱（主幹三）：小花田是橋，不是終點。
 // 兒子傳語音/文字給 bot → 小花田轉交媽媽；她的回覆本來就會轉回兒子，雙向閉環。
@@ -88,10 +89,8 @@ const relayVoiceToMom = async (
     return
   }
 
-  const key = buildEphemeralVoiceKey(
-    "mailbox/",
-    `${todayDateStr()}-${Date.now()}-${crypto.randomUUID()}.m4a`
-  )
+  const messageId = crypto.randomUUID()
+  const key = buildEphemeralVoiceKey("mailbox/", `${todayDateStr()}-${Date.now()}-${messageId}.m4a`)
   try {
     await env.VOICE_BUCKET.put(key, fetched.bytes, {
       httpMetadata: { contentType: fetched.mimeType }
@@ -123,6 +122,27 @@ const relayVoiceToMom = async (
     : false
 
   safeLog({ type: "mailbox_voice_relayed", status: sent ? 200 : 500 })
+
+  // LINE 轉交完成後再順便通知同戶客廳平板（best-effort）；平板離線或推播失敗不可阻斷既有 LINE 流程與告警。
+  if (env.VOICE_CALL_ROOM) {
+    try {
+      const tabletResult = await triggerHouseholdMailboxVoice(env, householdId, {
+        messageId,
+        audioUrl,
+        senderLabel: sanitizeMailboxSenderLabel(msg.senderLabel ?? "兒子"),
+        // 傳真實毫秒數給平板顯示，不套用 LINE 的 1000ms 下限以免未知時長誤標成 1 秒。
+        durationMs: msg.durationMs && msg.durationMs > 0 ? Math.round(msg.durationMs) : 0
+      })
+      if (tabletResult) {
+        safeLog({ type: "mailbox_voice_tablet_notified", status: tabletResult.delivered })
+      } else {
+        safeLog({ type: "mailbox_voice_tablet_notify_failed", detail: String(householdId) })
+      }
+    } catch {
+      safeLog({ type: "mailbox_voice_tablet_notify_failed", detail: String(householdId) })
+    }
+  }
+
   if (!sent) await sendOpsAlert("你傳給媽媽的語音推送失敗，這次沒有送達", env, householdId)
 }
 

@@ -332,6 +332,8 @@ export const handleMomMessage = async (
     if (!newPrompt) return
     await repo.reassignSessionPrompt(db, session.id, newPrompt.id)
     await repo.markPromptSent(db, newPrompt.id, today)
+    // 換題抽到老照片懷舊題時比照 askToday / resendToday 先推圖再送題目文字，避免只看到文字問照片。
+    await pushPhotoIfAny(env, db, newPrompt.image_url, householdId)
     await sendReply(newPrompt.text_zh, true, "skip")
     safeLog({ type: "mom_skip_requested" })
     return

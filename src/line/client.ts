@@ -17,9 +17,12 @@ export interface VoiceAttachment {
 export interface FetchedMedia {
   bytes: ArrayBuffer
   mimeType: string
+  tooLarge?: boolean
 }
 
 export type FetchedAudio = FetchedMedia
+
+const DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
 // 共用 LINE Content API 下載流程，避免語音與老照片各自重複錯誤處理與狀態碼日誌。
 const fetchLineContent = async (
@@ -27,7 +30,9 @@ const fetchLineContent = async (
   channelAccessToken: string,
   defaultMimeType: string,
   errorLogType: string,
-  failureLogType: string
+  failureLogType: string,
+  maxBytes?: number,
+  tooLargeLogType?: string
 ): Promise<FetchedMedia | null> => {
   try {
     const response = await fetch(`${LINE_CONTENT_ENDPOINT}/${messageId}/content`, {
@@ -39,12 +44,21 @@ const fetchLineContent = async (
       return null
     }
 
-    const bytes = await response.arrayBuffer()
     const contentType = response.headers.get("content-type")
-    return {
-      bytes,
-      mimeType: contentType ? contentType.split(";")[0]!.trim() : defaultMimeType
+    const mimeType = contentType ? contentType.split(";")[0]!.trim() : defaultMimeType
+    if (maxBytes !== undefined) {
+      // 下載前先檢查 Content-Length，避免超大檔案直接被 arrayBuffer() 載入 Worker 記憶體。
+      const rawLength = response.headers.get("content-length")
+      const contentLength = rawLength ? Number(rawLength) : NaN
+      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        await response.body?.cancel?.()
+        if (tooLargeLogType) safeLog({ type: tooLargeLogType })
+        return { bytes: new ArrayBuffer(0), mimeType, tooLarge: true }
+      }
     }
+
+    const bytes = await response.arrayBuffer()
+    return { bytes, mimeType }
   } catch {
     safeLog({ type: failureLogType })
     return null
@@ -65,14 +79,17 @@ export const fetchAudioContent = (
 
 export const fetchImageContent = (
   messageId: string,
-  channelAccessToken: string
+  channelAccessToken: string,
+  maxBytes: number = DEFAULT_MAX_IMAGE_BYTES
 ): Promise<FetchedMedia | null> =>
   fetchLineContent(
     messageId,
     channelAccessToken,
     "application/octet-stream",
     "line_image_fetch_error",
-    "line_image_fetch_failed"
+    "line_image_fetch_failed",
+    maxBytes,
+    "line_image_too_large"
   )
 
 // 統一執行 LINE Messaging JSON POST 並記錄非 2xx 狀態碼（不記內容或 userId），避免靜默吞掉 400/429 錯誤。

@@ -130,4 +130,31 @@ describe("fetchAudioContent", () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("network down")))
     expect(await fetchAudioContent("msg-1", "token")).toBeNull()
   })
+
+  it("cancels body without buffering when image Content-Length exceeds maxBytes", async () => {
+    const { fetchImageContent } = await import("../../src/line/client")
+    const cancel = vi.fn().mockResolvedValue(undefined)
+    const arrayBuffer = vi.fn().mockResolvedValue(new ArrayBuffer(4))
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        headers: new Headers({
+          "content-type": "image/jpeg",
+          "content-length": String(10 * 1024 * 1024 + 1)
+        }),
+        body: { cancel },
+        arrayBuffer
+      })
+    )
+
+    const result = await fetchImageContent("msg-huge", "token")
+    expect(result).toEqual({
+      bytes: new ArrayBuffer(0),
+      mimeType: "image/jpeg",
+      tooLarge: true
+    })
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(arrayBuffer).not.toHaveBeenCalled()
+  })
 })
