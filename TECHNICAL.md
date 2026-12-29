@@ -452,3 +452,22 @@ Upgraded the `/call` living-room tablet PWA to support iPadOS "Add to Home Scree
 ### 小朋友版
 
 以前把小花田加到 iPad 主畫面後，一打開它會忘記通關密語而被鎖在門外（出現 401 錯誤），而且媽媽看到電話響可能會擔心是不是詐騙電話。現在小花田學會了「記住家人的密碼」，只要家人第一次貼上連結配對好，以後從主畫面點開都會自動乖乖連上線，而且畫面上還有大大的綠色安心盾牌寫著「家人專屬安裝・不是詐騙」；平板睡醒或輕點螢幕一下也會自己恢復連線跟打開聲音，讓媽媽用起來更安心！
+
+---
+
+## 2026-12-30 — 通用推播裝置表與 Android FCM HTTP v1 基礎模組（Wave 1）
+
+### 中文版
+
+為備用 **Samsung Galaxy A55（Android）** 原生全螢幕來電體驗建立後端基礎設施（Wave 1，對應 `#33`）：
+
+1. **D1 通用推播裝置表（`migrations/0010_push_devices.sql`、`src/db/repo.ts`）**：
+   - 新增 `push_devices` 資料表（`platform` 支援 `android_fcm` 與預留 `ios_apns`）與 `(household_id, platform)` 索引；部署前須先經維護者確認再套用遠端 migration（`npm run db:migrate:remote`）。
+   - `upsertPushDevice` 以 `device_token` 為唯一鍵覆寫最新歸屬；`deletePushDevice` 強制比對 `household_id`，防止跨戶惡意刪除。
+2. **行動裝置 API（`src/routes/voiceCall.ts`）**：
+   - 新增 `POST /call/devices`、`DELETE /call/devices` 與 `POST /call/decline`，皆採 fail-closed `verifyVoiceCallToken` 驗證（優先讀 `Authorization: Bearer <token>` 並相容 query `token`）與 `Cache-Control: no-store`。
+   - `GET /call` 維持只驗證 query `token`（裸 `/call` 仍回傳無個資外殼供 iPadOS 主畫面 PWA 使用），不接受僅帶 `Authorization: Bearer` 的瀏覽器請求，避免渲染出無法連線的頁面。
+3. **FCM HTTP v1 高優先推播模組（`src/voice/fcmPush.ts`、`src/config/env.ts`、`wrangler.toml.example`）**：
+   - 使用 Web Crypto（RSASSA-PKCS1-v1_5 / SHA-256）簽署 Google Service Account JWT 換取 OAuth2 access token（依 `projectId:clientEmail` 快取 50 分鐘）。
+   - 訊息刻意採高優先 **data-only** 格式（`android.priority: "HIGH"`、`ttl: "60s"`，不帶 `notification` 欄位），確保 Android 在鎖螢幕或背景時能觸發 `FirebaseMessagingService.onMessageReceived` 喚醒全螢幕來電。
+   - **部署前提與波次邊界**：須以 `wrangler secret put` 設定 `FCM_PROJECT_ID`、`FCM_CLIENT_EMAIL` 與 `FCM_PRIVATE_KEY`（缺漏時安全回傳零筆，不拋錯）；`safeLog` 僅記錄統計數字，嚴禁印出私鑰、JWT 或完整 token。本 Wave 1 **尚未**串接 `triggerHouseholdVoiceRing` 主動喚醒與 Durable Object `/internal/decline` 房間廣播（由 Wave 2 `#36` 接續完成）。
