@@ -1,11 +1,15 @@
-// 檔案用途：測試客廳平板語音通話頁路由（/call、/call/manifest.webmanifest 與 /call/ws）的密碼驗證與 Durable Object 轉發。
-// 所在層：test/routes；驗證 fail-closed 安全邊界、快取標頭與多租戶衍生密碼。
-// 主要關聯：src/routes/voiceCall.ts、src/voice/liveProtocol.ts。
+// 檔案用途：測試客廳平板語音通話頁路由（/call、/call/manifest.webmanifest、/call/ws）與行動裝置推播註冊／拒接 API 的密碼驗證與轉發。
+// 所在層：test/routes；驗證 fail-closed 安全邊界、快取標頭、多租戶衍生密碼與 push_devices 隔離。
+// 主要關聯：src/routes/voiceCall.ts、src/voice/liveProtocol.ts 與 src/db/repo.ts。
 
 import { describe, expect, it, vi } from "vitest"
 import { voiceCallRoute } from "../../src/routes/voiceCall"
 import { deriveHouseholdVoiceToken } from "../../src/voice/liveProtocol"
 import type { Env } from "../../src/config/env"
+import * as repo from "../../src/db/repo"
+import { FakeD1 } from "../testUtils/fakeD1"
+
+const asD1 = (fake: FakeD1) => fake as unknown as D1Database
 
 const makeEnv = (overrides: Partial<Env> = {}): Env =>
   ({
@@ -118,5 +122,174 @@ describe("voiceCallRoute", () => {
       makeEnv({ VOICE_CALL_ROOM: undefined })
     )
     expect(missingBindingWs.status).toBe(503)
+  })
+
+  it("registers and deletes push devices with strict Bearer token and household isolation", async () => {
+    const fake = new FakeD1()
+    const env = makeEnv({ DB: asD1(fake) })
+    const token1 = "android_fcm_token_hh1_12345678901234567890"
+    const hh2Secret = await deriveHouseholdVoiceToken("tablet-secret", 2)
+
+    const unauth = await voiceCallRoute.request(
+      "/call/devices",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ householdId: 1, deviceToken: token1 })
+      },
+      env
+    )
+    expect(unauth.status).toBe(401)
+
+    const crossHh = await voiceCallRoute.request(
+      "/call/devices",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tablet-secret"
+        },
+        body: JSON.stringify({ householdId: 2, deviceToken: token1 })
+      },
+      env
+    )
+    expect(crossHh.status).toBe(401)
+
+    const badToken = await voiceCallRoute.request(
+      "/call/devices",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tablet-secret"
+        },
+        body: JSON.stringify({ householdId: 1, deviceToken: "too-short" })
+      },
+      env
+    )
+    expect(badToken.status).toBe(400)
+
+    const badPlatform = await voiceCallRoute.request(
+      "/call/devices",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tablet-secret"
+        },
+        body: JSON.stringify({
+          householdId: 1,
+          platform: "windows_phone",
+          deviceToken: token1
+        })
+      },
+      env
+    )
+    expect(badPlatform.status).toBe(400)
+
+    const okReg = await voiceCallRoute.request(
+      "/call/devices",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tablet-secret"
+        },
+        body: JSON.stringify({
+          householdId: 1,
+          platform: "android_fcm",
+          deviceToken: token1,
+          deviceLabel: "Galaxy A55"
+        })
+      },
+      env
+    )
+    expect(okReg.status).toBe(200)
+    expect(await okReg.json()).toEqual({ ok: true, householdId: 1, platform: "android_fcm" })
+    expect(await repo.listPushDevicesByHousehold(asD1(fake), 1, "android_fcm")).toHaveLength(1)
+
+    // 第 2 戶嘗試刪除第 1 戶裝置必須失敗於 DB 條件，不得移除第 1 戶裝置。
+    const crossDelete = await voiceCallRoute.request(
+      "/call/devices",
+      {
+        method: "DELETE",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${hh2Secret}`
+        },
+        body: JSON.stringify({ householdId: 2, deviceToken: token1 })
+      },
+      env
+    )
+    expect(crossDelete.status).toBe(200)
+    expect(await crossDelete.json()).toEqual({ ok: true, deleted: false })
+    expect(await repo.listPushDevicesByHousehold(asD1(fake), 1)).toHaveLength(1)
+
+    const okDelete = await voiceCallRoute.request(
+      "/call/devices",
+      {
+        method: "DELETE",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tablet-secret"
+        },
+        body: JSON.stringify({ householdId: 1, deviceToken: token1 })
+      },
+      env
+    )
+    expect(okDelete.status).toBe(200)
+    expect(await okDelete.json()).toEqual({ ok: true, deleted: true })
+    expect(await repo.listPushDevicesByHousehold(asD1(fake), 1)).toHaveLength(0)
+  })
+
+  it("validates token and callId on /call/decline and forwards to Durable Object", async () => {
+    const fetchSpy = vi.fn(async () => new Response("Not Found", { status: 404 }))
+    const env = makeEnv({
+      VOICE_CALL_ROOM: {
+        idFromName: vi.fn((name: string) => name as unknown as DurableObjectId),
+        get: vi.fn(() => ({ fetch: fetchSpy }))
+      } as unknown as DurableObjectNamespace
+    })
+
+    const badToken = await voiceCallRoute.request(
+      "/call/decline",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ householdId: 1, callId: "call-1" })
+      },
+      env
+    )
+    expect(badToken.status).toBe(401)
+
+    const missingCallId = await voiceCallRoute.request(
+      "/call/decline",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tablet-secret"
+        },
+        body: JSON.stringify({ householdId: 1, callId: "  " })
+      },
+      env
+    )
+    expect(missingCallId.status).toBe(400)
+
+    const okRes = await voiceCallRoute.request(
+      "/call/decline",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tablet-secret"
+        },
+        body: JSON.stringify({ householdId: 1, callId: "call-123" })
+      },
+      env
+    )
+    expect(okRes.status).toBe(200)
+    expect(await okRes.json()).toEqual({ ok: true, callId: "call-123" })
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
   })
 })

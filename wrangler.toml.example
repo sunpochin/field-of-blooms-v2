@@ -82,3 +82,4 @@ new_sqlite_classes = ["VoiceCallRoom"]
 #   SON_LINE_USER_ID
 #   ADMIN_LINE_USER_IDS
 #   VOICE_CALL_TOKEN（客廳平板 /call 與 /call/ws 專屬連線密碼）
+#   FCM_PROJECT_ID / FCM_CLIENT_EMAIL / FCM_PRIVATE_KEY（Android FCM HTTP v1 來電喚醒憑證）
