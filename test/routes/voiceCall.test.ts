@@ -77,9 +77,11 @@ describe("voiceCallRoute", () => {
     expect(html).toMatch(
       /function stopMailboxAudio\(resetStatus\)[\s\S]*?if \(queuedMailbox\)[\s\S]*?currentMailbox = queuedMailbox;/
     )
-    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/)
+    const scriptMatch = html.match(/<script(?:\s+nonce="([^"]+)")?>([\s\S]*?)<\/script>/)
     expect(scriptMatch?.[1]).toBeTruthy()
-    expect(() => new Function(scriptMatch![1]!)).not.toThrow()
+    expect(scriptMatch?.[2]).toBeTruthy()
+    expect(res.headers.get("Content-Security-Policy")).toContain(`'nonce-${scriptMatch![1]}'`)
+    expect(() => new Function(scriptMatch![2]!)).not.toThrow()
 
     const hh2Token = await deriveHouseholdVoiceToken("tablet-secret", 2)
     const hh2Res = await voiceCallRoute.request(
