@@ -24,7 +24,7 @@ export ANDROID_HOME="$HOME/Library/Android/sdk"
 export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"
 
 # 跑單元測試並產出 Debug APK（無 google-services.json 亦可編譯並測試本地響鈴）
-./gradlew -p android :core:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug
+./android/gradlew -p android :core:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug
 
 # 透過無線 adb 安裝並啟動（將 <IP:PORT> 換成手機無線偵錯顯示的位址）
 adb -s <IP:PORT> install -r android/app/build/outputs/apk/debug/app-debug.apk
@@ -42,7 +42,7 @@ adb -s <IP:PORT> shell am start -n com.sunpochin.fieldofblooms.call/.MainActivit
    wrangler secret put FCM_PRIVATE_KEY
    ```
 4. 確認遠端 D1 已套用 `migrations/0010_push_devices.sql`（**執行 `npm run db:migrate:remote` 前須依 `AGENTS.md` 確認變更內容**）。
-5. 重新執行 `./gradlew -p android :app:assembleDebug` 並重新安裝 APK，在 App 內「家人設定」填入 Worker 網址、家庭編號與 `VOICE_CALL_TOKEN` 後按「儲存並註冊裝置」。
+5. 重新執行 `./android/gradlew -p android :app:assembleDebug` 並重新安裝 APK，在 App 內「家人設定」填入 Worker 網址、家庭編號與 `VOICE_CALL_TOKEN` 後按「儲存並註冊裝置」。
 
 ## 4. Samsung Galaxy A55 One UI 必檢查設定
 

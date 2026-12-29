@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class VoiceAudioEngine(
     private val onCapturedChunk: (ByteArray) -> Unit
-) {
+) : CallAudioEngine {
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
     private val playbackQueue = LinkedBlockingQueue<ByteArray>()
@@ -38,12 +38,12 @@ class VoiceAudioEngine(
     private var recordThread: Thread? = null
     private var playThread: Thread? = null
 
-    fun setMuted(isMuted: Boolean) {
+    override fun setMuted(isMuted: Boolean) {
         muted.set(isMuted)
     }
 
     @SuppressLint("MissingPermission")
-    fun start() {
+    override fun start() {
         if (!running.compareAndSet(false, true)) return
 
         val recordBufferSize = maxOf(
@@ -107,13 +107,13 @@ class VoiceAudioEngine(
         playThread = Thread({ playbackLoop(track) }, "bloom-audio-playback").apply { start() }
     }
 
-    fun enqueuePlayback(pcm24kBytes: ByteArray) {
+    override fun enqueuePlayback(pcm24kBytes: ByteArray) {
         if (!running.get() || pcm24kBytes.isEmpty()) return
         playbackQueue.offer(pcm24kBytes)
     }
 
     // 長輩插話（Barge-in）時必須立刻清空佇列與硬體緩衝，讓小花田馬上安靜聽長輩講話。
-    fun flushPlayback() {
+    override fun flushPlayback() {
         playbackQueue.clear()
         val track = audioTrack ?: return
         runCatching {
@@ -125,7 +125,7 @@ class VoiceAudioEngine(
         }
     }
 
-    fun stop() {
+    override fun stop() {
         if (!running.compareAndSet(true, false)) return
         playbackQueue.clear()
 

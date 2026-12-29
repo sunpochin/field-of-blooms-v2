@@ -14,7 +14,7 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-class VoiceCallSocketClient(
+open class VoiceCallSocketClient(
     private val client: OkHttpClient = OkHttpClient.Builder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build(),
@@ -31,47 +31,59 @@ class VoiceCallSocketClient(
     private var heartbeatExecutor: ScheduledExecutorService? = null
     private val closed = AtomicBoolean(false)
 
-    fun connect(url: String, listener: Listener) {
+    open fun connect(url: String, listener: Listener) {
         closed.set(false)
         val request = Request.Builder().url(url).build()
-        webSocket = client.newWebSocket(
-            request,
-            object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    startHeartbeat(webSocket)
-                    listener.onOpen()
-                }
-
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    listener.onEvent(VoiceCallProtocol.parseServerMessage(text))
-                }
-
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    if (closed.compareAndSet(false, true)) {
-                        stopHeartbeat()
-                        listener.onClosed(reason.ifBlank { "closed_$code" })
-                    }
-                }
-
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    if (closed.compareAndSet(false, true)) {
-                        stopHeartbeat()
-                        val code = response?.code
-                        val label = if (code != null) "http_$code" else (t.javaClass.simpleName)
-                        listener.onFailure(label)
-                    }
-                }
-            }
-        )
+        webSocket = client.newWebSocket(request, createWebSocketListener(listener))
     }
 
-    fun sendAudioChunk(pcm16kBytes: ByteArray): Boolean {
+    internal fun createWebSocketListener(listener: Listener): WebSocketListener =
+        object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (closed.get()) return
+                startHeartbeat(webSocket)
+                listener.onOpen()
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                listener.onEvent(VoiceCallProtocol.parseServerMessage(text))
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                // 伺服器主動關閉（例如 superseded_by_new_call）時必須回覆 close frame 完成握手，
+                // 並透過 closed 閘門確保只通知一次上層收尾，避免前景通知與心跳卡在連線中。
+                val safeCode = normalizeCloseCode(code)
+                webSocket.close(safeCode, null)
+                if (closed.compareAndSet(false, true)) {
+                    stopHeartbeat()
+                    listener.onClosed(reason.ifBlank { "closed_$code" })
+                }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (closed.compareAndSet(false, true)) {
+                    stopHeartbeat()
+                    listener.onClosed(reason.ifBlank { "closed_$code" })
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (closed.compareAndSet(false, true)) {
+                    stopHeartbeat()
+                    val code = response?.code
+                    val label = if (code != null) "http_$code" else (t.javaClass.simpleName)
+                    listener.onFailure(label)
+                }
+            }
+        }
+
+    open fun sendAudioChunk(pcm16kBytes: ByteArray): Boolean {
         val ws = webSocket ?: return false
         if (closed.get()) return false
         return ws.send(VoiceCallProtocol.encodeAudioCommand(pcm16kBytes))
     }
 
-    fun disconnectWithHangup() {
+    open fun disconnectWithHangup() {
         val ws = webSocket
         webSocket = null
         if (closed.compareAndSet(false, true)) {
@@ -80,6 +92,11 @@ class VoiceCallSocketClient(
             ws?.send(VoiceCallProtocol.encodeHangupCommand())
             ws?.close(1000, "client_hangup")
         }
+    }
+
+    companion object {
+        internal fun normalizeCloseCode(code: Int): Int =
+            if (code in 1000..1003 || code in 1007..1011 || code in 3000..4999) code else 1000
     }
 
     private fun startHeartbeat(ws: WebSocket) {

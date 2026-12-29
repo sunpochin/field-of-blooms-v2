@@ -4,6 +4,7 @@
 
 package com.sunpochin.fieldofblooms.call
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -11,11 +12,16 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.sunpochin.fieldofblooms.core.LiveVoiceCallSession
 import com.sunpochin.fieldofblooms.core.VoiceCallState
@@ -108,18 +114,30 @@ class IncomingCallService : Service() {
         )
 
         val notification = buildFullScreenNotification(callerName, reason)
-        startForeground(NOTIFICATION_ID, notification)
+        // 背景或鎖螢幕由 FCM 喚起時，不可提前啟用 microphone 類型（Android 14+ 會因 WIU 限制拋 SecurityException）；
+        // 先以 phoneCall 類型響鈴，等使用者於可見畫面點擊「接聽」後再升級為 phoneCall|microphone。
+        if (!startCallForeground(notification, includeMicrophone = false)) {
+            finishCallWithStatus("無法啟動來電前景服務，請檢查權限設定")
+            return
+        }
         ringtonePlayer.start()
         scheduleRingTimeout(ringTimeoutMs)
 
         // 直接啟動鎖螢幕全螢幕 Activity（搭配通知 fullScreenIntent 雙保險）。
-        startActivity(createIncomingActivityIntent())
+        runCatching { startActivity(createIncomingActivityIntent()) }
     }
 
     private fun handleStartOutgoing() {
         val settings = DeviceSettingsStore(applicationContext).load()
         val notification = buildOngoingNotification("正在撥打給小花田…")
-        startForeground(NOTIFICATION_ID, notification)
+        if (!hasMicrophonePermission()) {
+            finishCallWithStatus("尚未允許麥克風權限，請先到設定開啟")
+            return
+        }
+        if (!startCallForeground(notification, includeMicrophone = true)) {
+            finishCallWithStatus("無法啟動通話麥克風服務，請確認權限設定")
+            return
+        }
         acquireScreenWakeLock()
         _uiState.value = ActiveCallUiState(
             phase = CallPhase.IN_CALL,
@@ -129,7 +147,7 @@ class IncomingCallService : Service() {
             isTestRing = false,
             statusText = "正在連線小花田…"
         )
-        startActivity(createIncomingActivityIntent())
+        runCatching { startActivity(createIncomingActivityIntent()) }
         beginVoiceSession(settings, callId = null)
     }
 
@@ -148,12 +166,44 @@ class IncomingCallService : Service() {
             return
         }
 
+        if (!hasMicrophonePermission()) {
+            finishCallWithStatus("尚未允許麥克風權限，請先到設定開啟")
+            return
+        }
+        val ongoingNotification = buildOngoingNotification("與小花田通話中")
+        // 使用者已從可見的 IncomingCallActivity 點擊接聽，此時才安全升級包含 microphone 的前景服務類型。
+        if (!startCallForeground(ongoingNotification, includeMicrophone = true)) {
+            finishCallWithStatus("無法啟動通話麥克風服務，請確認權限設定")
+            return
+        }
+
         _uiState.value = current.copy(
             phase = CallPhase.IN_CALL,
             statusText = "正在連線小花田…"
         )
-        updateNotification("與小花田通話中")
         beginVoiceSession(settings, callId = if (current.isTestRing) null else current.callId)
+    }
+
+    private fun hasMicrophonePermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun startCallForeground(notification: Notification, includeMicrophone: Boolean): Boolean {
+        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (includeMicrophone && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+            }
+        } else {
+            0
+        }
+        return runCatching {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
+        }.onFailure { err ->
+            Log.e(TAG, "startForeground failed (mic=$includeMicrophone): ${err.javaClass.simpleName}")
+        }.isSuccess
     }
 
     private fun beginVoiceSession(settings: DeviceSettings, callId: String?) {
@@ -333,6 +383,7 @@ class IncomingCallService : Service() {
         }
 
     companion object {
+        private const val TAG = "IncomingCallService"
         const val CHANNEL_ID = "bloom_incoming_calls"
         const val NOTIFICATION_ID = 7001
 
