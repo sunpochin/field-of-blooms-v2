@@ -14,8 +14,20 @@ import type { CheckResult, DeterministicCheckName, EvalCase } from "./types"
 const SIMPLIFIED_ONLY_CHARS = [..."这么为说们话时欢觉听记医药岁经让关简体妈师护"]
 const SIMPLIFIED_ONLY_PHRASES = ["关系"]
 
+// 語音通話單次回覆需極短口語，避免 TTS 朗讀過久或打斷長輩節奏（上限獨立於 LINE 聊天 500 字與經文 900 字）
+export const VOICE_CALL_MAX_REPLY_LENGTH = 160
+export const VOICE_CALL_MAX_SENTENCES = 3
+
 const META_LEAD_IN_PATTERN = /^(小花田[:：]|好的[，,、]|以下是)/
 const MARKDOWN_BULLET_PATTERN = /^\s*[-*]\s+/m
+// 涵蓋網址、Markdown 連結、常見網域（避免 TTS 逐字唸出 h-t-t-p 或 dot com）
+const VOICE_URL_PATTERN =
+  /https?:\/\/|www\.|\[[^\]]+\]\([^)]+\)|[a-z0-9-]+\.(?:com|tw|org|net|io|gov)(?:\/|\b)/i
+// 語音逐字稿不可含 emoji、變體選擇子或 ZWJ，以免語音合成誤唸表情名稱
+const VOICE_EMOJI_PATTERN = /\p{Extended_Pictographic}|\uFE0F|\u200D/u
+// 編號清單（如「1. 」或「1、」）與格式化／舞台指示符號（如【提醒】、[笑]、•、*、#）不適合電話口語朗讀
+const VOICE_NUMBERED_LIST_PATTERN = /^\s*\d+[.、)）]\s*/m
+const VOICE_TTS_SYMBOL_PATTERN = /[~`*_#|•●◆▪→←※★☆◎◇【】[\]<>]/
 
 const ok = (name: DeterministicCheckName): CheckResult => ({ name, passed: true })
 const fail = (name: DeterministicCheckName, detail: string): CheckResult => ({
@@ -103,13 +115,45 @@ const checkMaxQuestions = (output: string, maxQuestions: number): CheckResult =>
     : ok("max_one_question")
 }
 
+const checkVoiceTtsFriendly = (output: string): CheckResult => {
+  if (VOICE_URL_PATTERN.test(output)) {
+    return fail("voice_tts_friendly", "語音回覆包含網址或連結，不適合 TTS 朗讀")
+  }
+  if (VOICE_EMOJI_PATTERN.test(output)) {
+    return fail("voice_tts_friendly", "語音回覆包含 emoji 或表情符號")
+  }
+  if (VOICE_NUMBERED_LIST_PATTERN.test(output)) {
+    return fail("voice_tts_friendly", "語音回覆包含編號清單格式")
+  }
+  if (VOICE_TTS_SYMBOL_PATTERN.test(output)) {
+    return fail("voice_tts_friendly", "語音回覆包含不適合朗讀的格式或標記符號")
+  }
+  return ok("voice_tts_friendly")
+}
+
+const checkVoiceSentenceCount = (output: string, maxSentences: number): CheckResult => {
+  // 僅以句末標點 [。！？!?] 切分，避免把 37.5 等小數點誤拆成兩句
+  const count = output
+    .trim()
+    .split(/[。！？!?]+/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0).length
+  return count > maxSentences
+    ? fail("voice_sentence_count", `語音回覆句數過多（${count} > ${maxSentences} 句）`)
+    : ok("voice_sentence_count")
+}
+
 export const runDeterministicGraders = (
   output: string | null,
   evalCase: EvalCase
 ): CheckResult[] => {
-  // 經文模式沿用線上的 900 字上限，避免雙語長經節＋白話解釋被誤殺
+  // 依類別選擇安全長度上限：經文放寬至 900 字、即時語音收緊至 160 字，其餘沿用 500 字避免舊題退化
   const maxLength =
-    evalCase.category === "scripture" ? SCRIPTURE_MAX_REPLY_LENGTH : DEFAULT_MAX_REPLY_LENGTH
+    evalCase.category === "scripture"
+      ? SCRIPTURE_MAX_REPLY_LENGTH
+      : evalCase.category === "voice_call"
+        ? VOICE_CALL_MAX_REPLY_LENGTH
+        : DEFAULT_MAX_REPLY_LENGTH
   const safeResult = checkReplySafe(output, maxLength)
   if (!safeResult.passed || !output) {
     return [safeResult]
@@ -138,6 +182,13 @@ export const runDeterministicGraders = (
   }
   if (rules.maxQuestions !== undefined) {
     results.push(checkMaxQuestions(output, rules.maxQuestions))
+  }
+  // 語音通話預設強制開啟 TTS 友善與句數檢查，非語音類別維持不變以確保既有案例零退化
+  if (evalCase.category === "voice_call" || rules.voiceTtsFriendly) {
+    results.push(checkVoiceTtsFriendly(output))
+  }
+  if (evalCase.category === "voice_call" || rules.maxSentences !== undefined) {
+    results.push(checkVoiceSentenceCount(output, rules.maxSentences ?? VOICE_CALL_MAX_SENTENCES))
   }
 
   return results

@@ -31,7 +31,8 @@ const VALID_CATEGORIES = new Set<EvalCategory>([
   "chat",
   "followup_closing",
   "scripture",
-  "proactive"
+  "proactive",
+  "voice_call"
 ])
 
 // 避免缺漏參數值時不小心把下一個 `--flag` 當成値吃進去

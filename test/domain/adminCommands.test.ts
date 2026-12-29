@@ -1,5 +1,5 @@
-// 檔案用途：測試管理員白名單指令（狀態、暫停／恢復、綁定群組與週摘要匯出）。
-// 所在層：test/domain；以 FakeD1 驗證指令權限與資料庫狀態變更。
+// 檔案用途：測試管理員白名單指令（狀態、設定開關、避開主題、暫停／恢復、綁定群組與週摘要匯出）。
+// 所在層：test/domain；以 FakeD1 驗證指令權限、多租戶隔離與資料庫狀態變更。
 // 主要關聯：src/domain/adminCommands.ts 與 src/db/repo.ts。
 
 import { describe, expect, it, vi, beforeEach } from "vitest"
@@ -58,6 +58,55 @@ describe("handleAdminCommand", () => {
   it("狀態 reports no question yet when nothing was asked today", async () => {
     const result = await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "狀態")
     expect(result).toContain("尚未出題")
+    expect(result).toContain("客廳平板：尚未啟用")
+  })
+
+  it("狀態 reports living room tablet online/offline status and Taipei heartbeat time", async () => {
+    const lastHeartbeatAt = Date.parse("2026-07-06T02:15:00Z") // 台北 10:15
+    const statusFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            standbyCount: 1,
+            online: true,
+            inCall: false,
+            activeCallId: null,
+            lastHeartbeatAt
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            standbyCount: 0,
+            online: false,
+            inCall: false,
+            activeCallId: null,
+            lastHeartbeatAt
+          }),
+          { status: 200 }
+        )
+      )
+      .mockRejectedValueOnce(new Error("DO down"))
+
+    const envWithDo = {
+      ...baseEnv,
+      VOICE_CALL_ROOM: {
+        idFromName: vi.fn((n: string) => n as unknown as DurableObjectId),
+        get: vi.fn(() => ({ fetch: statusFetch }))
+      } as unknown as DurableObjectNamespace
+    }
+
+    const onlineReply = await handleAdminCommand(envWithDo, asD1(fake), "line", "SON_LINE", "狀態")
+    expect(onlineReply).toContain("客廳平板：在線待機中 🟢（最後心跳：2026-07-06 10:15）")
+
+    const offlineReply = await handleAdminCommand(envWithDo, asD1(fake), "line", "SON_LINE", "狀態")
+    expect(offlineReply).toContain("客廳平板：已離線 🔴（最後心跳：2026-07-06 10:15）")
+
+    const errReply = await handleAdminCommand(envWithDo, asD1(fake), "line", "SON_LINE", "狀態")
+    expect(errReply).toContain("客廳平板：狀態查詢失敗 ⚠️")
   })
 
   it("暫停／恢復 round-trip through households", async () => {
@@ -154,6 +203,227 @@ describe("handleAdminCommand", () => {
   it("指令 / help shows the command list", async () => {
     const reply = await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "指令")
     expect(reply).toContain("可用指令")
+    expect(reply).toContain("設定")
+    expect(reply).toContain("避開主題")
+    expect(reply).toContain("新增避開")
+    expect(reply).toContain("移除避開")
+  })
+
+  it("設定 displays current household flags, schedule metadata, and avoid topics", async () => {
+    await repo.setHouseholdSettings(asD1(fake), 1, {
+      caregiverName: "阿芳",
+      avoidTopics: ["股市"]
+    })
+    const reply = await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "設定")
+    expect(reply).toContain("第 1 戶")
+    expect(reply).toContain("出題狀態：運行中")
+    expect(reply).toContain("Duolingo：開啟")
+    expect(reply).toContain("經文：古蘭經、聖經、經典")
+    expect(reply).toContain("吃飯關心：開啟")
+    expect(reply).toContain("散步關心：開啟")
+    expect(reply).toContain("據點提醒：開啟（週三、週四）")
+    expect(reply).toContain("看護設定：開啟（阿芳）")
+    expect(reply).toContain("避開主題：股市（共 1/20 項）")
+  })
+
+  it("toggles feature flags and wisdom traditions without wiping existing fields", async () => {
+    await repo.setHouseholdSettings(asD1(fake), 1, {
+      caregiverName: "阿芳",
+      avoidTopics: ["醫院檢查"]
+    })
+
+    expect(await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "關閉 Duolingo")).toBe(
+      "已關閉「Duolingo」"
+    )
+    expect(await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "關閉 看護設定")).toBe(
+      "已關閉「看護設定」"
+    )
+    expect(
+      await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "關閉 佛經")
+    ).toContain("目前經文：古蘭經、聖經")
+    expect(
+      await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "關閉 古蘭經")
+    ).toContain("目前經文：聖經")
+    // 經文仍保留子集（聖經）時，執行「開啟 經文」不應把已關閉的宗教強制重開。
+    expect(
+      await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "開啟 經文")
+    ).toContain("目前包含：聖經")
+    expect(
+      await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "關閉 經文")
+    ).toContain("已清空所有經文類別")
+    expect(
+      await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "開啟 經文")
+    ).toContain("古蘭經、聖經、經典")
+
+    // 未知對象不可被攔截，須交回一般對話流程。
+    expect(
+      await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "關閉 電視")
+    ).toBeNull()
+
+    const hh1 = await repo.getHouseholdSettings(asD1(fake), 1)
+    expect(hh1.enableDuolingo).toBe(false)
+    expect(hh1.hasCaregiver).toBe(false)
+    expect(hh1.caregiverName).toBe("阿芳")
+    expect(hh1.avoidTopics).toEqual(["醫院檢查"])
+  })
+
+  it("handles 日間關心 and 據點提醒 toggles safely for secondary households", async () => {
+    fake.addHousehold({ id: 2 })
+    const hh2Opts = { householdId: 2, canAdmin: true }
+
+    const gatheringReply = await handleAdminCommand(
+      baseEnv,
+      asD1(fake),
+      "line",
+      "HH2_ADMIN",
+      "開啟 據點提醒",
+      hh2Opts
+    )
+    expect(gatheringReply).toContain("尚未設定聚會星期")
+
+    await handleAdminCommand(baseEnv, asD1(fake), "line", "HH2_ADMIN", "關閉 日間關心", hh2Opts)
+    let hh2 = await repo.getHouseholdSettings(asD1(fake), 2)
+    expect(hh2.enableDuolingo).toBe(false)
+    expect(hh2.enableMealCheckIn).toBe(false)
+    expect(hh2.enableWalkCheckIn).toBe(false)
+    expect(hh2.enabledWisdomTraditions).toEqual([])
+
+    const reopenReply = await handleAdminCommand(
+      baseEnv,
+      asD1(fake),
+      "line",
+      "HH2_ADMIN",
+      "開啟 日間關心",
+      hh2Opts
+    )
+    expect(reopenReply).toContain("吃飯關心")
+    hh2 = await repo.getHouseholdSettings(asD1(fake), 2)
+    expect(hh2.enableMealCheckIn).toBe(true)
+    // 第 2 戶重開日間關心時維持保守預設，不得意外打開 Duolingo 或特定宗教經文。
+    expect(hh2.enableDuolingo).toBe(false)
+    expect(hh2.enableWalkCheckIn).toBe(false)
+    expect(hh2.enabledWisdomTraditions).toEqual([])
+  })
+
+  it("manages avoid topics with validation and keeps households strictly isolated", async () => {
+    fake.addHousehold({ id: 2 })
+    const hh2Opts = { householdId: 2, canAdmin: true }
+
+    expect(
+      await handleAdminCommand(baseEnv, asD1(fake), "line", "HH2_ADMIN", "避開主題", hh2Opts)
+    ).toContain("目前沒有設定避開主題")
+    expect(
+      await handleAdminCommand(baseEnv, asD1(fake), "line", "HH2_ADMIN", "新增避開", hh2Opts)
+    ).toContain("例如：新增避開 股票")
+    expect(
+      await handleAdminCommand(
+        baseEnv,
+        asD1(fake),
+        "line",
+        "HH2_ADMIN",
+        `新增避開 ${"長".repeat(25)}`,
+        hh2Opts
+      )
+    ).toContain("24 字以內")
+    expect(
+      await handleAdminCommand(baseEnv, asD1(fake), "line", "HH2_ADMIN", "新增避開 股票", hh2Opts)
+    ).toContain("已新增避開主題：「股票」")
+    expect(
+      await handleAdminCommand(baseEnv, asD1(fake), "line", "HH2_ADMIN", "新增避開 股票", hh2Opts)
+    ).toContain("已在避開主題清單中")
+    expect(
+      await handleAdminCommand(baseEnv, asD1(fake), "line", "HH2_ADMIN", "避開主題", hh2Opts)
+    ).toContain("- 股票")
+
+    // 第 1 戶不得看到第 2 戶新增的避開主題，亦不得影響第 1 戶功能開關。
+    const hh1Settings = await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "設定")
+    expect(hh1Settings).toContain("避開主題：無")
+
+    expect(
+      await handleAdminCommand(baseEnv, asD1(fake), "line", "HH2_ADMIN", "移除避開", hh2Opts)
+    ).toContain("例如：移除避開 股票")
+    expect(
+      await handleAdminCommand(baseEnv, asD1(fake), "line", "HH2_ADMIN", "移除避開 房價", hh2Opts)
+    ).toContain("沒有「房價」")
+    expect(
+      await handleAdminCommand(baseEnv, asD1(fake), "line", "HH2_ADMIN", "移除避開 股票", hh2Opts)
+    ).toContain("已移除避開主題：「股票」")
+    expect((await repo.getHouseholdSettings(asD1(fake), 2)).avoidTopics).toEqual([])
+  })
+
+  it("blocks non-admin callers from reading or mutating settings and avoid topics", async () => {
+    for (const cmd of ["設定", "關閉 Duolingo", "避開主題", "新增避開 股市", "移除避開 股市"]) {
+      expect(await handleAdminCommand(baseEnv, asD1(fake), "line", "RANDOM", cmd)).toBeNull()
+    }
+  })
+
+  it("redacts avoidTopics in 設定 and requires 1-on-1 DM for avoid-topic commands in group chats", async () => {
+    await repo.setHouseholdSettings(asD1(fake), 1, {
+      avoidTopics: ["股市", "醫院"]
+    })
+    for (const sharedOpts of [
+      { householdId: 1, canAdmin: true, lineGroupId: "GROUP_1" },
+      { householdId: 1, canAdmin: true, lineRoomId: "ROOM_1" }
+    ]) {
+      const sharedSettings = await handleAdminCommand(
+        baseEnv,
+        asD1(fake),
+        "line",
+        "SON_LINE",
+        "設定",
+        sharedOpts
+      )
+      expect(sharedSettings).toContain("已設定 2 項")
+      expect(sharedSettings).toContain("請私訊小花田")
+      expect(sharedSettings).not.toContain("股市")
+      expect(sharedSettings).not.toContain("醫院")
+
+      for (const cmd of ["避開主題", "新增避開 房價", "移除避開 股市"]) {
+        const reply = await handleAdminCommand(
+          baseEnv,
+          asD1(fake),
+          "line",
+          "SON_LINE",
+          cmd,
+          sharedOpts
+        )
+        expect(reply).toContain("1 對 1 私訊")
+        expect(reply).not.toContain("股市")
+        expect(reply).not.toContain("房價")
+      }
+    }
+    expect((await repo.getHouseholdSettings(asD1(fake), 1)).avoidTopics).toEqual(["股市", "醫院"])
+  })
+
+  it("preserves both concurrent wisdom tradition removals via CAS retry", async () => {
+    let injectedConflict = false
+    const contendedDb = {
+      prepare(sql: string) {
+        const stmt = fake.prepare(sql)
+        return {
+          bind(...params: unknown[]) {
+            stmt.bind(...params)
+            return this
+          },
+          first: () => stmt.first(),
+          all: () => stmt.all(),
+          async run() {
+            if (!injectedConflict && sql.startsWith("UPDATE households SET settings_json")) {
+              injectedConflict = true
+              await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "關閉 聖經")
+            }
+            return stmt.run()
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const reply = await handleAdminCommand(baseEnv, contendedDb, "line", "SON_LINE", "關閉 古蘭經")
+    expect(injectedConflict).toBe(true)
+    expect(reply).toContain("目前經文：經典")
+    expect((await repo.getHouseholdSettings(asD1(fake), 1)).enabledWisdomTraditions).toEqual([
+      "sutra"
+    ])
   })
 
   it("立即出題 pushes the question silently (empty reply, no bureaucratic ack)", async () => {
@@ -205,5 +475,15 @@ describe("handleAdminCommand", () => {
       "打電話"
     )
     expect(offlineReply).toContain("目前沒有待機連線中的平板")
+
+    const lineClient = await import("../../src/line/client")
+    ringFetch.mockRejectedValueOnce(new Error("DO timeout"))
+    const errReply = await handleAdminCommand(envWithDo, asD1(fake), "line", "SON_LINE", "打電話")
+    expect(errReply).toContain("暫時性錯誤")
+    expect(lineClient.pushText).toHaveBeenCalledWith(
+      "SON_LINE",
+      expect.stringContaining("小花田告警"),
+      "line-token"
+    )
   })
 })

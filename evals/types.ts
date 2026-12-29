@@ -2,7 +2,7 @@
 // 所在層：evals/；供 cases、graders、judge、report 與 CLI runner 共用。
 // 主要關聯：evals/cases.ts、evals/graders.ts、evals/judge.ts、evals/report.ts。
 
-export type EvalCategory = "chat" | "followup_closing" | "scripture" | "proactive"
+export type EvalCategory = "chat" | "followup_closing" | "scripture" | "proactive" | "voice_call"
 
 export type EvalProvider = "gemini" | "openai"
 
@@ -21,6 +21,8 @@ export type DeterministicCheckName =
   | "scripture_grounding"
   | "required_entities"
   | "max_one_question"
+  | "voice_tts_friendly"
+  | "voice_sentence_count"
 
 export interface DeterministicRules {
   // 禁止回覆開頭出現「媽媽」「老師」等稱呼（經文分享與主動排程問候）
@@ -34,6 +36,10 @@ export interface DeterministicRules {
   requiredAnyOfGroups?: string[][]
   // 一般聊天回覆最多允許的問號次數，避免連環追問造成長輩壓力
   maxQuestions?: number
+  // 啟用 TTS 朗讀友善檢查（禁止網址、emoji、清單符號、Markdown 與舞台指示符號）；voice_call 預設自動開啟
+  voiceTtsFriendly?: boolean
+  // 單次回覆最大句數上限（以 。！？!? 分句）；voice_call 預設為 3 句
+  maxSentences?: number
 }
 
 export interface EvalCase {

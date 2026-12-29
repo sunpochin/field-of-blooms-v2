@@ -11,6 +11,7 @@ export interface PromptPersonaOptions {
   gatheringPlaceName?: string
   elderProfileHint?: string
   hasCaregiver?: boolean
+  avoidTopics?: string[]
 }
 
 export interface ChatTurn {
@@ -78,9 +79,20 @@ const buildPersona = (options?: PromptPersonaOptions): string => {
 
 const renderPersona = (familyFacts?: string | null, options?: PromptPersonaOptions): string => {
   const persona = buildPersona(options)
-  return familyFacts
+  const withFacts = familyFacts
     ? `${persona}\n\n她的背景（讓對話有記憶感，自然引用就好——不要一次全搬出來，更不要像在背資料）：\n${familyFacts}`
     : persona
+  // 防禦性清除換行與控制字元，並僅在非空時附加區塊，確保未設定避開主題的家庭與 Eval prompt 逐位元不變。
+  const avoidTopics = (options?.avoidTopics ?? [])
+    .map((topic) =>
+      topic
+        .replace(/[\u0000-\u001f\u007f]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+    )
+    .filter(Boolean)
+  if (avoidTopics.length === 0) return withFacts
+  return `${withFacts}\n\n這戶家庭希望避開的敏感主題（絕對不要主動提起；若長輩自己提到，只簡短溫柔同理並自然帶回輕鬆日常，絕不追問、說教或提及下列字詞）：\n${avoidTopics.map((topic) => `- ${topic}`).join("\n")}`
 }
 
 const renderHistory = (history: ChatTurn[]): string =>

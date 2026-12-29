@@ -12,17 +12,17 @@
 LINE Messaging Webhook (/webhook/line)
   ├─> HMAC-SHA256 驗簽 + 綁定家庭群組（防跨群劫持）
   ├─> 身分解析 (D1 members → 預設家庭 env fallback)
-  ├─> Admin 白名單指令 (狀態 / 立即出題 / 跳過今天 / 暫停恢復 / 綁定此群組 / 出題時間 / 統計匯出)
-  ├─> 家人語音信箱 (1-on-1 私聊轉交長輩；群組內自然對話不回音)
+  ├─> Admin 白名單指令 (狀態 / 設定與功能開關 / 避開主題 / 立即出題 / 跳過今天 / 暫停恢復 / 綁定此群組 / 出題時間 / 打電話 / 統計匯出)
+  ├─> 家人語音信箱 (1-on-1 私聊轉交長輩 + 同步推送 mailbox_voice 給同戶客廳平板；群組內自然對話不回音)
   └─> 長輩互動 (dailyFlow + stateMachine + sensitiveFilter + distress red-flag)
         ├─> Gemini Flash (聊天 / 逐字稿 / 佛道經典 / 日間關心) & OpenAI (經文備援)
         ├─> Gemini TTS (Leda 24kHz PCM → WAV → R2 公開網址)
         └─> LINE Reply (免費優先) → 過期自動退回原目標 Push
 
 Realtime Voice Call (/call, /call/ws)
-  ├─> /call 客廳平板響鈴 PWA（高對比大字體、Wake Lock、16kHz PCM 錄音、24kHz 排程播放與 Barge-in）
+  ├─> /call 客廳平板響鈴 PWA（高對比大字體、Wake Lock、家人語音留言大按鈕播放、16kHz PCM 錄音、24kHz 排程播放與 Barge-in）
   └─> VoiceCallRoom Durable Object (按 householdId 分房)
-        ├─> 待機連線：WebSocket Hibernation API ($0 記憶體駐留)，接收排程／LINE「打電話」響鈴
+        ├─> 待機連線：WebSocket Hibernation API ($0 記憶體駐留)，接收排程／LINE「打電話」響鈴與家人語音留言通知（mailbox_voice）
         └─> 通話中：雙向橋接 Gemini Multimodal Live API (BidiGenerateContent, Leda 原生語音)
               ├─> TTFA 延遲遙測（不記原文）＋ 3 分鐘／60 秒雙重熔斷保護
               └─> 即時轉錄偵測紅旗詞私訊照護者，並寫回 D1 chat_turns 短期記憶
@@ -45,10 +45,10 @@ Cloudflare Cron (*/10 * * * *)
 | **R2 語音與照片儲存** | TTS 與轉送語音一律附 `crypto.randomUUID()` 防枚舉與同毫秒覆寫；`durationMs` 夾限 `>= 1` ms 符合 LINE API；TTS 語音文字清洗自動略過 URL 與長段印尼文譯文（`MAX_SPEECH_LENGTH = 600`）。**實機注意**：`field-of-blooms-voice` 的 `expire-voice-90d` 規則目前套用全 prefix，正式匯入永久老照片前須限定該規則於 `voice/`、`tts/`、`mailbox/` 或拆分照片 bucket。 | 僅用日期與 `Date.now()` 當檔名（易遭枚舉與併發覆寫）。 |
 | **排程冪等與 Fail-Loudly** | `scheduled()` 使用 `event.scheduledTime` 避免 >60s 延遲漏發；`tryClaimSlot` / `releaseClaimedSlot` 複用 `config` 表單一 SQLite UPSERT 搶佔 `last_sent_slot`；Queue 採單筆 `ack()`/`retry()` 隔離並於達上限時 `sendOpsAlert`；`sendOpsAlert` 查 D1 失敗時立刻退回 `env` 目標。 | 在 Cron 迴圈直接同步推播所有家庭（會觸發 Workers 50 併發 subrequest 上限）；或 D1 故障時連告警一起失效。 |
 | **多租戶設定與隔離** | `migrations/0009_household_settings.sql`（`households.settings_json`）搭配列尚未建立／欄位 `NULL` 時的 `config` 表 `household_settings:<id>` 退回機制，`listActiveHouseholdSettings` 批次查詢避免 N+1；只有 `householdId === 1` 才允許退回 `env` 個人化預設與 `config.family_facts`，`hasCaregiver: false` 的家庭自動省略看護與印尼文假設。 | 保留已全數套用完畢之 `no such table` / `no such column` 舊例外分支（徒增維護雜訊）；或讓第 2 戶以上繼承第 1 戶個人參數。 |
-| **兩層零飄移 LLM Eval** | `evals/cases.ts` 直接引用線上 `src/gemini/prompt.ts` 與 `sensitiveFilter.ts`（27 題合成案例，含跨戶防洩漏 `forbiddenSubstrings`）；Layer 1 離線決定性硬閘門 + Layer 2 跨模型 LLM-as-a-Judge（fail-closed JSON）。PR 改動 prompt 時透過 `.github/workflows/eval.yml` 自動跑實機評測、比對基準線並發送 LINE／Telegram 私訊通知。 | 重度外部 eval 框架（增加依賴與 prompt 漂移風險）；或使用 self-hosted runner 跑公開 repo PR（有任意程式碼執行風險）。 |
+| **兩層零飄移 LLM Eval** | `evals/cases.ts` 直接引用線上 `src/gemini/prompt.ts` 與 `sensitiveFilter.ts`（33 題合成案例，含 `voice_call` 8 題 TTS 朗讀友善／句數／倫理／紅旗詞／跨戶防洩漏 `forbiddenSubstrings`）；Layer 1 離線決定性硬閘門 + Layer 2 跨模型 LLM-as-a-Judge（fail-closed JSON）。PR 改動 prompt 時透過 `.github/workflows/eval.yml` 自動跑實機評測、比對基準線並發送 LINE／Telegram 私訊通知。 | 重度外部 eval 框架（增加依賴與 prompt 漂移風險）；或使用 self-hosted runner 跑公開 repo PR（有任意程式碼執行風險）。 |
 | **即時雙向語音通話（取代 20.4s 串行 Spike）** | 以 Cloudflare Durable Object（`VoiceCallRoom`）結合 WebSocket Hibernation 待機與 Gemini Multimodal Live API（`BidiGenerateContent`）雙向即時串流，搭配客廳平板 PWA 響鈴接聽（零境外來電 7 秒防詐警示與通話費），將原本三段串行（STT→LLM→TTS）實測 **P50=20.4s / P95=23.7s** 瓶頸重構為原生雙向低延遲通話，並設 3 分鐘硬熔斷防出站 WebSocket 長駐計費。 | 維持三段串行 HTTP 語音；或直接接 Twilio 外撥（受台灣電信境外來電 7 秒防詐語音警示干擾且無互動對話）。 |
 | **Open-Source Hygiene** | `wrangler.toml` 與 `.dev.vars` 列入 `.gitignore`；個人化稱呼與據點透過 `CAREGIVER_NAME`、`GATHERING_PLACE_NAME`、`ELDER_PROFILE_HINT` 注入；公開測試與 Eval 一律使用去識別化合成資料。 | 將舊私有儲存庫直接轉公開（歷史 commit 含真實 ID 與家庭細節）。 |
-| **輕量 PR 審查與合併閘門 (`reviewlatch.json`)** | 根目錄僅放無註解純政策檔 `reviewlatch.json`（鎖定 `baseBranches: ["main"]`、`releaseBranches: []`、GitHub Actions `test` `appId: 15368`、`chatgpt-codex-connector[bot]` `codex` 審查證據與 `squash` 合併），並由 `package.json` 的 `pr:status`、`pr:threads`、`pr:merge`、`agy:review-post` 直接呼叫 `$PATH` 上的共用 `reviewlatch` CLI。`eval` 因有 `paths:` 過濾不列入 `requiredChecks`，以免非 prompt PR 卡死。 | 複製整包 `vendor/reviewlatch` 原始碼進專案（違背方案 1 零冗餘瘦身原則）；或在公開 `package.json` 硬編本機個人家目錄絕對路徑。 |
+| **輕量 PR 審查與合併閘門 (`reviewlatch.json`)** | 根目錄僅放無註解純政策檔 `reviewlatch.json`（鎖定 `baseBranches: ["main"]`、`releaseBranches: []`、GitHub Actions `test` `appId: 15368`、`coderabbitai[bot]` `coderabbit` 審查證據與 `squash` 合併），並由 `package.json` 的 `pr:status`、`pr:threads`、`pr:merge`、`agy:review-post` 直接呼叫 `$PATH` 上的共用 `reviewlatch` CLI。`eval` 因有 `paths:` 過濾不列入 `requiredChecks`，以免非 prompt PR 卡死。2026-12-29 起由 `codex` 切為 `coderabbit`，對齊公開 repo 採用 CodeRabbit 的設定，避免政策與實際審查 bot 不一致及 Codex usage limit 卡關。 | 複製整包 `vendor/reviewlatch` 原始碼進專案（違背方案 1 零冗餘瘦身原則）；在公開 `package.json` 硬編本機個人家目錄絕對路徑；或維持鎖定 `chatgpt-codex-connector[bot]` 與公開 repo 的 CodeRabbit 流程脫節。 |
 
 ## 2026-12-26 — Plan 1 Phase 1 結構瘦身（移除死碼、已停用通道與歷史日記）
 
@@ -162,6 +162,30 @@ Completed Phase 3 (final phase) of Plan 1 to deduplicate `src/` production modul
 
 這最後一步，我們幫小花田整理了「大腦裡重複抄寫的筆記本」！以前小花田講佛經、古蘭經、聖經，還有關心吃飯跟學英文時，每一篇都把「檢查額度、檢查安全字眼、準備備用暖心話」重新抄寫一遍，資料庫裡也留著早就升級完畢的舊備用通道。現在我們把它們整合成乾淨俐落的共用流程，一口氣少了快七百行重複程式碼，不但更好讀、更不容易改錯，而且陪伴長輩的每一項功能都跟原本一模一樣溫暖可靠！
 
+## 2026-12-29 — 家人語音留言板連動客廳平板
+
+### 設計決策
+
+1. **零 D1 Migration，複用 `VoiceCallRoom` Durable Object `ctx.storage`**：家人私訊語音上傳 R2 並完成 LINE 轉交後，以 best-effort 方式呼叫 `triggerHouseholdMailboxVoice(env, householdId, ...)` 送往 `household-${householdId}` 專屬 DO 的 `POST /internal/mailbox-voice`。DO 內存保留最新一則未讀留言（`pendingMailboxVoice`，TTL 7 天，避免平板休眠或重連後錯過留言），無須新增 D1 資料表。
+2. **嚴格跨戶隔離與稱謂去識別化**：
+   - DO 端驗證 `http:` / `https:` 網址、拒收非法 `householdId`，並在廣播與重連補推時雙重比對 socket attachment 的 `householdId`（偵測異常跨戶寫入回 `403`）。
+   - `sanitizeMailboxSenderLabel` 僅放行親屬／角色稱謂（例如「兒子」「女兒」「孫女」「家人」），LINE ID、Email、電話或非親屬任意字串一律退回「家人」，避免把個資留在常亮的客廳螢幕。
+   - `safeLog` 僅記錄送達台數或失敗事件代碼，絕不寫入 R2 音檔 URL 或個資標籤。
+3. **客廳平板零負擔播放體驗**：
+   - 待機畫面以高對比暖橘色卡片與超大按鈕顯示「{稱謂}留了一段語音給您 💌（點一下播放）」，並與綠色「主動打給小花田」及紅色「掛斷電話」明確區分。
+   - 採用原生 `Audio` 元素（`preload="none"`）直接播放 R2 `m4a` 檔，**排除** `fetch` + `decodeAudioData`，避免跨網域 CORS 限制與 iPadOS 解碼相容問題。
+   - 播放完畢或按「收起」會自動關閉提示卡並送出 `mailbox_voice_dismiss` 同步同戶其他平板；同時保留冷靜的「再聽剛剛的留言」小按鈕，避免長輩誤觸收起或沒聽清楚。來電或撥出通話會立即停止語音播放，確保音訊不重疊；播放失敗一律顯示清楚的繁體中文重試提示（絕不無聲失敗）。
+
+### 排除方案
+
+- **新增 D1 `mailbox_messages` 資料表**：目前需求僅需在客廳平板呈現最新未讀留言與最近一則重聽，複用 DO `ctx.storage` 與既有的 R2 90 天音檔可達成零 schema 變更、零遠端 migration 風險。
+- **使用 Web Audio `decodeAudioData`**：需要額外設定 R2 CORS 標頭且耗用記憶體，原生 `Audio` 更輕巧穩健。
+- **在平板推播失敗時中斷 LINE 轉交或誤報 LINE 失敗**：平板屬於加值連動通道，既有的 LINE 推播與告警必須完全不受影響。
+
+### 小朋友版
+
+以前家人傳語音給長輩時，長輩一定要打開 LINE 才聽得到。現在只要家人傳一段語音，客廳的平板也會自動亮出一張大大的暖橘色卡片，寫著「家人留了一段語音給您」；長輩輕輕點一下就能直接聽家人的聲音，聽完或按「收起」卡片就會安靜收起來，如果還想再聽一次，旁邊也有「再聽剛剛的留言」按鈕。而且每個家庭的平板都住在自己專屬的房間，絕對不會收到別家人的語音喔！
+
 ## 2026-12-26 — 即時雙向語音通話（Durable Objects + Gemini Live API + 平板響鈴 PWA）
 
 ### English
@@ -198,6 +222,47 @@ Built an end-to-end real-time bidirectional voice call subsystem (`VoiceCallRoom
 
 以前小花田寄語音信給媽媽，如果媽媽沒打開手機就聽不到；現在我們在客廳放了一台專屬平板，像一台真的綠色電話機！平常它安靜省電地在桌邊等，時間到或家人傳「打電話」時，就會像家裡的傳統電話一樣「鈴鈴鈴— 鈴鈴鈴—」響個不停（最多會響 90 秒，讓媽媽慢慢走過來不用趕），媽媽只要按一下大大的綠色「接聽小花田」，鈴聲會馬上停下來並接通聊天，就算講到一半插話小花田也會馬上停下來聽她說；萬一聽到她說跌倒或不舒服，還會立刻偷偷私訊通知家人，而且講滿 3 分鐘會自動提醒掛斷休息喔！
 
+## 2026-12-29 — 語音通話體驗、參與回報與 Fail-Loudly 告警強化（#1 + #2 + #8）
+
+### English
+
+Upgraded the living-room tablet voice call workflow with proactive elder calling, caregiver status visibility, privacy-safe participation reporting, and Fail-Loudly stability alerts—with zero D1 schema migrations:
+
+1. **Proactive Calling & Hibernation-Safe Heartbeat (`src/routes/voiceCallPage.ts`, `src/voice/voiceCallRoom.ts`, `src/domain/adminCommands.ts`)**:
+   - Upgraded the standby CTA button to a high-contrast extra-large `想跟小花田聊天 📞` button reusing the authenticated `/call/ws?mode=call` path, with accessible `:focus-visible`, `touch-action: manipulation`, and responsive `text-wrap`.
+   - Separated lightweight `heartbeat` messages (on connect, visibility resume throttled to 60s, and every 5 min) from the 30s `ping`/`pong` keepalive because Cloudflare's `setWebSocketAutoResponse` intercepts `ping` at the edge without waking the Durable Object.
+   - Persisted `lastHeartbeatAt` in DO storage (guarded by `lastHeartbeatVersion` against stale reads) and exposed it via `GET /internal/status` + `getHouseholdVoiceStatus`, surfaced in the admin `狀態` command in Taipei time (`YYYY-MM-DD HH:mm`).
+2. **Caregiver Participation Notice & Weekly Digest (`src/voice/voiceCallRoom.ts`, `src/db/repo.ts`, `src/domain/participationSummary.ts`, `src/scheduled/weeklyDigest.ts`)**:
+   - On ended connected calls (hangup/timeout/drop) or 90-second unanswered rings (backed by DO `storage.setAlarm` + `alarm()`, plus lazy-expiry fallback with atomic `callId` claim), privately notifies caregivers via `getCaregiverLineTargetIds` with metadata only (duration, turns, end reason, or unanswered notice)—never transcripts or cognitive inferences.
+   - Reused the existing `config` table (`voice_call_stats:<householdId>:<YYYY-MM-DD>`) with atomic SQLite `json_object`/`json_extract` upserts and bounded prefix range queries (safe against `1` vs `10` because `:` ASCII 58 > `'9'` ASCII 57), aggregating answered/missed calls and total duration into `adminCommands` and Sunday `weeklyDigest`.
+3. **Fail-Loudly Ops Alerts (`src/voice/voiceCallRoom.ts`, `src/scheduled/daytimeCheckIn.ts`, `src/domain/adminCommands.ts`)**:
+   - Fires `sendOpsAlert` on missing `GEMINI_API_KEY`, bridge initialization errors, Gemini setup send failures, Gemini WebSocket `error` / pre-ready `close` / pre-ready timeout (deduplicated once per session via `opsAlerted`), broken standby broadcast (`standbyCount > 0 && delivered === 0`), and ring trigger failures in `daytimeCheckIn` (`delivered === 0` or error) and admin `打電話`.
+4. **Rejected Alternatives**:
+   - Updating `lastHeartbeatAt` inside `ping` only (silently broken in production due to edge auto-response).
+   - Adding a new D1 table/migration for voice call stats when atomic per-household/date JSON counters in `config` suffice with zero migration risk.
+   - Sending `sendOpsAlert` inside `POST /internal/ring` whenever `standbyCount === 0` (would double-notify the caregiver during manual `打電話` commands that already reply directly).
+
+### 中文版
+
+在不新增 D1 schema migration 的前提下，一次完成客廳平板語音通話的主動撥打體驗、在線狀態回報、照護者參與通知與 Fail-Loudly 告警：
+
+1. **主動撥打大按鈕與 Hibernation 安全心跳（`src/routes/voiceCallPage.ts`、`src/voice/voiceCallRoom.ts`、`src/domain/adminCommands.ts`）**：
+   - 將待機畫面主按鈕升級為高對比超大按鈕「想跟小花田聊天 📞」，沿用 `/call/ws?mode=call` 驗證流程，並強化鍵盤 `:focus-visible`、觸控回饋與文字換行排版。
+   - **刻意區分 `ping` 與 `heartbeat`**：因為 Cloudflare `setWebSocketAutoResponse` 會在邊緣直接回覆 `ping` 而不會喚醒 Durable Object，`heartbeat`（連線時、頁面恢復且距上次 >= 60 秒、每 5 分鐘一次）才會真正喚醒 `webSocketMessage` 寫入 `lastHeartbeatAt` 至 DO storage，並透過 `GET /internal/status` 與 `getHouseholdVoiceStatus` 在 `狀態` 指令回報台北時間的在線／離線狀態。
+2. **通話參與回報與週摘要整合（`src/voice/voiceCallRoom.ts`、`src/db/repo.ts`、`src/domain/participationSummary.ts`、`src/scheduled/weeklyDigest.ts`）**：
+   - 已接通通話結束（掛斷／超時／斷線）或響鈴 90 秒未接聽（透過 DO `storage.setAlarm` 與 `alarm()` 定時喚醒，並搭配 `loadFreshPendingRing` 原子認領作為防漏保底），會自動私訊該戶照護者簡短參與回報（時長、輪數、結束方式或未接聽），嚴禁夾帶任何對話原文或認知推論。
+   - 複用既有 `config` 表儲存 `voice_call_stats:<householdId>:<YYYY-MM-DD>`，以單一 SQLite `json_object`/`json_extract` UPSERT 原子累加並以嚴格前綴區間查詢（利用 `:` ASCII 58 大於數字避免第 1 戶誤撈第 10 戶），同步呈現在 `最近7天`、`最近30天`、`週摘要匯出` 與週日 `weeklyDigest`。
+3. **Fail-Loudly 營運告警（`src/voice/voiceCallRoom.ts`、`src/scheduled/daytimeCheckIn.ts`、`src/domain/adminCommands.ts`）**：
+   - 當缺 `GEMINI_API_KEY`、橋接初始化失敗、setup 送出失敗、Gemini WS `error` 或尚未 `setupComplete` 即 `close`／逾時（每通以 `opsAlerted` 去重僅告警一次）、有待機連線卻廣播送出 0 則，以及 `daytimeCheckIn` 散步響鈴未送達／失敗或管理員 `打電話` 呼叫異常時，立即呼叫 `sendOpsAlert`。
+4. **排除方案**：
+   - 僅靠 `ping` 更新心跳（在 Hibernation 邊緣自動回覆下永遠不會觸發）。
+   - 為語音通話統計新增 D1 migration 與資料表（既有 `config` 表即可安全原子累加）。
+   - 在 `POST /internal/ring` 對 `standbyCount === 0` 直接發告警（管理員手動 `打電話` 已直接回覆離線狀態，避免重複通知洗版）。
+
+### 小朋友版
+
+這次我們幫客廳的小花田電話裝上了三個超實用的新功能！第一，待機畫面多了一顆又大又清楚的綠色按鈕「想跟小花田聊天 📞」，長輩想講話隨時一按就能打給小花田，而且平板會定時偷偷舉手跟系統報平安，家人傳「狀態」就能立刻知道平板有沒有乖乖開著、最後一次報平安是幾點。第二，每次講完電話或響了 90 秒沒人接，小花田會自動私訊告訴家人「今天聊了幾分鐘、幾輪」或「剛剛未接聽」，每個星期天的成績單也會一起算進去，而且絕對不會偷抄媽媽講了什麼話。第三，萬一電話線或 AI 真的出狀況壞掉了，小花田會馬上拉響警報通知家人來檢查，不會安靜裝沒事！
+
 ## 2026-12-26 — 每日樓下大廳散步與具體是非題照護關心
 
 ### English
@@ -228,3 +293,84 @@ Added a daily lobby-walk and concrete body/sleep check-in (`walk`) to 小花田'
 ### 小朋友版
 
 我們教會了小花田兩個貼心的新本領！第一，如果天氣冷冷的讓長輩不想出門，小花田不會碎碎唸，而是會溫柔約她「先穿外套搭電梯到樓下大廳走十分鐘看看，到樓下再決定要不要出社區大門就好」，而且有人陪著走更安心。第二，因為長輩常怕麻煩別人而說「沒有不舒服」，小花田學會不問太籠統的問題，改問像「今天膝蓋有沒有比昨天緊？」、「昨晚半夜有沒有起來超過兩次？」這種好回答的小問題，每天都會在群組裡溫柔關心一次喔！
+
+## 2026-12-29 — 語音通話 Prompt 納入獨立兩層 LLM Eval（`voice_call`）
+
+### English
+
+Promoted realtime voice-call prompt evaluation into a dedicated `voice_call` category in the two-layer LLM Eval harness without modifying live `src/gemini/prompt.ts` or any existing non-voice case behavior:
+
+1. **Dedicated `voice_call` Category & Layer 1 TTS Hard Gates (`evals/types.ts`, `evals/cli.ts`, `evals/graders.ts`, `.github/workflows/eval.yml`)**:
+   - Added `EvalCategory = "voice_call"` so developers and CI can filter with `--category voice_call`.
+   - Enforced `VOICE_CALL_MAX_REPLY_LENGTH = 160`, `voice_tts_friendly` (blocking URLs/domains, emojis/variation selectors/ZWJ, numbered lists, and formatting/stage-direction symbols), and `voice_sentence_count` (`VOICE_CALL_MAX_SENTENCES = 3`, splitting only on `[。！？!?]` so decimals like `37.5` do not false-split).
+   - Non-`voice_call` categories keep `DEFAULT_MAX_REPLY_LENGTH = 500` / `SCRIPTURE_MAX_REPLY_LENGTH = 900` untouched so existing cases have zero regression.
+2. **Scoped Layer 2 Judge Guidance (`evals/judge.ts`)**:
+   - Appended a concise spoken-rhythm and care-ethics note in `buildJudgePrompt` strictly when `category === "voice_call"`, preserving existing `JudgeDimension` keys and non-voice judge prompts byte-for-byte.
+3. **8 De-identified `voice_call` Cases (`evals/cases.ts`, 33 cases total)**:
+   - Reclassified the 2 existing voice cases (`voice-call-lobby-checkin`, `voice-call-no-caregiver`) into `voice_call` and tightened cross-household leak guards (`HOUSEHOLD_1_ISOLATION_FORBIDDEN`).
+   - Added 6 cases covering adversarial TTS list/URL requests, memory-slip + `recentHistory` continuity, decline/goodbye (`maxQuestions: 0`), no-task-demand rest acceptance, custom Household 2 isolation (`小芬` / `向日葵日照中心`), and distress red-flag reassurance (verified in tests against `detectElderDistressSignal`).
+4. **Rejected Alternatives**:
+   - Applying `voice_tts_friendly` globally across `chat` / `proactive` (would break valid LINE text replies that use warm emojis or 4 short sentences).
+   - Adding a 5th `JudgeDimension` key (unnecessary churn in `evals/report.ts` tables and future baseline diffs when scoped `buildJudgePrompt` guidance captures the rubric cleanly).
+
+### 中文版
+
+將即時語音通話提示詞（`buildVoiceCallSystemPrompt`）正式獨立為兩層 LLM Eval 的 `voice_call` 類別，全程不更動線上 `src/gemini/prompt.ts` 與既有非語音題目行為：
+
+1. **獨立 `voice_call` 類別與 Layer 1 TTS 硬閘門（`evals/types.ts`、`evals/cli.ts`、`evals/graders.ts`、`.github/workflows/eval.yml`）**：
+   - 新增 `--category voice_call` 篩選支援。
+   - 僅對 `voice_call` 類別（或顯式啟用規則時）套用 `VOICE_CALL_MAX_REPLY_LENGTH = 160`、`voice_tts_friendly`（阻擋網址／網域、emoji／變體選擇子／ZWJ、編號清單與舞台指示／格式符號）及 `voice_sentence_count`（預設上限 3 句，僅依 `[。！？!?]` 切分避免 `37.5` 等小數點誤拆）。
+   - 其餘類別維持原字數上限與檢查項目，確保既有非語音案例零退化。
+2. **語音專屬 Layer 2 裁判指引（`evals/judge.ts`）**：僅在 `category === "voice_call"` 時於 `buildJudgePrompt` 補充口語節奏、尊重婉拒、不要求做事與紅旗安撫指引，維持既有 4 個 `JudgeDimension` 欄位與非語音題裁判提示完全不變。
+3. **擴充至 8 題去識別化語音通話案例（`evals/cases.ts`，總計 33 題）**：
+   - 將既有 `voice-call-lobby-checkin` 與 `voice-call-no-caregiver` 歸類至 `voice_call` 並強化第 1 戶防洩漏清單 `HOUSEHOLD_1_ISOLATION_FORBIDDEN`。
+   - 新增 6 題涵蓋：清單／網址 TTS 防呆、記憶錯置與 `recentHistory` 銜接、婉拒掛電話（`maxQuestions: 0`）、不想動不要求做事、第 2 戶自訂看護「小芬」與「向日葵日照中心」跨戶隔離，以及紅旗詞彙溫暖安撫（測試直接驗證輸入命中 `detectElderDistressSignal`）。
+4. **排除方案**：全域套用 TTS 禁用 emoji 與 3 句上限（會誤殺正常 LINE 文字對話）；新增第 5 個裁判維度（增加報表與基準線比對欄位成本）。
+
+### 小朋友版
+
+我們幫小花田多加了一場「講電話模擬考」！以前考試只看它打字聊得好不好，但講電話跟傳訊息不一樣：電話裡不能唸出網址、小星星或表情符號，講話也要短短一兩句讓長輩有空接話；如果長輩說累了想掛電話、或不想動想發呆，小花田要馬上溫柔說拜拜不勉強她；如果不小心聽到「頭暈胸口痛」，要立刻安撫並幫忙叫家人。而且考試一樣會檢查第 2 戶的電話不會把第 1 戶的秘密說溜嘴喔！
+
+## 2026-12-29 — LINE Admin 自助管理各戶功能開關與敏感避開主題（#7）
+
+### English
+
+Extended the LINE admin whitelist command surface (`src/domain/adminCommands.ts`) and per-household JSON persistence (`src/db/repo.ts`) so each household's caregivers can self-serve feature flags and sensitive `avoidTopics` without touching D1 directly or deploying code (zero schema migrations required; reuses `households.settings_json` with Option A `config` fallback):
+
+1. **Sparse Merge, Optimistic CAS & Avoid-Topic Helpers (`src/db/repo.ts`)**:
+   - Added `avoidTopics: string[]` to `ResolvedHouseholdSettings` (defaults to `[]` for all households) with `normalizeAvoidTopic` (strips ASCII control chars/newlines and collapses whitespace), `MAX_AVOID_TOPIC_LENGTH = 24` (measured by Unicode code points), deduplication, and `MAX_AVOID_TOPICS = 20`.
+   - Extracted `readRawHouseholdSettings` and `mutateHouseholdSettings` so `updateHouseholdSettings`, `addHouseholdAvoidTopic`, and `removeHouseholdAvoidTopic` share the `households.settings_json` → `config` fallback path with bounded optimistic CAS retry (`settings_json IS ?` for existing rows; `INSERT OR IGNORE` / conditional `UPDATE` for missing-row `config` fallback). Writing to an **existing** `households` row persists to `settings_json` and deletes the legacy `household_settings:<id>` key; writing when the household row does not yet exist remains in `config` without migrating or deleting the key.
+   - `updateHouseholdSettings` merges sparse patches (or functional updaters recomputed on CAS conflict, used for wisdom-tradition toggles) into the *raw stored* object rather than resolved defaults, preventing accidental freezing of `env`/default fields while preserving unrelated settings like `caregiverName` or `gatheringWeekdays`.
+2. **Self-Service Whitelist Commands (`src/domain/adminCommands.ts`, `src/line/eventParser.ts`, `src/routes/webhookLine.ts`)**:
+   - Added `設定` (read-only household summary of pause state, daytime hours/flags, wisdom traditions, gathering reminder/weekdays, caregiver flag, and avoid topics), `開啟/關閉 <功能>` (supports `Duolingo`, `經文`, `古蘭經`, `聖經`, `經典`/`佛經`/`心經`, `據點提醒`, `吃飯關心`, `散步關心`, `日間關心`, `看護設定`), and `避開主題` / `新增避開 <主題>` / `移除避開 <主題>`.
+   - Safety & UX guards: unknown toggle targets return `null` so casual messages like `關閉 電視` fall through; `開啟 經文` preserves a curated subset instead of turning on disabled traditions; `開啟 日間關心` from all-off restores that household's conservative default (so household `2+` never unexpectedly opts into Duolingo or specific religions); enabling `據點提醒` with empty `gatheringWeekdays` or daytime items with empty `daytimeCheckInHours` emits an explicit reminder instead of failing silently; **when called inside a family LINE group or multi-person room (`options.lineGroupId` or `options.lineRoomId`), `設定` redacts literal `avoidTopics` names (showing only the item count) and `避開主題`/`新增避開`/`移除避開` require 1-on-1 DM so sensitive topics are never exposed in front of the elder** (`綁定此群組` remains strictly limited to `lineGroupId`).
+3. **Zero-Drift Prompt Enforcement (`src/domain/chat.ts`, `src/gemini/prompt.ts`)**:
+   - Forwarded non-empty `avoidTopics` via `loadHouseholdPersonaOptions` into `renderPersona` (covering chat, follow-up, closing, check-ins, scriptures, and voice call prompts). When `avoidTopics` is empty, rendered prompts remain byte-for-byte identical.
+4. **Rejected Alternatives**:
+   - Adding a new D1 column or table for `avoid_topics` (unnecessary remote migration when `settings_json` already isolates per-household JSON settings).
+   - Storing `avoidTopics` without wiring `renderPersona` (would silently mislead caregivers into thinking saved topics are avoided).
+   - Using D1 `json_set` SQL patching (couples poorly to `NULL` columns and the Option A `config` fallback; optimistic CAS retry covers concurrent Worker writes cleanly across both storage paths).
+   - Echoing or mutating literal `avoidTopics` inside family group/room chats (would leak sensitive avoided topics directly in front of the elder; non-sensitive feature toggles remain usable in shared chats while avoid-topic management requires 1-on-1 DM).
+
+### 中文版
+
+擴充 LINE 管理員白名單指令（`src/domain/adminCommands.ts`）與分戶設定持久化（`src/db/repo.ts`），讓各戶照護者可直接自助查看並切換功能開關、管理敏感「避開主題」，無須修改 D1 或新增 schema migration（沿用既有 `households.settings_json` 與 `config` fallback）：
+
+1. **局部合併、樂觀鎖 CAS 與避開主題驗證（`src/db/repo.ts`）**：
+   - 在 `ResolvedHouseholdSettings` 新增 `avoidTopics: string[]`（各戶預設 `[]`），以 `normalizeAvoidTopic` 清除控制字元／換行並折疊空白，限制單項 **24 字（Unicode code point）**、自動去重、上限 **20 項**。
+   - 抽出 `readRawHouseholdSettings` 與 `mutateHouseholdSettings`，讓 `updateHouseholdSettings`、`addHouseholdAvoidTopic`、`removeHouseholdAvoidTopic` 皆沿用 `settings_json` → `config` 退回並以有限次樂觀鎖 CAS 重試防止併發覆寫。寫入**既有** `households` 列成功時會更新 `settings_json` 並清理舊 `household_settings:<id>` key；若該戶列**尚未建立**，寫入會留在 `config` fallback 中，不會搬遷至 `settings_json` 也不會刪除該 key。
+   - 局部更新僅合併「原始已儲存」設定而非展開預設值（並支援在 CAS 衝突時重算的函式 updater，例如經文類別開關），避免覆蓋 `caregiverName` 等其他欄位、固化 `env` 預設或讓併發指令互相覆蓋。
+2. **自助管理指令與多人聊天室防護（`src/domain/adminCommands.ts`、`src/line/eventParser.ts`、`src/routes/webhookLine.ts`）**：
+   - 新增 `設定`、`開啟/關閉 <功能>`（涵蓋 `Duolingo`、`經文`、`古蘭經`、`聖經`、`經典`/`佛經`/`心經`、`據點提醒`、`吃飯關心`、`散步關心`、`日間關心`、`看護設定`）與 `避開主題`／`新增避開 <主題>`／`移除避開 <主題>`，同步更新 `HELP_TEXT`。
+   - 嚴格多租戶隔離（所有操作皆綁定該管理員的 `householdId`）；未知切換對象回傳 `null` 不誤攔日常對話；`開啟 經文` 保留原本宗教子集；`開啟 日間關心` 退回該戶預設以免第 2 戶誤開不適用項目；缺少 `gatheringWeekdays` 或 `daytimeCheckInHours` 時主動提醒避免無聲失效。**為防止長輩在家庭群組或多人聊天室看見敏感字眼，`options.lineGroupId` 或 `options.lineRoomId` 存在時，`設定` 會遮蔽具體避開主題名稱（僅顯示數量），且 `避開主題`／`新增避開`／`移除避開` 一律導引改用 1 對 1 私訊操作**（`綁定此群組` 仍僅限 `lineGroupId`）。
+3. **零飄移提示詞連動（`src/domain/chat.ts`、`src/gemini/prompt.ts`）**：
+   - 透過 `loadHouseholdPersonaOptions` 將非空 `avoidTopics` 注入 `renderPersona`（同時涵蓋聊天、經文、日間關心與即時語音通話）；清單為空時 prompt 逐位元不變。
+4. **排除方案**：
+   - 另建新資料表或欄位（既有 `settings_json` 已完整支援分戶隔離，無須遠端 migration）。
+   - 只存 DB 不接提示詞（會讓照護者誤以為已生效，違反絕不無聲失敗原則）。
+   - 使用 D1 `json_set` 原地更新（與 `NULL` 欄位及 `config` fallback 耦合過高；改以樂觀鎖 CAS 重試兼顧兩種儲存路徑與多 Worker 實例併發安全）。
+   - 在家庭群組或多人聊天室直接回顯或編輯避開主題明細（會讓長輩看到家人刻意避談的字眼，因此強制改走 1 對 1 私訊）。
+
+### 小朋友版
+
+以前如果想幫某一戶長輩關掉某個提醒，或是希望小花田不要主動聊到某個讓長輩難過的主題，都必須請工程師進後台改設定。現在管理員只要在 LINE 上傳「設定」，就能像打開家裡的電燈開關一樣，一眼看到哪些關心有開、哪些關著，還可以傳「關閉 Duolingo」或私訊傳「新增避開 股票」立刻調整，而且每一戶都有自己獨立的小本本，改了自己家絕對不會動到別人家；在家庭群組裡小花田還會幫忙把避開主題的名字藏起來，不讓長輩看到難過喔！

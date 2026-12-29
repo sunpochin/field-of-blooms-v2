@@ -78,8 +78,8 @@ Because `field-of-blooms` is a LINE Bot (Cloudflare Worker) where local/staging 
 因本專案為 LINE Bot（Cloudflare Worker），無法像網頁一樣方便在本機或 staging 預覽，使用者已明確授權本專案採用**自動審查等待、自動合併至 `main` 與自動部署**：
 
 1. **Wait for Automated Reviews & CI (等待自動審查與 CI)**：
-   - After pushing and opening a PR to `main`, wait for CI checks and automated code review bots (e.g., Codex) to finish reviewing.
-   - 推送並開立指向 `main` 的 PR 後，先等待 CI 檢查與自動審查機器人（如 Codex）完成審查。
+   - After pushing and opening a PR to `main`, wait for CI checks and automated code review bots (e.g., CodeRabbit) to finish reviewing.
+   - 推送並開立指向 `main` 的 PR 後，先等待 CI 檢查與自動審查機器人（如 CodeRabbit）完成審查。
 2. **Handle P0 / P1 Feedback (處理 P0 / P1 問題)**：
    - Apply the **Review Feedback Gate** below: if automated review flags any **P0 or P1** issue and verification confirms it is valid, fix it, re-test, commit, and push.
    - 依下方「審查意見處理閘門」判斷：若自動審查指出任何 **P0 或 P1** 問題且查證屬實，必須先修正、重跑測試並 push。
