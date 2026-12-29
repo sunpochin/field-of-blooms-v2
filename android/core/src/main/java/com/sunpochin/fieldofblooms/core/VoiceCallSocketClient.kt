@@ -13,12 +13,14 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 open class VoiceCallSocketClient(
     private val client: OkHttpClient = OkHttpClient.Builder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build(),
-    private val heartbeatIntervalSec: Long = 20L
+    private val heartbeatIntervalSec: Long = 20L,
+    private val heartbeatTimeoutMs: Long = 60_000L
 ) {
     interface Listener {
         fun onOpen()
@@ -30,10 +32,17 @@ open class VoiceCallSocketClient(
     private var webSocket: WebSocket? = null
     private var heartbeatExecutor: ScheduledExecutorService? = null
     private val closed = AtomicBoolean(false)
+    private val lastServerActivityMs = AtomicLong(0L)
 
     open fun connect(url: String, listener: Listener) {
         closed.set(false)
-        val request = Request.Builder().url(url).build()
+        // 避免家人填入畸形網址（例如含空白）時 Request.Builder().url() 拋出未捕捉例外造成 App 閃退。
+        val request = runCatching { Request.Builder().url(url).build() }.getOrElse {
+            closed.set(true)
+            listener.onFailure("invalid_url")
+            return
+        }
+        lastServerActivityMs.set(System.currentTimeMillis())
         webSocket = client.newWebSocket(request, createWebSocketListener(listener))
     }
 
@@ -41,11 +50,13 @@ open class VoiceCallSocketClient(
         object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (closed.get()) return
-                startHeartbeat(webSocket)
+                lastServerActivityMs.set(System.currentTimeMillis())
+                startHeartbeat(webSocket, listener)
                 listener.onOpen()
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                lastServerActivityMs.set(System.currentTimeMillis())
                 listener.onEvent(VoiceCallProtocol.parseServerMessage(text))
             }
 
@@ -99,15 +110,24 @@ open class VoiceCallSocketClient(
             if (code in 1000..1003 || code in 1007..1011 || code in 3000..4999) code else 1000
     }
 
-    private fun startHeartbeat(ws: WebSocket) {
+    private fun startHeartbeat(ws: WebSocket, listener: Listener) {
         stopHeartbeat()
         val executor = Executors.newSingleThreadScheduledExecutor()
         heartbeatExecutor = executor
         executor.scheduleAtFixedRate(
             {
-                if (!closed.get()) {
-                    ws.send(VoiceCallProtocol.encodePingCommand())
+                if (closed.get()) return@scheduleAtFixedRate
+                val elapsedMs = System.currentTimeMillis() - lastServerActivityMs.get()
+                // 若網路靜默斷線連續超過 heartbeatTimeoutMs 未收到任何訊息或 pong，主動結束通話避免麥克風長駐。
+                if (elapsedMs > heartbeatTimeoutMs) {
+                    if (closed.compareAndSet(false, true)) {
+                        stopHeartbeat()
+                        ws.cancel()
+                        listener.onFailure("heartbeat_timeout")
+                    }
+                    return@scheduleAtFixedRate
                 }
+                ws.send(VoiceCallProtocol.encodePingCommand())
             },
             heartbeatIntervalSec,
             heartbeatIntervalSec,

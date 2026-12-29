@@ -27,6 +27,7 @@ import com.sunpochin.fieldofblooms.core.LiveVoiceCallSession
 import com.sunpochin.fieldofblooms.core.VoiceCallState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -57,6 +58,7 @@ class IncomingCallService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var voiceSession: LiveVoiceCallSession? = null
+    private var sessionCollectorJobs: List<Job> = emptyList()
     private var wakeLock: PowerManager.WakeLock? = null
     private var ringTimeoutRunnable: Runnable? = null
 
@@ -211,17 +213,23 @@ class IncomingCallService : Service() {
             finishCallWithStatus("尚未在設定中填寫伺服器網址或通話密碼")
             return
         }
+        // 先取消舊 session 的 collector 再結束舊 session，避免舊的 Ended 事件誤觸發 finishCallWithStatus() 殺掉新通話。
+        sessionCollectorJobs.forEach { it.cancel() }
+        sessionCollectorJobs = emptyList()
         voiceSession?.endCall()
         val session = LiveVoiceCallSession()
         voiceSession = session
 
-        serviceScope.launch {
+        val muteJob = serviceScope.launch {
             session.isMuted.collect { muted ->
-                _uiState.value = _uiState.value.copy(isMuted = muted)
+                if (voiceSession === session) {
+                    _uiState.value = _uiState.value.copy(isMuted = muted)
+                }
             }
         }
-        serviceScope.launch {
+        val stateJob = serviceScope.launch {
             session.state.collect { state ->
+                if (voiceSession !== session) return@collect
                 when (state) {
                     VoiceCallState.Idle -> Unit
                     VoiceCallState.Connecting -> {
@@ -241,6 +249,7 @@ class IncomingCallService : Service() {
                 }
             }
         }
+        sessionCollectorJobs = listOf(muteJob, stateJob)
         session.startCall(settings.serverBaseUrl, settings.householdId, settings.voiceCallToken, callId)
     }
 
