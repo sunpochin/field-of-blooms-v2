@@ -13,6 +13,14 @@ dist
 *.log
 coverage
 
+# Android 本機建置產物、Firebase 憑證與簽章金鑰不進公開 Git
+android/local.properties
+android/.gradle/
+android/**/build/
+android/app/google-services.json
+android/**/*.jks
+android/**/*.keystore
+
 # 公開設定範本保留在版控中
 !.dev.vars.example
 !wrangler.toml.example

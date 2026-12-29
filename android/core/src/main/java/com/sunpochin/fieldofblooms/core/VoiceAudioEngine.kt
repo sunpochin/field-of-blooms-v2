@@ -1,0 +1,179 @@
+// 檔案用途：封裝 Android 雙向即時音訊引擎（AudioRecord 16kHz 含硬體回音消除 + AudioTrack 24kHz 與 Barge-in 清音）。
+// 所在層：android/core；負責硬體音訊執行緒管理與資源釋放。
+// 主要關聯：VoiceCallProtocol.kt、LiveVoiceCallSession.kt。
+
+package com.sunpochin.fieldofblooms.core
+
+import android.annotation.SuppressLint
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+class VoiceAudioEngine(
+    private val onCapturedChunk: (ByteArray) -> Unit
+) {
+    private val running = AtomicBoolean(false)
+    private val muted = AtomicBoolean(false)
+    private val playbackQueue = LinkedBlockingQueue<ByteArray>()
+
+    @Volatile
+    private var audioRecord: AudioRecord? = null
+
+    @Volatile
+    private var audioTrack: AudioTrack? = null
+
+    @Volatile
+    private var echoCanceler: AcousticEchoCanceler? = null
+
+    @Volatile
+    private var noiseSuppressor: NoiseSuppressor? = null
+
+    private var recordThread: Thread? = null
+    private var playThread: Thread? = null
+
+    fun setMuted(isMuted: Boolean) {
+        muted.set(isMuted)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun start() {
+        if (!running.compareAndSet(false, true)) return
+
+        val recordBufferSize = maxOf(
+            AudioRecord.getMinBufferSize(
+                VoiceCallProtocol.INPUT_SAMPLE_RATE_HZ,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ),
+            VoiceCallProtocol.DEFAULT_CHUNK_BYTES * 2
+        )
+
+        val recorder = AudioRecord(
+            // 使用 VOICE_COMMUNICATION 才會啟用手機系統層的免持通話回音消除管線。
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            VoiceCallProtocol.INPUT_SAMPLE_RATE_HZ,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            recordBufferSize
+        )
+        audioRecord = recorder
+
+        val sessionId = recorder.audioSessionId
+        if (AcousticEchoCanceler.isAvailable()) {
+            echoCanceler = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+        }
+        if (NoiseSuppressor.isAvailable()) {
+            noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+        }
+
+        val trackBufferSize = maxOf(
+            AudioTrack.getMinBufferSize(
+                VoiceCallProtocol.OUTPUT_SAMPLE_RATE_HZ,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ),
+            9_600
+        )
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(VoiceCallProtocol.OUTPUT_SAMPLE_RATE_HZ)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setBufferSizeInBytes(trackBufferSize)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+        audioTrack = track
+
+        recorder.startRecording()
+        track.play()
+
+        recordThread = Thread({ captureLoop(recorder) }, "bloom-audio-capture").apply { start() }
+        playThread = Thread({ playbackLoop(track) }, "bloom-audio-playback").apply { start() }
+    }
+
+    fun enqueuePlayback(pcm24kBytes: ByteArray) {
+        if (!running.get() || pcm24kBytes.isEmpty()) return
+        playbackQueue.offer(pcm24kBytes)
+    }
+
+    // 長輩插話（Barge-in）時必須立刻清空佇列與硬體緩衝，讓小花田馬上安靜聽長輩講話。
+    fun flushPlayback() {
+        playbackQueue.clear()
+        val track = audioTrack ?: return
+        runCatching {
+            track.pause()
+            track.flush()
+            if (running.get()) {
+                track.play()
+            }
+        }
+    }
+
+    fun stop() {
+        if (!running.compareAndSet(true, false)) return
+        playbackQueue.clear()
+
+        recordThread?.interrupt()
+        playThread?.interrupt()
+        recordThread = null
+        playThread = null
+
+        runCatching { echoCanceler?.release() }
+        echoCanceler = null
+        runCatching { noiseSuppressor?.release() }
+        noiseSuppressor = null
+
+        runCatching {
+            audioRecord?.stop()
+            audioRecord?.release()
+        }
+        audioRecord = null
+
+        runCatching {
+            audioTrack?.pause()
+            audioTrack?.flush()
+            audioTrack?.stop()
+            audioTrack?.release()
+        }
+        audioTrack = null
+    }
+
+    private fun captureLoop(recorder: AudioRecord) {
+        val buffer = ByteArray(VoiceCallProtocol.DEFAULT_CHUNK_BYTES)
+        while (running.get() && !Thread.currentThread().isInterrupted) {
+            val read = recorder.read(buffer, 0, buffer.size)
+            if (read > 0 && !muted.get()) {
+                onCapturedChunk(buffer.copyOf(read))
+            }
+        }
+    }
+
+    private fun playbackLoop(track: AudioTrack) {
+        while (running.get() && !Thread.currentThread().isInterrupted) {
+            val chunk = try {
+                playbackQueue.poll(100, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                break
+            }
+            if (chunk != null && running.get()) {
+                track.write(chunk, 0, chunk.size)
+            }
+        }
+    }
+}

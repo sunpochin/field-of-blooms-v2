@@ -1,0 +1,382 @@
+// 檔案用途：管理全螢幕來電通知、90 秒鈴聲逾時、雙向語音通話（:core LiveVoiceCallSession）與掛斷釋放的前景服務。
+// 所在層：android/app；確保鎖螢幕喚醒、通話期間不被系統回收，並作為 IncomingCallActivity 的單一狀態來源。
+// 主要關聯：PhoneRingtonePlayer.kt、LiveVoiceCallSession.kt、IncomingCallActivity.kt、DeviceRegistryApi.kt。
+
+package com.sunpochin.fieldofblooms.call
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.sunpochin.fieldofblooms.core.LiveVoiceCallSession
+import com.sunpochin.fieldofblooms.core.VoiceCallState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+enum class CallPhase {
+    IDLE,
+    RINGING,
+    IN_CALL,
+    ENDED
+}
+
+data class ActiveCallUiState(
+    val phase: CallPhase = CallPhase.IDLE,
+    val callId: String = "",
+    val callerName: String = IncomingCallPayload.DEFAULT_CALLER_NAME,
+    val reason: String = "",
+    val isTestRing: Boolean = false,
+    val statusText: String = "",
+    val isMuted: Boolean = false
+)
+
+class IncomingCallService : Service() {
+
+    private val ringtonePlayer = PhoneRingtonePlayer()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var voiceSession: LiveVoiceCallSession? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var ringTimeoutRunnable: Runnable? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        ensureNotificationChannel()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_INCOMING_CALL -> handleIncomingCall(intent)
+            ACTION_START_OUTGOING -> handleStartOutgoing()
+            ACTION_ANSWER -> handleAnswerCall()
+            ACTION_DECLINE -> handleDeclineCall()
+            ACTION_HANGUP -> handleHangupCall()
+            ACTION_TOGGLE_MUTE -> handleToggleMute()
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        cancelRingTimeout()
+        ringtonePlayer.stop()
+        voiceSession?.endCall()
+        voiceSession = null
+        releaseWakeLock()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun handleIncomingCall(intent: Intent) {
+        val callId = intent.getStringExtra(EXTRA_CALL_ID).orEmpty().ifBlank { "local-test" }
+        val callerName = intent.getStringExtra(EXTRA_CALLER_NAME)
+            ?.ifBlank { IncomingCallPayload.DEFAULT_CALLER_NAME }
+            ?: IncomingCallPayload.DEFAULT_CALLER_NAME
+        val reason = intent.getStringExtra(EXTRA_REASON)
+            ?.ifBlank { IncomingCallPayload.DEFAULT_REASON }
+            ?: IncomingCallPayload.DEFAULT_REASON
+        val ringTimeoutMs = intent.getLongExtra(
+            EXTRA_RING_TIMEOUT_MS,
+            IncomingCallPayload.DEFAULT_RING_TIMEOUT_MS
+        )
+        val isTestRing = intent.getBooleanExtra(EXTRA_IS_TEST_RING, false)
+
+        acquireScreenWakeLock()
+        _uiState.value = ActiveCallUiState(
+            phase = CallPhase.RINGING,
+            callId = callId,
+            callerName = callerName,
+            reason = reason,
+            isTestRing = isTestRing,
+            statusText = if (isTestRing) "本地測試響鈴中（不會連網扣費）" else "正在響鈴，等待接聽…"
+        )
+
+        val notification = buildFullScreenNotification(callerName, reason)
+        startForeground(NOTIFICATION_ID, notification)
+        ringtonePlayer.start()
+        scheduleRingTimeout(ringTimeoutMs)
+
+        // 直接啟動鎖螢幕全螢幕 Activity（搭配通知 fullScreenIntent 雙保險）。
+        startActivity(createIncomingActivityIntent())
+    }
+
+    private fun handleStartOutgoing() {
+        val settings = DeviceSettingsStore(applicationContext).load()
+        val notification = buildOngoingNotification("正在撥打給小花田…")
+        startForeground(NOTIFICATION_ID, notification)
+        acquireScreenWakeLock()
+        _uiState.value = ActiveCallUiState(
+            phase = CallPhase.IN_CALL,
+            callId = "",
+            callerName = IncomingCallPayload.DEFAULT_CALLER_NAME,
+            reason = "主動撥打語音陪伴",
+            isTestRing = false,
+            statusText = "正在連線小花田…"
+        )
+        startActivity(createIncomingActivityIntent())
+        beginVoiceSession(settings, callId = null)
+    }
+
+    private fun handleAnswerCall() {
+        cancelRingTimeout()
+        ringtonePlayer.stop()
+        val current = _uiState.value
+        val settings = DeviceSettingsStore(applicationContext).load()
+
+        if (current.isTestRing && !settings.isConfigured) {
+            _uiState.value = current.copy(
+                phase = CallPhase.IN_CALL,
+                statusText = "測試響鈴接聽成功！（填妥設定後可實際連線）"
+            )
+            updateNotification("測試通話中")
+            return
+        }
+
+        _uiState.value = current.copy(
+            phase = CallPhase.IN_CALL,
+            statusText = "正在連線小花田…"
+        )
+        updateNotification("與小花田通話中")
+        beginVoiceSession(settings, callId = if (current.isTestRing) null else current.callId)
+    }
+
+    private fun beginVoiceSession(settings: DeviceSettings, callId: String?) {
+        if (!settings.isConfigured) {
+            finishCallWithStatus("尚未在設定中填寫伺服器網址或通話密碼")
+            return
+        }
+        voiceSession?.endCall()
+        val session = LiveVoiceCallSession()
+        voiceSession = session
+
+        serviceScope.launch {
+            session.isMuted.collect { muted ->
+                _uiState.value = _uiState.value.copy(isMuted = muted)
+            }
+        }
+        serviceScope.launch {
+            session.state.collect { state ->
+                when (state) {
+                    VoiceCallState.Idle -> Unit
+                    VoiceCallState.Connecting -> {
+                        _uiState.value = _uiState.value.copy(statusText = "正在連線小花田…")
+                    }
+                    is VoiceCallState.Connected -> {
+                        _uiState.value = _uiState.value.copy(
+                            statusText = "已接通，請直接說話（最長 ${state.maxDurationSec / 60} 分鐘）"
+                        )
+                    }
+                    is VoiceCallState.Ended -> {
+                        finishCallWithStatus("通話已結束")
+                    }
+                    is VoiceCallState.Failed -> {
+                        finishCallWithStatus("連線失敗：${state.reason}")
+                    }
+                }
+            }
+        }
+        session.startCall(settings.serverBaseUrl, settings.householdId, settings.voiceCallToken, callId)
+    }
+
+    private fun handleDeclineCall() {
+        cancelRingTimeout()
+        ringtonePlayer.stop()
+        val current = _uiState.value
+        if (!current.isTestRing && current.callId.isNotBlank()) {
+            val settings = DeviceSettingsStore(applicationContext).load()
+            Thread {
+                DeviceRegistryApi().declineCall(settings, current.callId)
+            }.start()
+        }
+        finishCallWithStatus("已拒接來電")
+    }
+
+    private fun handleHangupCall() {
+        cancelRingTimeout()
+        ringtonePlayer.stop()
+        voiceSession?.endCall()
+        voiceSession = null
+        finishCallWithStatus("已掛斷電話")
+    }
+
+    private fun handleToggleMute() {
+        val session = voiceSession ?: return
+        session.setMuted(!session.isMuted.value)
+    }
+
+    private fun finishCallWithStatus(statusText: String) {
+        cancelRingTimeout()
+        ringtonePlayer.stop()
+        _uiState.value = _uiState.value.copy(
+            phase = CallPhase.ENDED,
+            statusText = statusText
+        )
+        releaseWakeLock()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun scheduleRingTimeout(timeoutMs: Long) {
+        cancelRingTimeout()
+        val runnable = Runnable {
+            if (_uiState.value.phase == CallPhase.RINGING) {
+                ringtonePlayer.stop()
+                finishCallWithStatus("未接來電（已超過 90 秒）")
+            }
+        }
+        ringTimeoutRunnable = runnable
+        mainHandler.postDelayed(runnable, timeoutMs)
+    }
+
+    private fun cancelRingTimeout() {
+        ringTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        ringTimeoutRunnable = null
+    }
+
+    private fun acquireScreenWakeLock() {
+        releaseWakeLock()
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        @Suppress("DEPRECATION")
+        wakeLock = pm.newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+            "FieldOfBloomsCall:IncomingCall"
+        ).apply {
+            acquire(180_000L)
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        }
+        wakeLock = null
+    }
+
+    private fun ensureNotificationChannel() {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "小花田來電提醒",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "顯示鎖螢幕全螢幕來電畫面"
+            setSound(null, null)
+            enableVibration(true)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun buildFullScreenNotification(callerName: String, reason: String): Notification {
+        val fullScreenPendingIntent = PendingIntent.getActivity(
+            this,
+            100,
+            createIncomingActivityIntent(),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.sym_action_call)
+            .setContentTitle("$callerName 來電")
+            .setContentText(reason)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setOngoing(true)
+            .setFullScreenIntent(fullScreenPendingIntent, true)
+            .setContentIntent(fullScreenPendingIntent)
+            .build()
+    }
+
+    private fun buildOngoingNotification(text: String): Notification {
+        val openPendingIntent = PendingIntent.getActivity(
+            this,
+            101,
+            createIncomingActivityIntent(),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.sym_action_call)
+            .setContentTitle("小花田電話")
+            .setContentText(text)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setOngoing(true)
+            .setContentIntent(openPendingIntent)
+            .build()
+    }
+
+    private fun updateNotification(text: String) {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.notify(NOTIFICATION_ID, buildOngoingNotification(text))
+    }
+
+    private fun createIncomingActivityIntent(): Intent =
+        Intent(this, IncomingCallActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+
+    companion object {
+        const val CHANNEL_ID = "bloom_incoming_calls"
+        const val NOTIFICATION_ID = 7001
+
+        const val ACTION_INCOMING_CALL = "com.sunpochin.fieldofblooms.call.ACTION_INCOMING_CALL"
+        const val ACTION_START_OUTGOING = "com.sunpochin.fieldofblooms.call.ACTION_START_OUTGOING"
+        const val ACTION_ANSWER = "com.sunpochin.fieldofblooms.call.ACTION_ANSWER"
+        const val ACTION_DECLINE = "com.sunpochin.fieldofblooms.call.ACTION_DECLINE"
+        const val ACTION_HANGUP = "com.sunpochin.fieldofblooms.call.ACTION_HANGUP"
+        const val ACTION_TOGGLE_MUTE = "com.sunpochin.fieldofblooms.call.ACTION_TOGGLE_MUTE"
+
+        const val EXTRA_CALL_ID = "call_id"
+        const val EXTRA_HOUSEHOLD_ID = "household_id"
+        const val EXTRA_CALLER_NAME = "caller_name"
+        const val EXTRA_REASON = "reason"
+        const val EXTRA_RING_TIMEOUT_MS = "ring_timeout_ms"
+        const val EXTRA_IS_TEST_RING = "is_test_ring"
+
+        private val _uiState = MutableStateFlow(ActiveCallUiState())
+        val uiState: StateFlow<ActiveCallUiState> = _uiState.asStateFlow()
+
+        fun startTestRing(context: Context) {
+            val intent = Intent(context, IncomingCallService::class.java).apply {
+                action = ACTION_INCOMING_CALL
+                putExtra(EXTRA_CALL_ID, "local-test-ring")
+                putExtra(EXTRA_CALLER_NAME, "小花田（測試）")
+                putExtra(EXTRA_REASON, "測試全螢幕響鈴與鎖螢幕喚醒效果")
+                putExtra(EXTRA_RING_TIMEOUT_MS, 30_000L)
+                putExtra(EXTRA_IS_TEST_RING, true)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun startOutgoingCall(context: Context) {
+            val intent = Intent(context, IncomingCallService::class.java).apply {
+                action = ACTION_START_OUTGOING
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun sendAction(context: Context, action: String) {
+            val intent = Intent(context, IncomingCallService::class.java).apply {
+                this.action = action
+            }
+            context.startService(intent)
+        }
+    }
+}

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 檔案用途：定義小花田電話 App 繁體中文介面名稱。 -->
+<!-- 所在層：android/app/src/main/res/values；資源字串表。 -->
+<!-- 主要關聯：AndroidManifest.xml。 -->
+<resources>
+    <string name="app_name">小花田電話</string>
+</resources>
