@@ -128,6 +128,13 @@ describe("voiceCallRoute", () => {
     expect(html).toContain("/call/auth")
     expect(html).toContain("不是詐騙")
     expect(html).toContain("audioHintBanner")
+    expect(html).toContain("storageWarning")
+    expect(html).toContain("btnReopenSetup")
+    expect(html).toContain("persistAuth")
+    expect(html).toContain("AUTH_TIMEOUT_MS")
+    expect(html).toContain("fetchAuthWithTimeout")
+    expect(html).toContain("AbortController")
+    expect(html).toContain("isFullUrl")
     expect(html).not.toMatch(/\sonclick=/i)
     // 確認連續傳統電話鈴聲、90 秒自動逾時與獨立心跳邏輯完整存在，且內聯 script 語法可正確編譯。
     expect(html).toContain("RING_CYCLE_MS")

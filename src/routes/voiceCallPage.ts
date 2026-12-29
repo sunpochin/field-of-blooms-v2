@@ -260,6 +260,21 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       cursor: pointer;
     }
     .audio-hint-banner.hidden { display: none; }
+    .storage-warning {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 14px 18px;
+      border-radius: 20px;
+      background: #fef2f2;
+      color: #7f1d1d;
+      border: 2px solid #dc2626;
+      font-size: clamp(17px, 2.6vw, 20px);
+      font-weight: 700;
+      line-height: 1.45;
+    }
+    .storage-warning.hidden { display: none; }
     .setup-form {
       width: 100%;
       display: flex;
@@ -424,6 +439,10 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       <div class="avatar">🌼</div>
       <h1 class="headline">小花田待命中</h1>
       <div id="audioHintBanner" class="audio-hint-banner" role="button" tabindex="0">🔇 點一下螢幕任意處或「測試鈴聲」，就能開啟來電響鈴聲音</div>
+      <div id="storageWarning" class="storage-warning hidden" role="alert">
+        <span id="storageWarningText">無法將配對密碼永久儲存到此裝置（可能處於無痕模式或空間已滿）。本次仍可通話，但重新整理後需再配對一次。</span>
+        <button id="btnReopenSetup" class="btn btn-secondary btn-small" type="button">重新設定配對</button>
+      </div>
       <div id="mailboxCard" class="mailbox-card" role="region" aria-label="家人語音留言">
         <button id="btnPlayMailbox" class="btn btn-mailbox" type="button">
           <span id="mailboxTitle" class="btn-mailbox-title">家人留了一段語音給您 💌</span>
@@ -478,29 +497,59 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       var hhFromUrl = params.get("household");
       var token = "";
       var household = "1";
-      try {
-        if (tokenFromUrl) {
-          localStorage.setItem("fob_voice_token", tokenFromUrl);
-          localStorage.setItem("fob_voice_household", hhFromUrl || "1");
-          token = tokenFromUrl;
-          household = hhFromUrl || "1";
-        } else {
-          token = localStorage.getItem("fob_voice_token") || "";
-          household = hhFromUrl || localStorage.getItem("fob_voice_household") || "1";
+      var storagePersistFailed = false;
+      function persistAuth(nextToken, nextHousehold) {
+        var prevToken = null;
+        var prevHh = null;
+        try {
+          prevToken = localStorage.getItem("fob_voice_token");
+          prevHh = localStorage.getItem("fob_voice_household");
+        } catch (e) {}
+        try {
+          localStorage.setItem("fob_voice_household", nextHousehold);
+          localStorage.setItem("fob_voice_token", nextToken);
+          storagePersistFailed = false;
+          return true;
+        } catch (e) {
+          // 寫入失敗時嘗試還原原本的值，避免只寫入一半導致新 token 配到舊 household。
+          try {
+            if (prevToken === null) localStorage.removeItem("fob_voice_token");
+            else localStorage.setItem("fob_voice_token", prevToken);
+            if (prevHh === null) localStorage.removeItem("fob_voice_household");
+            else localStorage.setItem("fob_voice_household", prevHh);
+          } catch (rollbackErr) {
+            try {
+              localStorage.removeItem("fob_voice_token");
+              localStorage.removeItem("fob_voice_household");
+            } catch (clearErr) {}
+          }
+          storagePersistFailed = true;
+          return false;
         }
-      } catch (e) {
-        token = tokenFromUrl || "";
-        household = hhFromUrl || "1";
       }
       if (tokenFromUrl) {
-        // 存進 localStorage 後立刻清掉網址列的密碼，避免留在瀏覽紀錄或截圖畫面中。
+        token = tokenFromUrl;
+        household = hhFromUrl || "1";
+        persistAuth(token, household);
+        // 不論寫入成功與否都清掉網址列密鑰，避免留在瀏覽紀錄或截圖；寫入失敗會在畫面明確提醒。
         try { window.history.replaceState(null, "", "/call"); } catch (e) {}
+      } else {
+        try {
+          token = localStorage.getItem("fob_voice_token") || "";
+          household = hhFromUrl || localStorage.getItem("fob_voice_household") || "1";
+        } catch (e) {
+          token = "";
+          household = hhFromUrl || "1";
+          storagePersistFailed = true;
+        }
       }
 
       var connDot = document.getElementById("connDot");
       var connText = document.getElementById("connText");
       var audioUnlockBadge = document.getElementById("audioUnlockBadge");
       var audioHintBanner = document.getElementById("audioHintBanner");
+      var storageWarning = document.getElementById("storageWarning");
+      var btnReopenSetup = document.getElementById("btnReopenSetup");
       var setupForm = document.getElementById("setupForm");
       var setupInput = document.getElementById("setupInput");
       var setupHousehold = document.getElementById("setupHousehold");
@@ -1409,26 +1458,61 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         showPanel("standby");
       });
 
+      var AUTH_TIMEOUT_MS = 8000;
+
+      function syncStorageWarning() {
+        if (storageWarning) {
+          storageWarning.classList.toggle("hidden", !storagePersistFailed);
+        }
+      }
+
+      function fetchAuthWithTimeout(payload) {
+        var controller = typeof AbortController === "function" ? new AbortController() : null;
+        var timer = controller
+          ? setTimeout(function () {
+              controller.abort();
+            }, AUTH_TIMEOUT_MS)
+          : null;
+        var options = {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        };
+        if (controller) options.signal = controller.signal;
+        return fetch("/call/auth", options).finally(function () {
+          if (timer !== null) clearTimeout(timer);
+        });
+      }
+
       function parseSetupInput(raw, fallbackHousehold) {
         var text = String(raw || "").trim();
         var hh = String(fallbackHousehold || "1").trim() || "1";
-        if (text.indexOf("token=") !== -1) {
+        var isFullUrl = /^https?:\\/\\//i.test(text);
+        var isCallPath = /^\\/call\\?/i.test(text);
+        var isQueryOnly = text.charAt(0) === "?" && /(?:^\\?|&)token=/i.test(text);
+        // 僅在輸入為完整 URL、/call? 路徑或 ?token= 查詢字串時解析參數，避免誤把含 token= 的純密碼清空。
+        if (isFullUrl || isCallPath || isQueryOnly) {
           var withoutHash = text.split("#")[0];
           var queryIdx = withoutHash.indexOf("?");
-          var queryStr = queryIdx >= 0 ? withoutHash.slice(queryIdx + 1) : withoutHash;
-          var parsed = new URLSearchParams(queryStr);
-          var extractedToken = (parsed.get("token") || "").trim();
-          var extractedHh = (parsed.get("household") || "").trim();
-          return {
-            token: extractedToken,
-            household: extractedHh || hh
-          };
+          if (queryIdx >= 0) {
+            var parsed = new URLSearchParams(withoutHash.slice(queryIdx + 1));
+            var extractedToken = (parsed.get("token") || "").trim();
+            if (extractedToken) {
+              var extractedHh = (parsed.get("household") || "").trim();
+              return {
+                token: extractedToken,
+                household: extractedHh || hh
+              };
+            }
+          }
         }
         return { token: text, household: hh };
       }
 
       function clearSavedAuth() {
         token = "";
+        storagePersistFailed = false;
+        syncStorageWarning();
         try {
           localStorage.removeItem("fob_voice_token");
           localStorage.removeItem("fob_voice_household");
@@ -1455,20 +1539,18 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         btnSaveSetup.disabled = true;
         setupStatus.textContent = "驗證中…";
         try {
-          var res = await fetch("/call/auth", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ token: cleanToken, household: Number(cleanHousehold) })
+          var res = await fetchAuthWithTimeout({
+            token: cleanToken,
+            household: Number(cleanHousehold)
           });
           if (res.ok) {
             token = cleanToken;
             household = cleanHousehold;
-            try {
-              localStorage.setItem("fob_voice_token", token);
-              localStorage.setItem("fob_voice_household", household);
-            } catch (e) {}
+            var saved = persistAuth(token, household);
+            syncStorageWarning();
             setupStatus.textContent = "";
-            setupInput.value = "";
+            // 若本機寫入失敗，保留輸入框內容以便使用者關閉無痕或修正後直接重試，不靜默丟棄密碼。
+            if (saved) setupInput.value = "";
             ensureAudioContext().then(requestWakeLock);
             showPanel("standby");
             connectStandby();
@@ -1480,7 +1562,11 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
           }
           setupStatus.textContent = "伺服器暫時無法驗證，請稍後再試一次。";
         } catch (err) {
-          setupStatus.textContent = "網路暫時連不上，請確認 Wi-Fi 後再試一次。";
+          if (err && err.name === "AbortError") {
+            setupStatus.textContent = "驗證逾時，請確認 Wi-Fi 連線後再試一次。";
+          } else {
+            setupStatus.textContent = "網路暫時連不上，請確認 Wi-Fi 後再試一次。";
+          }
         } finally {
           btnSaveSetup.disabled = false;
         }
@@ -1488,6 +1574,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
 
       async function bootstrapAuth() {
         setupHousehold.value = household || "1";
+        syncStorageWarning();
         if (!token) {
           showPanel("setup");
           setConnState("", "等待家人配對");
@@ -1496,10 +1583,9 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         showPanel("standby");
         setConnState("", "驗證連線中…");
         try {
-          var res = await fetch("/call/auth", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ token: token, household: Number(household) || 1 })
+          var res = await fetchAuthWithTimeout({
+            token: token,
+            household: Number(household) || 1
           });
           if (res.ok) {
             connectStandby();
@@ -1513,10 +1599,16 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
             return;
           }
         } catch (err) {
-          // 暫時斷網或 5xx 時保留既有配對密碼，直接交給待機自動重連機制恢復。
+          // 暫時斷網、逾時或 5xx 時保留既有配對密碼，直接交給待機自動重連機制恢復。
         }
         connectStandby();
       }
+
+      btnReopenSetup.addEventListener("click", function () {
+        setupHousehold.value = household || "1";
+        setupStatus.textContent = "若此裝置處於無痕模式，請先關閉無痕後再貼上連結儲存。";
+        showPanel("setup");
+      });
 
       setupForm.addEventListener("submit", function (ev) {
         ev.preventDefault();
