@@ -84,14 +84,24 @@ class IncomingCallService : Service() {
     override fun onDestroy() {
         cancelRingTimeout()
         ringtonePlayer.stop()
-        voiceSession?.endCall()
-        voiceSession = null
+        teardownVoiceSession()
         releaseWakeLock()
         serviceScope.cancel()
         super.onDestroy()
     }
 
+    private fun teardownVoiceSession() {
+        // 先取消舊 session 的 collectors 再結束舊 session，防止舊 Ended/Failed 事件誤殺新來電或通話。
+        sessionCollectorJobs.forEach { it.cancel() }
+        sessionCollectorJobs = emptyList()
+        val previous = voiceSession
+        voiceSession = null
+        previous?.endCall()
+    }
+
     private fun handleIncomingCall(intent: Intent) {
+        // 降級前景服務移除 microphone 類型前必須先釋放舊通話音訊與 collectors，避免鈴聲與舊音訊重疊及誤殺新來電。
+        teardownVoiceSession()
         val callId = intent.getStringExtra(EXTRA_CALL_ID).orEmpty().ifBlank { "local-test" }
         val callerName = intent.getStringExtra(EXTRA_CALLER_NAME)
             ?.ifBlank { IncomingCallPayload.DEFAULT_CALLER_NAME }
@@ -209,14 +219,12 @@ class IncomingCallService : Service() {
     }
 
     private fun beginVoiceSession(settings: DeviceSettings, callId: String?) {
+        // 必須在任何提早 return 前清掉既有 session，避免未設定時舊通話仍留在背景。
+        teardownVoiceSession()
         if (!settings.isConfigured) {
             finishCallWithStatus("尚未在設定中填寫伺服器網址或通話密碼")
             return
         }
-        // 先取消舊 session 的 collector 再結束舊 session，避免舊的 Ended 事件誤觸發 finishCallWithStatus() 殺掉新通話。
-        sessionCollectorJobs.forEach { it.cancel() }
-        sessionCollectorJobs = emptyList()
-        voiceSession?.endCall()
         val session = LiveVoiceCallSession()
         voiceSession = session
 
@@ -269,8 +277,7 @@ class IncomingCallService : Service() {
     private fun handleHangupCall() {
         cancelRingTimeout()
         ringtonePlayer.stop()
-        voiceSession?.endCall()
-        voiceSession = null
+        teardownVoiceSession()
         finishCallWithStatus("已掛斷電話")
     }
 
@@ -282,6 +289,7 @@ class IncomingCallService : Service() {
     private fun finishCallWithStatus(statusText: String) {
         cancelRingTimeout()
         ringtonePlayer.stop()
+        teardownVoiceSession()
         _uiState.value = _uiState.value.copy(
             phase = CallPhase.ENDED,
             statusText = statusText

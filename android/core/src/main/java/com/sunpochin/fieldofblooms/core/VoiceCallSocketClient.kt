@@ -14,6 +14,7 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 open class VoiceCallSocketClient(
     private val client: OkHttpClient = OkHttpClient.Builder()
@@ -30,7 +31,8 @@ open class VoiceCallSocketClient(
     }
 
     private var webSocket: WebSocket? = null
-    private var heartbeatExecutor: ScheduledExecutorService? = null
+    // 以 AtomicReference 確保跨執行緒（OkHttp onOpen vs 主執行緒 hangup）happens-before 可見性，避免 executor 洩漏。
+    private val heartbeatExecutorRef = AtomicReference<ScheduledExecutorService?>(null)
     private val closed = AtomicBoolean(false)
     // 使用單調時鐘 nanoTime 計算心跳間隔，避免通話期間 NTP 或時區校正造成系統時間跳變誤斷話。
     private val lastServerActivityNs = AtomicLong(0L)
@@ -57,6 +59,7 @@ open class VoiceCallSocketClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (closed.get()) return
                 lastServerActivityNs.set(System.nanoTime())
                 listener.onEvent(VoiceCallProtocol.parseServerMessage(text))
             }
@@ -112,12 +115,20 @@ open class VoiceCallSocketClient(
     }
 
     private fun startHeartbeat(ws: WebSocket, listener: Listener) {
-        stopHeartbeat()
         val executor = Executors.newSingleThreadScheduledExecutor()
-        heartbeatExecutor = executor
+        heartbeatExecutorRef.getAndSet(executor)?.shutdownNow()
+        // 雙重檢查：若在建立與安裝期間已被其他執行緒標記關閉，立刻關閉新 executor 防止永久洩漏。
+        if (closed.get()) {
+            stopHeartbeat()
+            return
+        }
         executor.scheduleAtFixedRate(
             {
-                if (closed.get()) return@scheduleAtFixedRate
+                if (closed.get()) {
+                    executor.shutdown()
+                    heartbeatExecutorRef.compareAndSet(executor, null)
+                    return@scheduleAtFixedRate
+                }
                 val elapsedMs = TimeUnit.NANOSECONDS.toMillis(
                     System.nanoTime() - lastServerActivityNs.get()
                 )
@@ -125,12 +136,16 @@ open class VoiceCallSocketClient(
                 if (elapsedMs > heartbeatTimeoutMs) {
                     if (closed.compareAndSet(false, true)) {
                         // 先通知上層並取消連線，最後才温和關閉 executor，避免先 shutdownNow() 中斷正在執行 listener 的當前執行緒。
-                        ws.cancel()
-                        listener.onFailure("heartbeat_timeout")
-                        executor.shutdown()
-                        if (heartbeatExecutor === executor) {
-                            heartbeatExecutor = null
+                        try {
+                            ws.cancel()
+                            listener.onFailure("heartbeat_timeout")
+                        } finally {
+                            executor.shutdown()
+                            heartbeatExecutorRef.compareAndSet(executor, null)
                         }
+                    } else {
+                        executor.shutdown()
+                        heartbeatExecutorRef.compareAndSet(executor, null)
                     }
                     return@scheduleAtFixedRate
                 }
@@ -143,7 +158,6 @@ open class VoiceCallSocketClient(
     }
 
     private fun stopHeartbeat() {
-        heartbeatExecutor?.shutdownNow()
-        heartbeatExecutor = null
+        heartbeatExecutorRef.getAndSet(null)?.shutdownNow()
     }
 }
