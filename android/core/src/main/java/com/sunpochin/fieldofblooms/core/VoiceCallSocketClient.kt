@@ -32,7 +32,8 @@ open class VoiceCallSocketClient(
     private var webSocket: WebSocket? = null
     private var heartbeatExecutor: ScheduledExecutorService? = null
     private val closed = AtomicBoolean(false)
-    private val lastServerActivityMs = AtomicLong(0L)
+    // 使用單調時鐘 nanoTime 計算心跳間隔，避免通話期間 NTP 或時區校正造成系統時間跳變誤斷話。
+    private val lastServerActivityNs = AtomicLong(0L)
 
     open fun connect(url: String, listener: Listener) {
         closed.set(false)
@@ -42,7 +43,7 @@ open class VoiceCallSocketClient(
             listener.onFailure("invalid_url")
             return
         }
-        lastServerActivityMs.set(System.currentTimeMillis())
+        lastServerActivityNs.set(System.nanoTime())
         webSocket = client.newWebSocket(request, createWebSocketListener(listener))
     }
 
@@ -50,13 +51,13 @@ open class VoiceCallSocketClient(
         object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (closed.get()) return
-                lastServerActivityMs.set(System.currentTimeMillis())
+                lastServerActivityNs.set(System.nanoTime())
                 startHeartbeat(webSocket, listener)
                 listener.onOpen()
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                lastServerActivityMs.set(System.currentTimeMillis())
+                lastServerActivityNs.set(System.nanoTime())
                 listener.onEvent(VoiceCallProtocol.parseServerMessage(text))
             }
 
@@ -117,13 +118,19 @@ open class VoiceCallSocketClient(
         executor.scheduleAtFixedRate(
             {
                 if (closed.get()) return@scheduleAtFixedRate
-                val elapsedMs = System.currentTimeMillis() - lastServerActivityMs.get()
+                val elapsedMs = TimeUnit.NANOSECONDS.toMillis(
+                    System.nanoTime() - lastServerActivityNs.get()
+                )
                 // 若網路靜默斷線連續超過 heartbeatTimeoutMs 未收到任何訊息或 pong，主動結束通話避免麥克風長駐。
                 if (elapsedMs > heartbeatTimeoutMs) {
                     if (closed.compareAndSet(false, true)) {
-                        stopHeartbeat()
+                        // 先通知上層並取消連線，最後才温和關閉 executor，避免先 shutdownNow() 中斷正在執行 listener 的當前執行緒。
                         ws.cancel()
                         listener.onFailure("heartbeat_timeout")
+                        executor.shutdown()
+                        if (heartbeatExecutor === executor) {
+                            heartbeatExecutor = null
+                        }
                     }
                     return@scheduleAtFixedRate
                 }
