@@ -2,32 +2,61 @@
 // 所在層：src/routes；由 src/routes/voiceCall.ts 驗證密碼後回傳給長輩客廳平板使用。
 // 主要關聯：src/routes/voiceCall.ts、src/voice/voiceCallRoom.ts、src/domain/familyMailbox.ts。
 
+// 內嵌小花田 SVG 圖示（無外部 CDN 依賴），供 iPad 主畫面 PWA 與分頁圖示共用。
+const VOICE_CALL_ICON_DATA_URI =
+  "data:image/svg+xml," +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180">' +
+      '<rect width="180" height="180" rx="40" fill="#236b43"/>' +
+      '<circle cx="90" cy="54" r="21" fill="#ffffff"/>' +
+      '<circle cx="126" cy="90" r="21" fill="#ffffff"/>' +
+      '<circle cx="90" cy="126" r="21" fill="#ffffff"/>' +
+      '<circle cx="54" cy="90" r="21" fill="#ffffff"/>' +
+      '<circle cx="66" cy="66" r="20" fill="#ffffff"/>' +
+      '<circle cx="114" cy="66" r="20" fill="#ffffff"/>' +
+      '<circle cx="66" cy="114" r="20" fill="#ffffff"/>' +
+      '<circle cx="114" cy="114" r="20" fill="#ffffff"/>' +
+      '<circle cx="90" cy="90" r="24" fill="#f59e0b"/>' +
+      "</svg>"
+  )
+
 export const renderVoiceCallManifest = (): string =>
   JSON.stringify(
     {
+      id: "/call",
       name: "小花田電話",
       short_name: "小花田",
       start_url: "/call",
+      scope: "/call",
       display: "standalone",
       background_color: "#fbf8f1",
       theme_color: "#2f6f4e",
-      icons: []
+      icons: [
+        {
+          src: VOICE_CALL_ICON_DATA_URI,
+          sizes: "any",
+          type: "image/svg+xml",
+          purpose: "any"
+        }
+      ]
     },
     null,
     2
   )
 
 // 回傳單頁無外部 CDN 依賴的 PWA HTML：內含 Web Audio 16kHz 降採樣錄音（AudioWorklet + ScriptProcessor 備援）、
-// 24kHz 無縫排程播放、Barge-in 立即清佇列、Wake Lock 與自動重連待機。
+// 24kHz 無縫排程播放、Barge-in 立即清佇列、Wake Lock、一次性配對畫面與自動重連待機。
 export const renderVoiceCallHtml = (): string => `<!doctype html>
 <html lang="zh-Hant">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
   <meta name="referrer" content="no-referrer" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="小花田電話" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <title>小花田電話</title>
+  <link rel="icon" type="image/svg+xml" href="${VOICE_CALL_ICON_DATA_URI}" />
   <link rel="manifest" href="/call/manifest.webmanifest" />
   <style>
     :root {
@@ -59,10 +88,11 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
     }
     .shell {
       min-height: 100vh;
+      min-height: 100dvh;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
-      padding: 28px 20px 24px;
+      padding: max(28px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
       max-width: 720px;
       margin: 0 auto;
     }
@@ -202,6 +232,75 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       justify-content: center;
       gap: 12px;
     }
+    /* 防詐安心識別徽章與音訊提示條採高對比大字，讓長輩遠看就能安心分辨這是家人專屬安裝的電話。 */
+    .trust-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 10px 20px;
+      border-radius: 999px;
+      background: var(--green-light);
+      color: #164e2f;
+      border: 2px solid #86c89d;
+      font-size: clamp(18px, 3vw, 22px);
+      font-weight: 800;
+      line-height: 1.35;
+    }
+    .audio-hint-banner {
+      width: 100%;
+      padding: 14px 18px;
+      border-radius: 20px;
+      background: #fef3c7;
+      color: #78350f;
+      border: 2px solid #f59e0b;
+      font-size: clamp(18px, 2.8vw, 21px);
+      font-weight: 700;
+      line-height: 1.45;
+      cursor: pointer;
+    }
+    .audio-hint-banner.hidden { display: none; }
+    .setup-form {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      text-align: left;
+    }
+    .setup-field {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .setup-label {
+      font-size: 20px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .setup-input {
+      width: 100%;
+      padding: 16px 18px;
+      border-radius: 18px;
+      border: 2px solid #b8c2b9;
+      background: #ffffff;
+      color: var(--ink);
+      font-size: 20px;
+      line-height: 1.4;
+    }
+    .setup-input:focus {
+      outline: 4px solid #f59e0b;
+      outline-offset: 2px;
+      border-color: var(--green);
+    }
+    .setup-status {
+      margin: 0;
+      min-height: 28px;
+      font-size: 20px;
+      font-weight: 700;
+      line-height: 1.4;
+      color: var(--red);
+      text-align: center;
+    }
     /* 家人語音留言卡採暖橘高對比配色（與綠色通話鈕、紅色掛斷鈕明確區分），字體放大且不閃爍以免干擾長輩。 */
     .mailbox-card {
       display: none;
@@ -302,9 +401,29 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       <div class="pill audio-warn" id="audioUnlockBadge" role="button" tabindex="0">🔇 點一下開啟聲音</div>
     </div>
 
-    <section id="panelStandby" class="panel active">
+    <section id="panelSetup" class="panel">
+      <div class="avatar">🔑</div>
+      <h1 class="headline">家人首次設定小花田電話</h1>
+      <p class="subtext">只需貼上一次 <strong>/call?token=...</strong> 連結或輸入配對密碼；儲存後從 iPad 主畫面重開都會自動連線，不會再出現錯誤。</p>
+      <form id="setupForm" class="setup-form" novalidate>
+        <div class="setup-field">
+          <label class="setup-label" for="setupInput">配對連結或密碼</label>
+          <input id="setupInput" class="setup-input" type="password" placeholder="貼上完整 /call?token=... 連結，或輸入配對密碼" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        </div>
+        <div class="setup-field">
+          <label class="setup-label" for="setupHousehold">家庭編號（預設 1）</label>
+          <input id="setupHousehold" class="setup-input" type="number" min="1" step="1" value="1" inputmode="numeric" />
+        </div>
+        <p id="setupStatus" class="setup-status" role="status" aria-live="polite"></p>
+        <button id="btnSaveSetup" class="btn btn-primary" type="submit">儲存並連線</button>
+      </form>
+    </section>
+
+    <section id="panelStandby" class="panel">
+      <div class="trust-badge">🛡️ 家人專屬安裝・安全安心電話（不是詐騙）</div>
       <div class="avatar">🌼</div>
       <h1 class="headline">小花田待命中</h1>
+      <div id="audioHintBanner" class="audio-hint-banner" role="button" tabindex="0">🔇 點一下螢幕任意處或「測試鈴聲」，就能開啟來電響鈴聲音</div>
       <div id="mailboxCard" class="mailbox-card" role="region" aria-label="家人語音留言">
         <button id="btnPlayMailbox" class="btn btn-mailbox" type="button">
           <span id="mailboxTitle" class="btn-mailbox-title">家人留了一段語音給您 💌</span>
@@ -322,6 +441,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
     </section>
 
     <section id="panelRinging" class="panel">
+      <div class="trust-badge">🛡️ 家人設定的小花田・安心接聽</div>
       <div class="wave">📞</div>
       <h1 class="headline">小花田打電話來囉！</h1>
       <p id="ringReason" class="subtext">來跟您聊聊天</p>
@@ -330,6 +450,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
     </section>
 
     <section id="panelInCall" class="panel">
+      <div class="trust-badge">🛡️ 家人安心陪伴通話中</div>
       <div class="wave" id="callWave">🌼</div>
       <h1 class="headline" id="callStatusTitle">小花田正在說話…</h1>
       <div class="timer" id="callTimer">00:00</div>
@@ -355,18 +476,36 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       var params = new URLSearchParams(window.location.search);
       var tokenFromUrl = params.get("token");
       var hhFromUrl = params.get("household");
+      var token = "";
+      var household = "1";
+      try {
+        if (tokenFromUrl) {
+          localStorage.setItem("fob_voice_token", tokenFromUrl);
+          localStorage.setItem("fob_voice_household", hhFromUrl || "1");
+          token = tokenFromUrl;
+          household = hhFromUrl || "1";
+        } else {
+          token = localStorage.getItem("fob_voice_token") || "";
+          household = hhFromUrl || localStorage.getItem("fob_voice_household") || "1";
+        }
+      } catch (e) {
+        token = tokenFromUrl || "";
+        household = hhFromUrl || "1";
+      }
       if (tokenFromUrl) {
-        try { localStorage.setItem("fob_voice_token", tokenFromUrl); } catch (e) {}
+        // 存進 localStorage 後立刻清掉網址列的密碼，避免留在瀏覽紀錄或截圖畫面中。
+        try { window.history.replaceState(null, "", "/call"); } catch (e) {}
       }
-      if (hhFromUrl) {
-        try { localStorage.setItem("fob_voice_household", hhFromUrl); } catch (e) {}
-      }
-      var token = tokenFromUrl || (function () { try { return localStorage.getItem("fob_voice_token") || ""; } catch (e) { return ""; } })();
-      var household = hhFromUrl || (function () { try { return localStorage.getItem("fob_voice_household") || "1"; } catch (e) { return "1"; } })();
 
       var connDot = document.getElementById("connDot");
       var connText = document.getElementById("connText");
       var audioUnlockBadge = document.getElementById("audioUnlockBadge");
+      var audioHintBanner = document.getElementById("audioHintBanner");
+      var setupForm = document.getElementById("setupForm");
+      var setupInput = document.getElementById("setupInput");
+      var setupHousehold = document.getElementById("setupHousehold");
+      var setupStatus = document.getElementById("setupStatus");
+      var btnSaveSetup = document.getElementById("btnSaveSetup");
       var standbySubtext = document.getElementById("standbySubtext");
       var ringReasonEl = document.getElementById("ringReason");
       var callStatusTitle = document.getElementById("callStatusTitle");
@@ -376,6 +515,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       var DEFAULT_STANDBY_SUBTEXT = "平時放在客廳桌上看著就好，想聊天時隨時按下面綠色大按鈕。";
 
       var panels = {
+        setup: document.getElementById("panelSetup"),
         standby: document.getElementById("panelStandby"),
         ringing: document.getElementById("panelRinging"),
         inCall: document.getElementById("panelInCall"),
@@ -385,6 +525,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       var standbyWs = null;
       var standbyPingTimer = null;
       var standbyHeartbeatTimer = null;
+      var standbyReconnectTimer = null;
       var lastHeartbeatSentAt = 0;
       var HEARTBEAT_INTERVAL_MS = 300000;
       var HEARTBEAT_MIN_GAP_MS = 60000;
@@ -629,9 +770,14 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       }
 
       document.addEventListener("visibilitychange", function () {
-        if (document.visibilityState === "visible") {
+        if (document.visibilityState === "visible" && token) {
           requestWakeLock();
-          sendStandbyHeartbeat(standbyWs, false);
+          // iPad 休眠喚醒後 WebSocket 可能已靜默斷線，若已關閉或關閉中直接重連以免乾等 backoff。
+          if (!standbyWs || standbyWs.readyState > 1) {
+            connectStandby();
+          } else if (standbyWs.readyState === 1) {
+            sendStandbyHeartbeat(standbyWs, false);
+          }
         }
       });
 
@@ -639,6 +785,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         var unlocked = Boolean(audioCtx && audioCtx.state === "running");
         audioUnlockBadge.className = "pill " + (unlocked ? "audio-ok" : "audio-warn");
         audioUnlockBadge.textContent = unlocked ? "🔊 聲音已開啟" : "🔇 點一下開啟聲音";
+        audioHintBanner.classList.toggle("hidden", unlocked);
       }
 
       function ensureAudioContext() {
@@ -670,17 +817,15 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       }
 
       // 在瀏覽器允許的任意第一次觸碰螢幕時就順便解鎖聲音，避免長輩忘了先按測試鈕而來電無聲。
-      document.addEventListener(
-        "pointerdown",
-        function () {
-          ensureAudioContext().then(function () {
-            if (panels.ringing.classList.contains("active") && ringtoneTimer && activeRingControllers.length === 0) {
-              playPhoneRingCycle();
-            }
-          });
-        },
-        { passive: true }
-      );
+      function unlockAudioOnGesture() {
+        ensureAudioContext().then(function () {
+          if (panels.ringing.classList.contains("active") && ringtoneTimer && activeRingControllers.length === 0) {
+            playPhoneRingCycle();
+          }
+        });
+      }
+      document.addEventListener("pointerdown", unlockAudioOnGesture, { passive: true });
+      document.addEventListener("touchstart", unlockAudioOnGesture, { passive: true, once: true });
 
       function playPhoneRingCycle() {
         if (!audioCtx || audioCtx.state !== "running") return;
@@ -1056,6 +1201,11 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
       }
 
       function connectStandby() {
+        if (!token) return;
+        if (standbyReconnectTimer) {
+          clearTimeout(standbyReconnectTimer);
+          standbyReconnectTimer = null;
+        }
         if (standbyWs) {
           try { standbyWs.close(); } catch (e) {}
           standbyWs = null;
@@ -1112,10 +1262,11 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
           if (ws !== standbyWs) return;
           if (standbyPingTimer) { clearInterval(standbyPingTimer); standbyPingTimer = null; }
           if (standbyHeartbeatTimer) { clearInterval(standbyHeartbeatTimer); standbyHeartbeatTimer = null; }
+          if (!token) return;
           if (!callWs && !callStarting) setConnState("", "重新連線中…");
           var waitMs = standbyRetryDelay;
           standbyRetryDelay = Math.min(15000, standbyRetryDelay * 2);
-          setTimeout(connectStandby, waitMs);
+          standbyReconnectTimer = setTimeout(connectStandby, waitMs);
         };
       }
 
@@ -1258,6 +1409,132 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         showPanel("standby");
       });
 
+      function parseSetupInput(raw, fallbackHousehold) {
+        var text = String(raw || "").trim();
+        var hh = String(fallbackHousehold || "1").trim() || "1";
+        if (text.indexOf("token=") !== -1) {
+          var withoutHash = text.split("#")[0];
+          var queryIdx = withoutHash.indexOf("?");
+          var queryStr = queryIdx >= 0 ? withoutHash.slice(queryIdx + 1) : withoutHash;
+          var parsed = new URLSearchParams(queryStr);
+          var extractedToken = (parsed.get("token") || "").trim();
+          var extractedHh = (parsed.get("household") || "").trim();
+          return {
+            token: extractedToken,
+            household: extractedHh || hh
+          };
+        }
+        return { token: text, household: hh };
+      }
+
+      function clearSavedAuth() {
+        token = "";
+        try {
+          localStorage.removeItem("fob_voice_token");
+          localStorage.removeItem("fob_voice_household");
+        } catch (e) {}
+        if (standbyReconnectTimer) {
+          clearTimeout(standbyReconnectTimer);
+          standbyReconnectTimer = null;
+        }
+        if (standbyWs) {
+          var oldWs = standbyWs;
+          standbyWs = null;
+          try { oldWs.close(); } catch (e) {}
+        }
+      }
+
+      async function verifyAndSaveAuth(nextToken, nextHousehold) {
+        var cleanToken = String(nextToken || "").trim();
+        var hhNum = Number(nextHousehold);
+        var cleanHousehold = Number.isInteger(hhNum) && hhNum >= 1 ? String(hhNum) : "1";
+        if (!cleanToken) {
+          setupStatus.textContent = "請先貼上配對連結或輸入密碼喔。";
+          return;
+        }
+        btnSaveSetup.disabled = true;
+        setupStatus.textContent = "驗證中…";
+        try {
+          var res = await fetch("/call/auth", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: cleanToken, household: Number(cleanHousehold) })
+          });
+          if (res.ok) {
+            token = cleanToken;
+            household = cleanHousehold;
+            try {
+              localStorage.setItem("fob_voice_token", token);
+              localStorage.setItem("fob_voice_household", household);
+            } catch (e) {}
+            setupStatus.textContent = "";
+            setupInput.value = "";
+            ensureAudioContext().then(requestWakeLock);
+            showPanel("standby");
+            connectStandby();
+            return;
+          }
+          if (res.status === 401) {
+            setupStatus.textContent = "密碼不正確或家庭編號不符，請再確認一次。";
+            return;
+          }
+          setupStatus.textContent = "伺服器暫時無法驗證，請稍後再試一次。";
+        } catch (err) {
+          setupStatus.textContent = "網路暫時連不上，請確認 Wi-Fi 後再試一次。";
+        } finally {
+          btnSaveSetup.disabled = false;
+        }
+      }
+
+      async function bootstrapAuth() {
+        setupHousehold.value = household || "1";
+        if (!token) {
+          showPanel("setup");
+          setConnState("", "等待家人配對");
+          return;
+        }
+        showPanel("standby");
+        setConnState("", "驗證連線中…");
+        try {
+          var res = await fetch("/call/auth", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: token, household: Number(household) || 1 })
+          });
+          if (res.ok) {
+            connectStandby();
+            return;
+          }
+          if (res.status === 401) {
+            clearSavedAuth();
+            setupStatus.textContent = "配對密碼已更新或失效，請家人重新輸入連結或密碼。";
+            showPanel("setup");
+            setConnState("", "等待家人配對");
+            return;
+          }
+        } catch (err) {
+          // 暫時斷網或 5xx 時保留既有配對密碼，直接交給待機自動重連機制恢復。
+        }
+        connectStandby();
+      }
+
+      setupForm.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        var parsed = parseSetupInput(setupInput.value, setupHousehold.value);
+        setupHousehold.value = parsed.household;
+        verifyAndSaveAuth(parsed.token, parsed.household);
+      });
+
+      audioHintBanner.addEventListener("click", function () {
+        ensureAudioContext().then(requestWakeLock);
+      });
+      audioHintBanner.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          ensureAudioContext().then(requestWakeLock);
+        }
+      });
+
       document.getElementById("btnHangup").addEventListener("click", function () {
         cleanupCall(true);
       });
@@ -1266,7 +1543,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         showPanel("standby");
       });
 
-      connectStandby();
+      bootstrapAuth();
     })();
   </script>
 </body>
