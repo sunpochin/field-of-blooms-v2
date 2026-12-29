@@ -128,7 +128,8 @@ describe("dual-layer per-household settings (Option A + Option B) & isolation", 
       enableGatheringReminder: true,
       gatheringWeekdays: [3, 4],
       enabledWisdomTraditions: ["quran", "bible", "sutra"],
-      daytimeCheckInHours: [8, 13, 16, 19]
+      daytimeCheckInHours: [8, 13, 16, 19],
+      avoidTopics: []
     })
 
     const hh2 = await repo.getHouseholdSettings(asD1(fake), 2)
@@ -140,7 +141,8 @@ describe("dual-layer per-household settings (Option A + Option B) & isolation", 
       enableGatheringReminder: false,
       gatheringWeekdays: [],
       enabledWisdomTraditions: [],
-      daytimeCheckInHours: [13, 19]
+      daytimeCheckInHours: [13, 19],
+      avoidTopics: []
     })
   })
 
@@ -231,5 +233,210 @@ describe("dual-layer per-household settings (Option A + Option B) & isolation", 
 
     expect(await repo.getHouseholdFamilyFacts(asD1(fake), 1)).toBe("第 1 戶專屬家族記憶")
     expect(await repo.getHouseholdFamilyFacts(asD1(fake), 2)).toBeNull()
+  })
+
+  it("updateHouseholdSettings merges partial updates without wiping other fields and migrates config fallback", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 1 })
+    fake.addHousehold({ id: 2, settings_json: null })
+    await repo.setConfig(
+      asD1(fake),
+      "household_settings:2",
+      JSON.stringify({
+        caregiverName: "阿玲",
+        gatheringWeekdays: [2, 5],
+        avoidTopics: ["醫院開刀"]
+      })
+    )
+
+    const updated = await repo.updateHouseholdSettings(asD1(fake), 2, {
+      enableGatheringReminder: true
+    })
+
+    expect(fake.config.has("household_settings:2")).toBe(false)
+    expect(updated.caregiverName).toBe("阿玲")
+    expect(updated.gatheringWeekdays).toEqual([2, 5])
+    expect(updated.avoidTopics).toEqual(["醫院開刀"])
+    expect(updated.enableGatheringReminder).toBe(true)
+    // 確認第 1 戶完全不受第 2 戶局部更新影響
+    const hh1 = await repo.getHouseholdSettings(asD1(fake), 1)
+    expect(hh1.caregiverName).toBeUndefined()
+    expect(hh1.avoidTopics).toEqual([])
+  })
+
+  it("validates, deduplicates, sanitizes, and isolates household avoidTopics", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 1 })
+    fake.addHousehold({ id: 2 })
+
+    expect((await repo.addHouseholdAvoidTopic(asD1(fake), 2, "   \n  ")).status).toBe("empty")
+    expect(
+      (
+        await repo.addHouseholdAvoidTopic(
+          asD1(fake),
+          2,
+          "字".repeat(repo.MAX_AVOID_TOPIC_LENGTH + 1)
+        )
+      ).status
+    ).toBe("too_long")
+
+    const added = await repo.addHouseholdAvoidTopic(asD1(fake), 2, "  股票\n虧損\u0007  ")
+    expect(added).toEqual({
+      status: "added",
+      topic: "股票 虧損",
+      avoidTopics: ["股票 虧損"]
+    })
+    expect((await repo.addHouseholdAvoidTopic(asD1(fake), 2, "股票 虧損")).status).toBe("duplicate")
+
+    // 補滿到上限 MAX_AVOID_TOPICS 後，再新增必須被擋下
+    for (let i = 1; i < repo.MAX_AVOID_TOPICS; i++) {
+      expect((await repo.addHouseholdAvoidTopic(asD1(fake), 2, `主題${i}`)).status).toBe("added")
+    }
+    expect((await repo.addHouseholdAvoidTopic(asD1(fake), 2, "超額主題")).status).toBe(
+      "limit_reached"
+    )
+
+    // 嚴格租戶隔離：第 1 戶完全不受第 2 戶避開主題影響
+    expect((await repo.getHouseholdSettings(asD1(fake), 1)).avoidTopics).toEqual([])
+
+    expect((await repo.removeHouseholdAvoidTopic(asD1(fake), 2, "不存在")).status).toBe("not_found")
+    const removed = await repo.removeHouseholdAvoidTopic(asD1(fake), 2, "股票 虧損")
+    expect(removed.status).toBe("removed")
+    expect(removed.avoidTopics).not.toContain("股票 虧損")
+    expect(removed.avoidTopics).toHaveLength(repo.MAX_AVOID_TOPICS - 1)
+  })
+
+  it("sanitizes duplicate, empty, overlong, and excess avoidTopics when parsing stored JSON", async () => {
+    const fake = new FakeD1()
+    const rawTopics = [
+      "  賣房\n子 ",
+      "賣房 子",
+      "",
+      123,
+      "長".repeat(repo.MAX_AVOID_TOPIC_LENGTH + 5),
+      ...Array.from({ length: 25 }, (_, i) => `項目${i}`)
+    ]
+    fake.addHousehold({ id: 2, settings_json: JSON.stringify({ avoidTopics: rawTopics }) })
+
+    const hh2 = await repo.getHouseholdSettings(asD1(fake), 2)
+    expect(hh2.avoidTopics).toHaveLength(repo.MAX_AVOID_TOPICS)
+    expect(hh2.avoidTopics[0]).toBe("賣房 子")
+    expect(hh2.avoidTopics.filter((t) => t === "賣房 子")).toHaveLength(1)
+  })
+
+  it("retries household settings updates and avoid-topic additions under CAS contention", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 2, settings_json: JSON.stringify({ enableMealCheckIn: true }) })
+
+    // 攔截第一次條件 UPDATE，模擬另一個 Worker 搶先修改 settings_json。
+    let injectedRowConflict = false
+    const contendedRowDb = {
+      prepare(sql: string) {
+        const stmt = fake.prepare(sql)
+        return {
+          bind(...params: unknown[]) {
+            stmt.bind(...params)
+            return this
+          },
+          first: () => stmt.first(),
+          all: () => stmt.all(),
+          async run() {
+            if (!injectedRowConflict && sql.startsWith("UPDATE households SET settings_json")) {
+              injectedRowConflict = true
+              await repo.updateHouseholdSettings(asD1(fake), 2, { enableDuolingo: false })
+              await repo.addHouseholdAvoidTopic(asD1(fake), 2, "股市")
+            }
+            return stmt.run()
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const result = await repo.addHouseholdAvoidTopic(contendedRowDb, 2, "醫院")
+    expect(injectedRowConflict).toBe(true)
+    expect(result).toEqual({ status: "added", topic: "醫院", avoidTopics: ["股市", "醫院"] })
+    const saved = await repo.getHouseholdSettings(asD1(fake), 2)
+    expect(saved.enableDuolingo).toBe(false)
+    expect(saved.avoidTopics).toEqual(["股市", "醫院"])
+
+    // 列尚未建立（household 9）時走 config fallback，併發寫入仍須透過 CAS 重試保留兩筆資料。
+    let injectedConfigConflict = false
+    const contendedConfigDb = {
+      prepare(sql: string) {
+        const stmt = fake.prepare(sql)
+        return {
+          bind(...params: unknown[]) {
+            stmt.bind(...params)
+            return this
+          },
+          first: () => stmt.first(),
+          all: () => stmt.all(),
+          async run() {
+            if (!injectedConfigConflict && sql.startsWith("INSERT OR IGNORE INTO config")) {
+              injectedConfigConflict = true
+              await repo.addHouseholdAvoidTopic(asD1(fake), 9, "債務")
+            }
+            return stmt.run()
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const cfgResult = await repo.addHouseholdAvoidTopic(contendedConfigDb, 9, "房價")
+    expect(injectedConfigConflict).toBe(true)
+    expect(cfgResult).toEqual({ status: "added", topic: "房價", avoidTopics: ["債務", "房價"] })
+    expect(fake.config.has("household_settings:9")).toBe(true)
+  })
+
+  it("reads settings_json and config fallback in a single snapshot so concurrent migration cannot skip enabling wisdom", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 1, settings_json: null })
+    await repo.setConfig(
+      asD1(fake),
+      "household_settings:1",
+      JSON.stringify({ enabledWisdomTraditions: [] })
+    )
+
+    let snapshotReads = 0
+    let injectedMigration = false
+    const snapshotSpyDb = {
+      prepare(sql: string) {
+        const stmt = fake.prepare(sql)
+        return {
+          bind(...params: unknown[]) {
+            stmt.bind(...params)
+            return this
+          },
+          async first() {
+            if (sql.includes("AS config_value") && sql.includes("AS row_exists")) {
+              snapshotReads++
+            }
+            return stmt.first()
+          },
+          all: () => stmt.all(),
+          async run() {
+            // 模擬讀取快照後、條件 UPDATE 前，另一個請求先搬遷並清除 config fallback。
+            if (!injectedMigration && sql.startsWith("UPDATE households SET settings_json")) {
+              injectedMigration = true
+              await repo.updateHouseholdSettings(asD1(fake), 1, { enableDuolingo: false })
+            }
+            return stmt.run()
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const updated = await repo.updateHouseholdSettings(snapshotSpyDb, 1, (_raw, current) =>
+      current.enabledWisdomTraditions.length > 0
+        ? null
+        : { enabledWisdomTraditions: [...repo.ALL_WISDOM_TRADITIONS] }
+    )
+    expect(injectedMigration).toBe(true)
+    expect(snapshotReads).toBe(2)
+    expect(updated.enabledWisdomTraditions).toEqual(["quran", "bible", "sutra"])
+    expect(fake.config.has("household_settings:1")).toBe(false)
+    const persisted = await repo.getHouseholdSettings(asD1(fake), 1)
+    expect(persisted.enableDuolingo).toBe(false)
+    expect(persisted.enabledWisdomTraditions).toEqual(["quran", "bible", "sutra"])
   })
 })
