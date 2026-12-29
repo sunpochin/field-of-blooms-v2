@@ -13,16 +13,16 @@ LINE Messaging Webhook (/webhook/line)
   ├─> HMAC-SHA256 驗簽 + 綁定家庭群組（防跨群劫持）
   ├─> 身分解析 (D1 members → 預設家庭 env fallback)
   ├─> Admin 白名單指令 (狀態 / 設定與功能開關 / 避開主題 / 立即出題 / 跳過今天 / 暫停恢復 / 綁定此群組 / 出題時間 / 打電話 / 統計匯出)
-  ├─> 家人語音信箱 (1-on-1 私聊轉交長輩；群組內自然對話不回音)
+  ├─> 家人語音信箱 (1-on-1 私聊轉交長輩 + 同步推送 mailbox_voice 給同戶客廳平板；群組內自然對話不回音)
   └─> 長輩互動 (dailyFlow + stateMachine + sensitiveFilter + distress red-flag)
         ├─> Gemini Flash (聊天 / 逐字稿 / 佛道經典 / 日間關心) & OpenAI (經文備援)
         ├─> Gemini TTS (Leda 24kHz PCM → WAV → R2 公開網址)
         └─> LINE Reply (免費優先) → 過期自動退回原目標 Push
 
 Realtime Voice Call (/call, /call/ws)
-  ├─> /call 客廳平板響鈴 PWA（高對比大字體、Wake Lock、16kHz PCM 錄音、24kHz 排程播放與 Barge-in）
+  ├─> /call 客廳平板響鈴 PWA（高對比大字體、Wake Lock、家人語音留言大按鈕播放、16kHz PCM 錄音、24kHz 排程播放與 Barge-in）
   └─> VoiceCallRoom Durable Object (按 householdId 分房)
-        ├─> 待機連線：WebSocket Hibernation API ($0 記憶體駐留)，接收排程／LINE「打電話」響鈴
+        ├─> 待機連線：WebSocket Hibernation API ($0 記憶體駐留)，接收排程／LINE「打電話」響鈴與家人語音留言通知（mailbox_voice）
         └─> 通話中：雙向橋接 Gemini Multimodal Live API (BidiGenerateContent, Leda 原生語音)
               ├─> TTFA 延遲遙測（不記原文）＋ 3 分鐘／60 秒雙重熔斷保護
               └─> 即時轉錄偵測紅旗詞私訊照護者，並寫回 D1 chat_turns 短期記憶
@@ -148,6 +148,30 @@ Completed Phase 3 (final phase) of Plan 1 to deduplicate `src/` production modul
 ### 小朋友版
 
 這最後一步，我們幫小花田整理了「大腦裡重複抄寫的筆記本」！以前小花田講佛經、古蘭經、聖經，還有關心吃飯跟學英文時，每一篇都把「檢查額度、檢查安全字眼、準備備用暖心話」重新抄寫一遍，資料庫裡也留著早就升級完畢的舊備用通道。現在我們把它們整合成乾淨俐落的共用流程，一口氣少了快七百行重複程式碼，不但更好讀、更不容易改錯，而且陪伴長輩的每一項功能都跟原本一模一樣溫暖可靠！
+
+## 2026-12-29 — 家人語音留言板連動客廳平板
+
+### 設計決策
+
+1. **零 D1 Migration，複用 `VoiceCallRoom` Durable Object `ctx.storage`**：家人私訊語音上傳 R2 並完成 LINE 轉交後，以 best-effort 方式呼叫 `triggerHouseholdMailboxVoice(env, householdId, ...)` 送往 `household-${householdId}` 專屬 DO 的 `POST /internal/mailbox-voice`。DO 內存保留最新一則未讀留言（`pendingMailboxVoice`，TTL 7 天，避免平板休眠或重連後錯過留言），無須新增 D1 資料表。
+2. **嚴格跨戶隔離與稱謂去識別化**：
+   - DO 端驗證 `http:` / `https:` 網址、拒收非法 `householdId`，並在廣播與重連補推時雙重比對 socket attachment 的 `householdId`（偵測異常跨戶寫入回 `403`）。
+   - `sanitizeMailboxSenderLabel` 僅放行親屬／角色稱謂（例如「兒子」「女兒」「孫女」「家人」），LINE ID、Email、電話或非親屬任意字串一律退回「家人」，避免把個資留在常亮的客廳螢幕。
+   - `safeLog` 僅記錄送達台數或失敗事件代碼，絕不寫入 R2 音檔 URL 或個資標籤。
+3. **客廳平板零負擔播放體驗**：
+   - 待機畫面以高對比暖橘色卡片與超大按鈕顯示「{稱謂}留了一段語音給您 💌（點一下播放）」，並與綠色「主動打給小花田」及紅色「掛斷電話」明確區分。
+   - 採用原生 `Audio` 元素（`preload="none"`）直接播放 R2 `m4a` 檔，**排除** `fetch` + `decodeAudioData`，避免跨網域 CORS 限制與 iPadOS 解碼相容問題。
+   - 播放完畢或按「收起」會自動關閉提示卡並送出 `mailbox_voice_dismiss` 同步同戶其他平板；同時保留冷靜的「再聽剛剛的留言」小按鈕，避免長輩誤觸收起或沒聽清楚。來電或撥出通話會立即停止語音播放，確保音訊不重疊；播放失敗一律顯示清楚的繁體中文重試提示（絕不無聲失敗）。
+
+### 排除方案
+
+- **新增 D1 `mailbox_messages` 資料表**：目前需求僅需在客廳平板呈現最新未讀留言與最近一則重聽，複用 DO `ctx.storage` 與既有的 R2 90 天音檔可達成零 schema 變更、零遠端 migration 風險。
+- **使用 Web Audio `decodeAudioData`**：需要額外設定 R2 CORS 標頭且耗用記憶體，原生 `Audio` 更輕巧穩健。
+- **在平板推播失敗時中斷 LINE 轉交或誤報 LINE 失敗**：平板屬於加值連動通道，既有的 LINE 推播與告警必須完全不受影響。
+
+### 小朋友版
+
+以前家人傳語音給長輩時，長輩一定要打開 LINE 才聽得到。現在只要家人傳一段語音，客廳的平板也會自動亮出一張大大的暖橘色卡片，寫著「家人留了一段語音給您」；長輩輕輕點一下就能直接聽家人的聲音，聽完或按「收起」卡片就會安靜收起來，如果還想再聽一次，旁邊也有「再聽剛剛的留言」按鈕。而且每個家庭的平板都住在自己專屬的房間，絕對不會收到別家人的語音喔！
 
 ## 2026-12-26 — 即時雙向語音通話（Durable Objects + Gemini Live API + 平板響鈴 PWA）
 
