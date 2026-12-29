@@ -38,6 +38,7 @@ export interface FcmIncomingCallPayload {
 
 export interface FcmPushResult {
   sent: number
+  sentTokens: string[]
   invalidTokens: string[]
   failed: number
 }
@@ -221,7 +222,7 @@ export const sendFcmIncomingCallPush = async (
   deps: FcmPushDeps = {}
 ): Promise<FcmPushResult> => {
   if (!hasFcmConfig(env) || tokens.length === 0) {
-    return { sent: 0, invalidTokens: [], failed: 0 }
+    return { sent: 0, sentTokens: [], invalidTokens: [], failed: 0 }
   }
 
   const projectId = env.FCM_PROJECT_ID?.trim() ?? ""
@@ -231,6 +232,7 @@ export const sendFcmIncomingCallPush = async (
 
   let sent = 0
   let failed = 0
+  const sentTokens: string[] = []
   const invalidTokens: string[] = []
 
   await Promise.all(
@@ -246,6 +248,7 @@ export const sendFcmIncomingCallPush = async (
         })
         if (res.ok) {
           sent++
+          sentTokens.push(deviceToken)
           return
         }
         const errText = await res.text()
@@ -266,5 +269,5 @@ export const sendFcmIncomingCallPush = async (
     status: sent,
     detail: `invalid=${invalidTokens.length},failed=${failed}`
   })
-  return { sent, invalidTokens, failed }
+  return { sent, sentTokens, invalidTokens, failed }
 }

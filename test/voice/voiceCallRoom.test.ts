@@ -11,7 +11,9 @@ vi.mock("../../src/line/client", () => ({
 }))
 vi.mock("../../src/voice/fcmPush", () => ({
   hasFcmConfig: vi.fn().mockReturnValue(false),
-  sendFcmIncomingCallPush: vi.fn().mockResolvedValue({ sent: 0, invalidTokens: [], failed: 0 })
+  sendFcmIncomingCallPush: vi
+    .fn()
+    .mockResolvedValue({ sent: 0, sentTokens: [], invalidTokens: [], failed: 0 })
 }))
 
 const lineClient = await import("../../src/line/client")
@@ -952,6 +954,16 @@ describe("VoiceCallRoom Durable Object", () => {
     expect(standbyServer.parsedSent().some((m) => m.type === "call_declined")).toBe(false)
 
     // 相符 callId 應清除 pendingRing 並廣播 call_declined 停止平板響鈴。
+    const wrongHhRes = await room.fetch(
+      new Request("https://voice-room.internal/internal/decline", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ householdId: 2, callId })
+      })
+    )
+    expect(await wrongHhRes.json()).toEqual({ ok: true, ignored: true, callId })
+    expect(standbyServer.parsedSent().some((m) => m.type === "call_declined")).toBe(false)
+
     const declinedRes = await room.fetch(
       new Request("https://voice-room.internal/internal/decline", {
         method: "POST",
@@ -961,17 +973,36 @@ describe("VoiceCallRoom Durable Object", () => {
     )
     expect(await declinedRes.json()).toEqual({ ok: true, callId })
     expect(standbyServer.parsedSent().some((m) => m.type === "call_declined")).toBe(true)
+
+    // 已無進行中 pendingRing 時，遲到的 decline 應被忽略且不再重複廣播 call_declined。
+    const sentBefore = standbyServer.parsedSent().length
+    const lateRes = await room.fetch(
+      new Request("https://voice-room.internal/internal/decline", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ householdId: 1, callId })
+      })
+    )
+    expect(await lateRes.json()).toEqual({ ok: true, ignored: true, callId })
+    expect(standbyServer.parsedSent().length).toBe(sentBefore)
   })
 
-  it("fans out triggerHouseholdVoiceRing to Android FCM, prunes invalid tokens, and marks valid tokens pushed", async () => {
+  it("fans out triggerHouseholdVoiceRing to Android FCM, prunes invalid tokens, and marks only sentTokens pushed", async () => {
     const fake = new FakeD1()
     const validToken = "android_fcm_valid_token_12345678901234567890"
+    const failedToken = "android_fcm_failed_token_1234567890123456789"
     const staleToken = "android_fcm_stale_token_12345678901234567890"
     await repo.upsertPushDevice(fake as unknown as D1Database, {
       householdId: 1,
       platform: "android_fcm",
       deviceToken: validToken,
       deviceLabel: "Galaxy A55"
+    })
+    await repo.upsertPushDevice(fake as unknown as D1Database, {
+      householdId: 1,
+      platform: "android_fcm",
+      deviceToken: failedToken,
+      deviceLabel: "暫時失敗手機"
     })
     await repo.upsertPushDevice(fake as unknown as D1Database, {
       householdId: 1,
@@ -996,15 +1027,16 @@ describe("VoiceCallRoom Durable Object", () => {
     vi.mocked(fcmPush.hasFcmConfig).mockReturnValueOnce(true)
     vi.mocked(fcmPush.sendFcmIncomingCallPush).mockResolvedValueOnce({
       sent: 1,
+      sentTokens: [validToken],
       invalidTokens: [staleToken],
-      failed: 0
+      failed: 1
     })
 
     const res = await triggerHouseholdVoiceRing(envWithFcm, 1, { reason: "雙通道測試" })
     expect(res).toEqual({ delivered: 2, wsDelivered: 1, fcmSent: 1, callId: "dual-call-1" })
     expect(fcmPush.sendFcmIncomingCallPush).toHaveBeenCalledWith(
       envWithFcm,
-      expect.arrayContaining([validToken, staleToken]),
+      expect.arrayContaining([validToken, failedToken, staleToken]),
       { callId: "dual-call-1", householdId: 1, reason: "雙通道測試" }
     )
 
@@ -1013,9 +1045,9 @@ describe("VoiceCallRoom Durable Object", () => {
       1,
       "android_fcm"
     )
-    expect(remaining).toHaveLength(1)
-    expect(remaining[0]?.device_token).toBe(validToken)
-    expect(remaining[0]?.last_pushed_at).not.toBeNull()
+    expect(remaining).toHaveLength(2)
+    expect(remaining.find((d) => d.device_token === validToken)?.last_pushed_at).not.toBeNull()
+    expect(remaining.find((d) => d.device_token === failedToken)?.last_pushed_at).toBeNull()
 
     // 無 FCM secrets 時向下相容純平板 WebSocket。
     vi.mocked(fcmPush.hasFcmConfig).mockReturnValueOnce(false)

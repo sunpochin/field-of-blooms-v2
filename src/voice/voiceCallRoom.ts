@@ -517,11 +517,18 @@ export class VoiceCallRoom implements DurableObject {
       const requestedCallId = typeof rawCallId === "string" ? rawCallId.trim() : ""
 
       const freshRing = await this.loadFreshPendingRing()
-      // 若手機回報的 callId 與目前進行中的響鈴不一致，不可誤關另一通新來電。
-      if (requestedCallId && freshRing && requestedCallId !== freshRing.callId) {
+      const currentRing = this.pendingRing
+      // 防止遲到或逾時清理 await 期間的 TOCTOU 競態誤關新一通來電；同時核對 householdId 避免跨戶誤停鈴。
+      if (
+        !freshRing ||
+        !currentRing ||
+        currentRing.callId !== freshRing.callId ||
+        (requestedCallId && currentRing.callId !== requestedCallId) ||
+        (currentRing.householdId !== undefined && currentRing.householdId !== householdId)
+      ) {
         return jsonResponse({ ok: true, ignored: true, callId: requestedCallId })
       }
-      const callId = requestedCallId || freshRing?.callId || ""
+      const callId = currentRing.callId
       await this.savePendingRing(null)
       this.broadcastStandby({ type: "call_declined", callId }, householdId)
       return jsonResponse({ ok: true, callId })
@@ -1139,17 +1146,16 @@ export const triggerHouseholdVoiceRing = async (
         })
         fcmSent = fcmResult.sent
 
-        const invalidSet = new Set(fcmResult.invalidTokens)
-        if (invalidSet.size > 0) {
-          await Promise.all(
+        // 失效清理與成功標記彼此隔離：單筆 D1 刪除失敗不可中斷成功裝置的時間戳更新。
+        if (fcmResult.invalidTokens.length > 0) {
+          await Promise.allSettled(
             fcmResult.invalidTokens.map((invalidToken) =>
               repo.deletePushDevice(env.DB, householdId, invalidToken)
             )
           )
         }
-        const activeTokens = tokens.filter((token) => !invalidSet.has(token))
-        if (fcmSent > 0 && activeTokens.length > 0) {
-          await repo.markPushDevicePushed(env.DB, activeTokens)
+        if (fcmResult.sentTokens.length > 0) {
+          await repo.markPushDevicePushed(env.DB, householdId, fcmResult.sentTokens)
         }
       }
     } catch {
