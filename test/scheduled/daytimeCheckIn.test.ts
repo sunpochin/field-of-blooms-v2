@@ -21,12 +21,32 @@ vi.mock("../../src/domain/chat", () => ({
 vi.mock("../../src/domain/dailyFlow", () => ({
   pushToMom: vi.fn().mockResolvedValue([true, true])
 }))
+const mockWeatherContext = {
+  solarTerm: {
+    name: "冬至",
+    season: "冬",
+    isExactDay: true,
+    daysSince: 0,
+    daysUntilNext: 14,
+    nextName: "小寒",
+    label: "今天正好是冬至",
+    vibe: "冬至是一年裡夜最長的日子，屋裡亮著燈、暖暖的特別安心"
+  },
+  weather: null,
+  promptContext: "節氣與季節：今天正好是冬至（冬季）。",
+  openerPrefix: "今天正好是冬至，屋裡亮著燈、暖暖的特別安心。"
+}
+vi.mock("../../src/domain/weatherContext", () => ({
+  buildSeasonalOpenerContext: vi.fn().mockResolvedValue(mockWeatherContext)
+}))
 vi.mock("../../src/ops/alert", () => ({
   sendOpsAlert: vi.fn().mockResolvedValue(undefined)
 }))
 
 const { sendDaytimeCheckIn } = await import("../../src/scheduled/daytimeCheckIn")
 const dailyFlow = await import("../../src/domain/dailyFlow")
+const chat = await import("../../src/domain/chat")
+const weatherContext = await import("../../src/domain/weatherContext")
 const opsAlert = await import("../../src/ops/alert")
 
 const asD1 = (fake: FakeD1) => fake as unknown as D1Database
@@ -266,5 +286,68 @@ describe("sendDaytimeCheckIn", () => {
       envWithDo,
       1
     )
+  })
+
+  it("passes seasonal opener to duolingo/meal/walk and skips weather lookup for wisdom", async () => {
+    const fake = new FakeD1()
+    await repo.setLineGroupId(asD1(fake), "GROUP_1")
+
+    // duolingo
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13)
+    expect(weatherContext.buildSeasonalOpenerContext).toHaveBeenCalledTimes(1)
+    expect(chat.generateDuolingoCheckIn).toHaveBeenLastCalledWith(
+      baseEnv,
+      asD1(fake),
+      1,
+      mockWeatherContext
+    )
+
+    // wisdom：不應呼叫天氣／節氣查詢
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 16)
+    expect(weatherContext.buildSeasonalOpenerContext).toHaveBeenCalledTimes(1)
+
+    // meal
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 19)
+    expect(weatherContext.buildSeasonalOpenerContext).toHaveBeenCalledTimes(2)
+    expect(chat.generateMealCheckIn).toHaveBeenLastCalledWith(
+      baseEnv,
+      asD1(fake),
+      19,
+      1,
+      mockWeatherContext
+    )
+
+    // walk（同時把純氛圍開場提示帶進語音響鈴 greetingPrompt）
+    const ringFetch = vi.fn().mockResolvedValueOnce(new Response("ok"))
+    const envWithDo = {
+      ...baseEnv,
+      VOICE_CALL_ROOM: {
+        idFromName: vi.fn((n: string) => n as unknown as DurableObjectId),
+        get: vi.fn(() => ({ fetch: ringFetch }))
+      } as unknown as DurableObjectNamespace
+    }
+    await sendDaytimeCheckIn(envWithDo, asD1(fake), 1, 8)
+    expect(weatherContext.buildSeasonalOpenerContext).toHaveBeenCalledTimes(3)
+    expect(chat.generateWalkCheckIn).toHaveBeenLastCalledWith(
+      envWithDo,
+      asD1(fake),
+      1,
+      mockWeatherContext
+    )
+    const ringInit = ringFetch.mock.calls[0]![1]
+    expect(String(ringInit?.body)).toContain("冬至")
+    expect(String(ringInit?.body)).toContain("不可用來催促或提醒做事")
+  })
+
+  it("still sends daytime check-in normally if weather lookup unexpectedly throws", async () => {
+    const fake = new FakeD1()
+    await repo.setLineGroupId(asD1(fake), "GROUP_1")
+    vi.mocked(weatherContext.buildSeasonalOpenerContext).mockRejectedValueOnce(new Error("boom"))
+
+    await expect(
+      sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13, "2026-12-22T13:00")
+    ).resolves.toBeUndefined()
+    expect(chat.generateDuolingoCheckIn).toHaveBeenLastCalledWith(baseEnv, asD1(fake), 1, null)
+    expect(dailyFlow.pushToMom).toHaveBeenCalledOnce()
   })
 })

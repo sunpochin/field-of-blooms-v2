@@ -18,6 +18,7 @@ import {
 } from "../domain/chat"
 import { pushToMom } from "../domain/dailyFlow"
 import { currentHourTaipei } from "../domain/time"
+import { buildSeasonalOpenerContext, type SeasonalOpenerContext } from "../domain/weatherContext"
 import { safeLog } from "../privacy/logGuard"
 import { triggerHouseholdVoiceRing } from "../voice/voiceCallRoom"
 
@@ -65,13 +66,24 @@ export const pickNextWisdomTradition = (
   enabledTraditions: readonly WisdomTradition[] = WISDOM_TRADITIONS
 ): WisdomTradition | null => pickNextFromCycle(enabledTraditions, lastTradition)
 
+// 靜默取得台灣天氣與節氣開場；雙重攔截任何意外例外，絕不因天氣輔助資訊阻擋或失敗排程推播。
+const loadSeasonalOpenerSafely = async (now: Date): Promise<SeasonalOpenerContext | null> => {
+  try {
+    return await buildSeasonalOpenerContext({ now })
+  } catch {
+    safeLog({ type: "weather_context_unexpected_error" })
+    return null
+  }
+}
+
 // 主動推送只針對已綁定的家庭群組發送；未綁定、暫停或全停用時靜默跳過，絕不退回個人私聊。
 export const sendDaytimeCheckIn = async (
   env: Env,
   db: D1Database,
   householdId = repo.DEFAULT_HOUSEHOLD_ID,
   hour = currentHourTaipei(),
-  slotKey?: string
+  slotKey?: string,
+  now: Date = new Date()
 ): Promise<void> => {
   if (await repo.isPaused(db, householdId)) return
   if (!(await repo.getLineGroupId(db, householdId))) return
@@ -83,12 +95,16 @@ export const sendDaytimeCheckIn = async (
     return
   }
 
-  let postSendState: {
-    message: string
-    detail: string
-    reminderType: DaytimeReminderType
-    tradition: WisdomTradition | null
-  } | null = null
+  // 以物件容器承接閉包內的發送結果，避免 TypeScript 將 let 變數的可空欄位錯誤窄化為 never。
+  const state: {
+    sent: {
+      message: string
+      detail: string
+      reminderType: DaytimeReminderType
+      tradition: WisdomTradition | null
+      weather: SeasonalOpenerContext | null
+    } | null
+  } = { sent: null }
 
   const ran = await repo.runWithClaimedSlot(
     db,
@@ -104,10 +120,12 @@ export const sendDaytimeCheckIn = async (
 
       let detail: string = reminderType
       let tradition: WisdomTradition | null = null
+      let weather: SeasonalOpenerContext | null = null
       let message: string
 
       if (reminderType === "duolingo") {
-        message = await generateDuolingoCheckIn(env, db, householdId)
+        weather = await loadSeasonalOpenerSafely(now)
+        message = await generateDuolingoCheckIn(env, db, householdId, weather)
       } else if (reminderType === "wisdom") {
         tradition = pickNextWisdomTradition(
           await repo.getLastWisdomTradition(db, householdId),
@@ -117,6 +135,7 @@ export const sendDaytimeCheckIn = async (
           safeLog({ type: "daytime_checkin_skipped_disabled", detail: String(householdId) })
           return
         }
+        // 經文陪伴刻意不混入天氣開場，保留固定經文引用格式與既有字數預算。
         message =
           tradition === "quran"
             ? await generateQuranReply(env, db, pickRandomQuranVerse(), householdId)
@@ -125,9 +144,11 @@ export const sendDaytimeCheckIn = async (
               : await generateSutraReply(env, db, pickRandomSutra(), householdId)
         detail = `wisdom:${tradition}`
       } else if (reminderType === "walk") {
-        message = await generateWalkCheckIn(env, db, householdId)
+        weather = await loadSeasonalOpenerSafely(now)
+        message = await generateWalkCheckIn(env, db, householdId, weather)
       } else {
-        message = await generateMealCheckIn(env, db, hour, householdId)
+        weather = await loadSeasonalOpenerSafely(now)
+        message = await generateMealCheckIn(env, db, hour, householdId, weather)
       }
 
       const results = await pushToMom(env, db, message, true, undefined, householdId)
@@ -136,12 +157,12 @@ export const sendDaytimeCheckIn = async (
         safeLog({ type: "daytime_checkin_push_failed", detail })
         throw new Error(`daytimeCheckIn push failed: ${detail}`)
       }
-      postSendState = { message, detail, reminderType, tradition }
+      state.sent = { message, detail, reminderType, tradition, weather }
     }
   )
 
-  if (!ran || !postSendState) return
-  const { message, detail, reminderType, tradition } = postSendState
+  if (!ran || !state.sent) return
+  const { message, detail, reminderType, tradition, weather } = state.sent
 
   // 已成功送到 LINE 後才寫入輪替游標與記憶；寫庫偶發失敗只記 log，不重送避免洗版。
   try {
@@ -153,12 +174,14 @@ export const sendDaytimeCheckIn = async (
   }
 
   if (reminderType === "walk" && env.VOICE_CALL_ROOM) {
+    const weatherGreetingHint = weather?.promptContext
+      ? `今天的台灣天氣與節氣氛圍（僅作為輕鬆溫暖的陪伴開場話題，不可用來催促或提醒做事）：${weather.openerPrefix}`
+      : ""
     // 大廳散步關心推播後順便喚醒客廳平板響鈴；未送達或異常時發送告警，但絕不影響已送出的 LINE 推播。
     try {
       const ringResult = await triggerHouseholdVoiceRing(env, householdId, {
         reason: "每日大廳散步與關心來電",
-        greetingPrompt:
-          "請以小花田的身分用溫暖親切的口語打招呼，提醒她不管天氣如何都可以穿好外套去樓下大廳走 10～15 分鐘再決定要不要出社區大門，並只問一個具體的是非題關心今天膝蓋或昨晚睡眠。"
+        greetingPrompt: `請以小花田的身分用溫暖親切的口語打招呼，提醒她不管天氣如何都可以穿好外套去樓下大廳走 10～15 分鐘再決定要不要出社區大門，並只問一個具體的是非題關心今天膝蓋或昨晚睡眠。${weatherGreetingHint}`
       })
       if (!ringResult) {
         safeLog({ type: "walk_voice_ring_failed", detail: String(householdId) })

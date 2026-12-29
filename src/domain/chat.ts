@@ -28,6 +28,7 @@ import { isReplySafe, SCRIPTURE_MAX_REPLY_LENGTH } from "../privacy/sensitiveFil
 import { safeLog } from "../privacy/logGuard"
 import { pickRandomQuranVerse, type QuranVerse } from "./quranVerses"
 import { pickRandomBibleVerse, type BibleVerse } from "./bibleVerses"
+import type { SeasonalOpenerContext } from "./weatherContext"
 
 export { pickRandomQuranVerse, type QuranVerse, pickRandomBibleVerse, type BibleVerse }
 
@@ -351,19 +352,27 @@ const pickDuolingoFallback = ({ caregiverName, hasCaregiver }: PersonaCtx): stri
         ]
   )
 
+// 只在呼叫端提供節氣／天氣開場短句時前綴於保底文案，維持未傳參數時既有回傳與測試不變。
+const prependWeatherOpener = (text: string, weather?: SeasonalOpenerContext | null): string => {
+  const prefix = weather?.openerPrefix.trim()
+  return prefix ? `${prefix}${text}` : text
+}
+
 export const generateDuolingoCheckIn = (
   env: Env,
   db: D1Database,
-  householdId = repo.DEFAULT_HOUSEHOLD_ID
+  householdId = repo.DEFAULT_HOUSEHOLD_ID,
+  weather?: SeasonalOpenerContext | null
 ) =>
   runGuardedReply(env, db, householdId, {
     prefix: "duolingo_checkin",
-    fallback: pickDuolingoFallback,
+    fallback: (p) => prependWeatherOpener(pickDuolingoFallback(p), weather),
     buildPrompt: (facts, p) =>
       buildDuolingoCheckInPrompt(
         pickRandom(buildDuolingoHooks(p.caregiverName, p.hasCaregiver)),
         facts,
-        p.options
+        p.options,
+        weather?.promptContext
       )
   })
 
@@ -429,13 +438,20 @@ export const generateMealCheckIn = (
   env: Env,
   db: D1Database,
   hour: number,
-  householdId = repo.DEFAULT_HOUSEHOLD_ID
+  householdId = repo.DEFAULT_HOUSEHOLD_ID,
+  weather?: SeasonalOpenerContext | null
 ) =>
   runGuardedReply(env, db, householdId, {
     prefix: "meal_checkin",
-    fallback: (p) => mealFallback(hour, p),
+    fallback: (p) => prependWeatherOpener(mealFallback(hour, p), weather),
     buildPrompt: (facts, p) =>
-      buildMealCheckInPrompt(mealTimeHint(hour), pickRandom(MEAL_TONE_HINTS), facts, p.options)
+      buildMealCheckInPrompt(
+        mealTimeHint(hour),
+        pickRandom(MEAL_TONE_HINTS),
+        facts,
+        p.options,
+        weather?.promptContext
+      )
   })
 
 // 以具體是非題／二選一取代「有沒有不舒服？」並鼓勵先到樓下 lobby 再決定是否出社區大門，
@@ -469,15 +485,17 @@ const pickWalkFallback = ({ caregiverName, hasCaregiver }: PersonaCtx): string =
 export const generateWalkCheckIn = (
   env: Env,
   db: D1Database,
-  householdId = repo.DEFAULT_HOUSEHOLD_ID
+  householdId = repo.DEFAULT_HOUSEHOLD_ID,
+  weather?: SeasonalOpenerContext | null
 ) =>
   runGuardedReply(env, db, householdId, {
     prefix: "walk_checkin",
-    fallback: pickWalkFallback,
+    fallback: (p) => prependWeatherOpener(pickWalkFallback(p), weather),
     buildPrompt: (facts, p) =>
       buildWalkCheckInPrompt(
         pickRandom(buildWalkHooks(p.caregiverName, p.hasCaregiver)),
         facts,
-        p.options
+        p.options,
+        weather?.promptContext
       )
   })
