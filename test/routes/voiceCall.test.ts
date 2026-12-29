@@ -327,10 +327,13 @@ describe("voiceCallRoute", () => {
   })
 
   it("validates token and callId on /call/decline and forwards to Durable Object", async () => {
-    const fetchSpy = vi.fn(async () => new Response("Not Found", { status: 404 }))
+    const fetchSpy = vi.fn(
+      async (_url: string, _init?: RequestInit) => new Response("Not Found", { status: 404 })
+    )
+    const idFromNameSpy = vi.fn((name: string) => name as unknown as DurableObjectId)
     const env = makeEnv({
       VOICE_CALL_ROOM: {
-        idFromName: vi.fn((name: string) => name as unknown as DurableObjectId),
+        idFromName: idFromNameSpy,
         get: vi.fn(() => ({ fetch: fetchSpy }))
       } as unknown as DurableObjectNamespace
     })
@@ -345,6 +348,20 @@ describe("voiceCallRoute", () => {
       env
     )
     expect(badToken.status).toBe(401)
+
+    const nonScalarHh = await voiceCallRoute.request(
+      "/call/decline",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tablet-secret"
+        },
+        body: JSON.stringify({ householdId: { toString: null }, callId: "call-1" })
+      },
+      env
+    )
+    expect(nonScalarHh.status).toBe(401)
 
     const missingCallId = await voiceCallRoute.request(
       "/call/decline",
@@ -374,6 +391,14 @@ describe("voiceCallRoute", () => {
     )
     expect(okRes.status).toBe(200)
     expect(await okRes.json()).toEqual({ ok: true, callId: "call-123" })
+    expect(idFromNameSpy).toHaveBeenCalledWith("household-1")
     expect(fetchSpy).toHaveBeenCalledTimes(1)
+    const [forwardUrl, forwardInit] = fetchSpy.mock.calls[0]!
+    expect(forwardUrl).toBe("https://voice-room.internal/internal/decline")
+    expect(forwardInit?.method).toBe("POST")
+    expect(JSON.parse(String(forwardInit?.body ?? "{}"))).toEqual({
+      householdId: 1,
+      callId: "call-123"
+    })
   })
 })

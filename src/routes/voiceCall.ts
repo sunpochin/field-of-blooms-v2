@@ -20,6 +20,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 const parseHouseholdId = (raw: unknown): number => {
   if (raw === undefined || raw === null || raw === "") return repo.DEFAULT_HOUSEHOLD_ID
+  // 僅接受純量 number/string，避免 {"householdId":{"toString":null}} 在 Number(raw) 時拋出 TypeError。
+  if (typeof raw !== "number" && typeof raw !== "string") return 0
   const n = typeof raw === "number" ? raw : Number(raw)
   return Number.isInteger(n) && n >= 1 ? n : 0
 }
