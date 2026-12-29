@@ -312,35 +312,69 @@ describe("handleAdminCommand", () => {
     await repo.setHouseholdSettings(asD1(fake), 1, {
       avoidTopics: ["股市", "醫院"]
     })
-    const groupOpts = { householdId: 1, canAdmin: true, lineGroupId: "GROUP_1" }
-
-    const groupSettings = await handleAdminCommand(
-      baseEnv,
-      asD1(fake),
-      "line",
-      "SON_LINE",
-      "設定",
-      groupOpts
-    )
-    expect(groupSettings).toContain("已設定 2 項")
-    expect(groupSettings).toContain("請私訊小花田")
-    expect(groupSettings).not.toContain("股市")
-    expect(groupSettings).not.toContain("醫院")
-
-    for (const cmd of ["避開主題", "新增避開 房價", "移除避開 股市"]) {
-      const reply = await handleAdminCommand(
+    for (const sharedOpts of [
+      { householdId: 1, canAdmin: true, lineGroupId: "GROUP_1" },
+      { householdId: 1, canAdmin: true, lineRoomId: "ROOM_1" }
+    ]) {
+      const sharedSettings = await handleAdminCommand(
         baseEnv,
         asD1(fake),
         "line",
         "SON_LINE",
-        cmd,
-        groupOpts
+        "設定",
+        sharedOpts
       )
-      expect(reply).toContain("1 對 1 私訊")
-      expect(reply).not.toContain("股市")
-      expect(reply).not.toContain("房價")
+      expect(sharedSettings).toContain("已設定 2 項")
+      expect(sharedSettings).toContain("請私訊小花田")
+      expect(sharedSettings).not.toContain("股市")
+      expect(sharedSettings).not.toContain("醫院")
+
+      for (const cmd of ["避開主題", "新增避開 房價", "移除避開 股市"]) {
+        const reply = await handleAdminCommand(
+          baseEnv,
+          asD1(fake),
+          "line",
+          "SON_LINE",
+          cmd,
+          sharedOpts
+        )
+        expect(reply).toContain("1 對 1 私訊")
+        expect(reply).not.toContain("股市")
+        expect(reply).not.toContain("房價")
+      }
     }
     expect((await repo.getHouseholdSettings(asD1(fake), 1)).avoidTopics).toEqual(["股市", "醫院"])
+  })
+
+  it("preserves both concurrent wisdom tradition removals via CAS retry", async () => {
+    let injectedConflict = false
+    const contendedDb = {
+      prepare(sql: string) {
+        const stmt = fake.prepare(sql)
+        return {
+          bind(...params: unknown[]) {
+            stmt.bind(...params)
+            return this
+          },
+          first: () => stmt.first(),
+          all: () => stmt.all(),
+          async run() {
+            if (!injectedConflict && sql.startsWith("UPDATE households SET settings_json")) {
+              injectedConflict = true
+              await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "關閉 聖經")
+            }
+            return stmt.run()
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const reply = await handleAdminCommand(baseEnv, contendedDb, "line", "SON_LINE", "關閉 古蘭經")
+    expect(injectedConflict).toBe(true)
+    expect(reply).toContain("目前經文：經典")
+    expect((await repo.getHouseholdSettings(asD1(fake), 1)).enabledWisdomTraditions).toEqual([
+      "sutra"
+    ])
   })
 
   it("立即出題 pushes the question silently (empty reply, no bureaucratic ack)", async () => {

@@ -26,6 +26,7 @@ export interface ParsedTextEvent {
   replyToken?: string
   userId?: string
   groupId?: string
+  roomId?: string
   text: string
 }
 
@@ -33,6 +34,7 @@ export interface ParsedAudioEvent {
   replyToken?: string
   userId?: string
   groupId?: string
+  roomId?: string
   messageId: string
   durationMs?: number
 }
@@ -41,5 +43,6 @@ export interface ParsedOtherEvent {
   replyToken?: string
   userId?: string
   groupId?: string
+  roomId?: string
   messageType: "sticker" | "image"
 }

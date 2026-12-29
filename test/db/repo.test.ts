@@ -323,4 +323,68 @@ describe("dual-layer per-household settings (Option A + Option B) & isolation", 
     expect(hh2.avoidTopics[0]).toBe("賣房 子")
     expect(hh2.avoidTopics.filter((t) => t === "賣房 子")).toHaveLength(1)
   })
+
+  it("retries household settings updates and avoid-topic additions under CAS contention", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 2, settings_json: JSON.stringify({ enableMealCheckIn: true }) })
+
+    // 攔截第一次條件 UPDATE，模擬另一個 Worker 搶先修改 settings_json。
+    let injectedRowConflict = false
+    const contendedRowDb = {
+      prepare(sql: string) {
+        const stmt = fake.prepare(sql)
+        return {
+          bind(...params: unknown[]) {
+            stmt.bind(...params)
+            return this
+          },
+          first: () => stmt.first(),
+          all: () => stmt.all(),
+          async run() {
+            if (!injectedRowConflict && sql.startsWith("UPDATE households SET settings_json")) {
+              injectedRowConflict = true
+              await repo.updateHouseholdSettings(asD1(fake), 2, { enableDuolingo: false })
+              await repo.addHouseholdAvoidTopic(asD1(fake), 2, "股市")
+            }
+            return stmt.run()
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const result = await repo.addHouseholdAvoidTopic(contendedRowDb, 2, "醫院")
+    expect(injectedRowConflict).toBe(true)
+    expect(result).toEqual({ status: "added", topic: "醫院", avoidTopics: ["股市", "醫院"] })
+    const saved = await repo.getHouseholdSettings(asD1(fake), 2)
+    expect(saved.enableDuolingo).toBe(false)
+    expect(saved.avoidTopics).toEqual(["股市", "醫院"])
+
+    // 列尚未建立（household 9）時走 config fallback，併發寫入仍須透過 CAS 重試保留兩筆資料。
+    let injectedConfigConflict = false
+    const contendedConfigDb = {
+      prepare(sql: string) {
+        const stmt = fake.prepare(sql)
+        return {
+          bind(...params: unknown[]) {
+            stmt.bind(...params)
+            return this
+          },
+          first: () => stmt.first(),
+          all: () => stmt.all(),
+          async run() {
+            if (!injectedConfigConflict && sql.startsWith("INSERT OR IGNORE INTO config")) {
+              injectedConfigConflict = true
+              await repo.addHouseholdAvoidTopic(asD1(fake), 9, "債務")
+            }
+            return stmt.run()
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const cfgResult = await repo.addHouseholdAvoidTopic(contendedConfigDb, 9, "房價")
+    expect(injectedConfigConflict).toBe(true)
+    expect(cfgResult).toEqual({ status: "added", topic: "房價", avoidTopics: ["債務", "房價"] })
+    expect(fake.config.has("household_settings:9")).toBe(true)
+  })
 })

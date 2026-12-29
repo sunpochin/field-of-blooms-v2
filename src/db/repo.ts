@@ -376,18 +376,90 @@ export const setHouseholdSettings = async (
   await setConfig(db, configKey, serialized)
 }
 
+const MAX_SETTINGS_CAS_ATTEMPTS = 5
+
+export type HouseholdSettingsUpdater = (
+  currentRaw: HouseholdSettings,
+  currentResolved: ResolvedHouseholdSettings
+) => HouseholdSettings | null
+
+type SettingsMutationOutcome<T> =
+  { changed: false; result: T } | { changed: true; next: HouseholdSettings; result: T }
+
+// 使用樂觀鎖（CAS）與有限重試保護分戶設定異動，防止多個 Worker 實例併發寫入時互相覆蓋。
+// 既有 household 列會條件寫入 settings_json 並清除舊 config key；列尚未建立時則條件寫入 config fallback。
+const mutateHouseholdSettings = async <T>(
+  db: D1Database,
+  householdId: number,
+  updater: (
+    currentRaw: HouseholdSettings,
+    currentResolved: ResolvedHouseholdSettings
+  ) => SettingsMutationOutcome<T>
+): Promise<T> => {
+  const configKey = hk("household_settings", householdId)
+  for (let attempt = 0; attempt < MAX_SETTINGS_CAS_ATTEMPTS; attempt++) {
+    const row = await selectHousehold<{ settings_json: string | null }>(
+      db,
+      "settings_json",
+      householdId
+    )
+    const hasRowSettings = Boolean(row?.settings_json?.trim())
+    const configRaw = hasRowSettings ? null : await getConfig(db, configKey)
+    const currentRaw = parseHouseholdSettings(hasRowSettings ? row!.settings_json : configRaw)
+    const currentResolved = resolveHouseholdSettings(householdId, currentRaw)
+    const outcome = updater(currentRaw, currentResolved)
+    if (!outcome.changed) return outcome.result
+
+    const serialized = JSON.stringify(sanitizeHouseholdSettingsObject(outcome.next))
+    if (row !== null) {
+      // SQLite `IS ?` 可同時正確比對 NULL 與字串值，確保讀取後未被其他請求修改。
+      const res = await db
+        .prepare("UPDATE households SET settings_json = ? WHERE id = ? AND settings_json IS ?")
+        .bind(serialized, householdId, row.settings_json)
+        .run()
+      if ((res.meta?.changes ?? 0) > 0) {
+        await db.prepare("DELETE FROM config WHERE key = ?").bind(configKey).run()
+        return outcome.result
+      }
+      continue
+    }
+
+    const res =
+      configRaw === null
+        ? await db
+            .prepare("INSERT OR IGNORE INTO config (key, value) VALUES (?, ?)")
+            .bind(configKey, serialized)
+            .run()
+        : await db
+            .prepare("UPDATE config SET value = ? WHERE key = ? AND value = ?")
+            .bind(serialized, configKey, configRaw)
+            .run()
+    if ((res.meta?.changes ?? 0) > 0) return outcome.result
+  }
+  throw new Error(`Concurrent conflict updating household settings for household ${householdId}`)
+}
+
 // 局部更新只合併「原始已儲存」設定而非展開預設值，避免誤把 env/預設欄位固化寫進 settings_json。
+// 呼叫端可傳入函式以便在 CAS 重試時依據最新狀態重算（例如經文清單增減）。
 export const updateHouseholdSettings = async (
   db: D1Database,
   householdId: number,
-  patch: HouseholdSettings
-): Promise<ResolvedHouseholdSettings> => {
-  const current = await readRawHouseholdSettings(db, householdId)
-  const sanitizedPatch = sanitizeHouseholdSettingsObject(patch)
-  const merged: HouseholdSettings = { ...current, ...sanitizedPatch }
-  await setHouseholdSettings(db, householdId, merged)
-  return resolveHouseholdSettings(householdId, merged)
-}
+  patchOrUpdater: HouseholdSettings | HouseholdSettingsUpdater
+): Promise<ResolvedHouseholdSettings> =>
+  mutateHouseholdSettings(db, householdId, (currentRaw, currentResolved) => {
+    const patch =
+      typeof patchOrUpdater === "function"
+        ? patchOrUpdater(currentRaw, currentResolved)
+        : patchOrUpdater
+    if (patch === null) return { changed: false, result: currentResolved }
+    const sanitizedPatch = sanitizeHouseholdSettingsObject(patch)
+    const merged: HouseholdSettings = { ...currentRaw, ...sanitizedPatch }
+    return {
+      changed: true,
+      next: merged,
+      result: resolveHouseholdSettings(householdId, merged)
+    }
+  })
 
 export const addHouseholdAvoidTopic = async (
   db: D1Database,
@@ -395,21 +467,29 @@ export const addHouseholdAvoidTopic = async (
   rawTopic: string
 ): Promise<AddAvoidTopicResult> => {
   const topic = normalizeAvoidTopic(rawTopic)
-  const current = await readRawHouseholdSettings(db, householdId)
-  const currentTopics = current.avoidTopics ?? []
-  if (!topic) return { status: "empty", topic, avoidTopics: currentTopics }
-  if ([...topic].length > MAX_AVOID_TOPIC_LENGTH) {
-    return { status: "too_long", topic, avoidTopics: currentTopics }
-  }
-  if (currentTopics.includes(topic)) {
-    return { status: "duplicate", topic, avoidTopics: currentTopics }
-  }
-  if (currentTopics.length >= MAX_AVOID_TOPICS) {
-    return { status: "limit_reached", topic, avoidTopics: currentTopics }
-  }
-  const nextTopics = [...currentTopics, topic]
-  await setHouseholdSettings(db, householdId, { ...current, avoidTopics: nextTopics })
-  return { status: "added", topic, avoidTopics: nextTopics }
+  return mutateHouseholdSettings<AddAvoidTopicResult>(db, householdId, (current) => {
+    const currentTopics = current.avoidTopics ?? []
+    if (!topic)
+      return { changed: false, result: { status: "empty", topic, avoidTopics: currentTopics } }
+    if ([...topic].length > MAX_AVOID_TOPIC_LENGTH) {
+      return { changed: false, result: { status: "too_long", topic, avoidTopics: currentTopics } }
+    }
+    if (currentTopics.includes(topic)) {
+      return { changed: false, result: { status: "duplicate", topic, avoidTopics: currentTopics } }
+    }
+    if (currentTopics.length >= MAX_AVOID_TOPICS) {
+      return {
+        changed: false,
+        result: { status: "limit_reached", topic, avoidTopics: currentTopics }
+      }
+    }
+    const nextTopics = [...currentTopics, topic]
+    return {
+      changed: true,
+      next: { ...current, avoidTopics: nextTopics },
+      result: { status: "added", topic, avoidTopics: nextTopics }
+    }
+  })
 }
 
 export const removeHouseholdAvoidTopic = async (
@@ -418,15 +498,20 @@ export const removeHouseholdAvoidTopic = async (
   rawTopic: string
 ): Promise<RemoveAvoidTopicResult> => {
   const topic = normalizeAvoidTopic(rawTopic)
-  const current = await readRawHouseholdSettings(db, householdId)
-  const currentTopics = current.avoidTopics ?? []
-  if (!topic) return { status: "empty", topic, avoidTopics: currentTopics }
-  if (!currentTopics.includes(topic)) {
-    return { status: "not_found", topic, avoidTopics: currentTopics }
-  }
-  const nextTopics = currentTopics.filter((item) => item !== topic)
-  await setHouseholdSettings(db, householdId, { ...current, avoidTopics: nextTopics })
-  return { status: "removed", topic, avoidTopics: nextTopics }
+  return mutateHouseholdSettings<RemoveAvoidTopicResult>(db, householdId, (current) => {
+    const currentTopics = current.avoidTopics ?? []
+    if (!topic)
+      return { changed: false, result: { status: "empty", topic, avoidTopics: currentTopics } }
+    if (!currentTopics.includes(topic)) {
+      return { changed: false, result: { status: "not_found", topic, avoidTopics: currentTopics } }
+    }
+    const nextTopics = currentTopics.filter((item) => item !== topic)
+    return {
+      changed: true,
+      next: { ...current, avoidTopics: nextTopics },
+      result: { status: "removed", topic, avoidTopics: nextTopics }
+    }
+  })
 }
 
 export const isPaused = async (

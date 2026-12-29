@@ -170,25 +170,26 @@ const handleToggleCommand = async (
       await repo.updateHouseholdSettings(db, householdId, { enabledWisdomTraditions: [] })
       return "已關閉「經文」（已清空所有經文類別）"
     }
-    const current = await repo.getHouseholdSettings(db, householdId)
-    // 保留該戶原本自訂的宗教子集，避免管理者只是想確認經文開啟時意外把其他宗教打開。
-    if (current.enabledWisdomTraditions.length > 0) {
-      return `「經文」已開啟（目前包含：${formatWisdomList(current.enabledWisdomTraditions)}）${daytimeHoursHint(current)}`
-    }
-    const updated = await repo.updateHouseholdSettings(db, householdId, {
-      enabledWisdomTraditions: [...repo.ALL_WISDOM_TRADITIONS]
+    let alreadyActive = false
+    const updated = await repo.updateHouseholdSettings(db, householdId, (_raw, current) => {
+      // 每次 CAS 重試皆重設旗標並保留該戶原本自訂的宗教子集，避免併發覆寫或誤開其他宗教。
+      alreadyActive = current.enabledWisdomTraditions.length > 0
+      if (alreadyActive) return null
+      return { enabledWisdomTraditions: [...repo.ALL_WISDOM_TRADITIONS] }
     })
-    return `已開啟「經文」（目前包含：${formatWisdomList(updated.enabledWisdomTraditions)}）${daytimeHoursHint(updated)}`
+    const prefix = alreadyActive ? "「經文」已開啟" : "已開啟「經文」"
+    return `${prefix}（目前包含：${formatWisdomList(updated.enabledWisdomTraditions)}）${daytimeHoursHint(updated)}`
   }
 
   if (target.kind === "wisdomOne") {
-    const current = await repo.getHouseholdSettings(db, householdId)
-    const next = repo.ALL_WISDOM_TRADITIONS.filter((tradition) =>
-      tradition === target.tradition ? enable : current.enabledWisdomTraditions.includes(tradition)
-    )
-    const updated = await repo.updateHouseholdSettings(db, householdId, {
-      enabledWisdomTraditions: next
-    })
+    // 將成員增減移入 repo CAS updater 內，避免併發「關閉 古蘭經」與「關閉 聖經」讀到舊清單互相覆蓋。
+    const updated = await repo.updateHouseholdSettings(db, householdId, (_raw, current) => ({
+      enabledWisdomTraditions: repo.ALL_WISDOM_TRADITIONS.filter((tradition) =>
+        tradition === target.tradition
+          ? enable
+          : current.enabledWisdomTraditions.includes(tradition)
+      )
+    }))
     const hint = enable ? daytimeHoursHint(updated) : ""
     return `已${verb}「${target.label}」（目前經文：${formatWisdomList(updated.enabledWisdomTraditions)}）${hint}`
   }
@@ -202,20 +203,23 @@ const handleToggleCommand = async (
     })
     return "已關閉「日間關心」（Duolingo、經文、吃飯關心、散步關心皆已關閉）"
   }
-  const current = await repo.getHouseholdSettings(db, householdId)
-  const activeLabels = getEnabledDaytimeLabels(current)
-  if (activeLabels.length > 0) {
-    return `「日間關心」已開啟（目前啟用：${activeLabels.join("、")}）${daytimeHoursHint(current)}`
-  }
-  // 全部關閉後重新開啟時退回該戶預設值，避免第 2 戶以上被意外打開 Duolingo 或特定宗教提醒。
+  let alreadyActive = false
   const defaults = repo.resolveHouseholdSettings(householdId)
-  const updated = await repo.updateHouseholdSettings(db, householdId, {
-    enableDuolingo: defaults.enableDuolingo,
-    enableMealCheckIn: defaults.enableMealCheckIn,
-    enableWalkCheckIn: defaults.enableWalkCheckIn,
-    enabledWisdomTraditions: defaults.enabledWisdomTraditions
+  const updated = await repo.updateHouseholdSettings(db, householdId, (_raw, current) => {
+    alreadyActive = getEnabledDaytimeLabels(current).length > 0
+    if (alreadyActive) return null
+    // 全部關閉後重新開啟時退回該戶預設值，避免第 2 戶以上被意外打開 Duolingo 或特定宗教提醒。
+    return {
+      enableDuolingo: defaults.enableDuolingo,
+      enableMealCheckIn: defaults.enableMealCheckIn,
+      enableWalkCheckIn: defaults.enableWalkCheckIn,
+      enabledWisdomTraditions: defaults.enabledWisdomTraditions
+    }
   })
-  return `已開啟「日間關心」（目前啟用：${getEnabledDaytimeLabels(updated).join("、")}）${daytimeHoursHint(updated)}`
+  const activeText = getEnabledDaytimeLabels(updated).join("、")
+  return alreadyActive
+    ? `「日間關心」已開啟（目前啟用：${activeText}）${daytimeHoursHint(updated)}`
+    : `已開啟「日間關心」（目前啟用：${activeText}）${daytimeHoursHint(updated)}`
 }
 
 const AVOID_TOPIC_COMMAND_PATTERN = /^(避開主題|新增避開(?:\s+.+)?|移除避開(?:\s+.+)?)$/s
@@ -298,13 +302,19 @@ export const handleAdminCommand = async (
   channel: "line",
   senderId: string,
   text: string,
-  options: { householdId?: number; canAdmin?: boolean; lineGroupId?: string } = {}
+  options: {
+    householdId?: number
+    canAdmin?: boolean
+    lineGroupId?: string
+    lineRoomId?: string
+  } = {}
 ): Promise<string | null> => {
   // webhook 已解析 DB 成員時，以該家庭權限為準；舊環境變數白名單只當 fallback。
   if (!options.canAdmin && !isAdmin(env, channel, senderId)) return null
 
   const householdId = options.householdId ?? repo.DEFAULT_HOUSEHOLD_ID
-  const isGroup = Boolean(options.lineGroupId)
+  // 家庭群組與多人聊天室皆屬共享對話，不可回顯或操作敏感避開主題（綁定此群組仍僅限 lineGroupId）。
+  const isSharedChat = Boolean(options.lineGroupId || options.lineRoomId)
 
   const trimmed = text.trim()
 
@@ -320,7 +330,7 @@ export const handleAdminCommand = async (
       repo.getHouseholdSettings(db, householdId),
       repo.isPaused(db, householdId)
     ])
-    return formatSettingsSummary(householdId, settings, paused, isGroup)
+    return formatSettingsSummary(householdId, settings, paused, isSharedChat)
   }
 
   const toggleMatch = trimmed.match(/^(開啟|關閉)\s*(.+)$/)
@@ -331,7 +341,7 @@ export const handleAdminCommand = async (
     }
   }
 
-  const avoidReply = await handleAvoidTopicCommand(db, householdId, trimmed, isGroup)
+  const avoidReply = await handleAvoidTopicCommand(db, householdId, trimmed, isSharedChat)
   if (avoidReply !== null) return avoidReply
 
   if (trimmed === "立即出題") {
