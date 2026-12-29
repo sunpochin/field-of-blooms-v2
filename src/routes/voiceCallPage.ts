@@ -468,7 +468,15 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
         }
         isMailboxPlaying = false;
         activeMailboxPlayId = "";
-        if (resetStatus) renderMailboxCard("", false);
+        if (resetStatus) {
+          // 播放途中若有新留言排隊，手動停止後立即切換顯示新留言，避免新留言被卡在佇列裡看不到。
+          if (queuedMailbox) {
+            if (currentMailbox) lastMailbox = currentMailbox;
+            currentMailbox = queuedMailbox;
+            queuedMailbox = null;
+          }
+          renderMailboxCard("", false);
+        }
       }
 
       function sendMailboxDismiss(messageId) {

@@ -3,7 +3,7 @@
 // 主要關聯：evals/judge.ts、evals/report.ts。
 
 import { describe, expect, it } from "vitest"
-import { parseJudgeResponse, selectJudgeConfig } from "../../evals/judge"
+import { buildJudgePrompt, parseJudgeResponse, selectJudgeConfig } from "../../evals/judge"
 import {
   buildEvalReport,
   diffAgainstBaseline,
@@ -153,6 +153,23 @@ describe("parseJudgeResponse", () => {
     expect(fractionalOrOutOfRange[0]?.score).toBe(0)
     expect(fractionalOrOutOfRange[1]?.passed).toBe(false)
     expect(fractionalOrOutOfRange[1]?.score).toBe(0)
+  })
+
+  it("adds voice_call rubric guidance only for voice_call cases", () => {
+    const baseCase = {
+      id: "c1",
+      title: "t",
+      description: "d",
+      prompt: "p",
+      deterministic: {},
+      judgeDimensions: ["natural_warmth" as const],
+      judgeContext: "context",
+      dryRunSampleOutput: "ok"
+    }
+    const voicePrompt = buildJudgePrompt({ ...baseCase, category: "voice_call" }, "午安呀")
+    const chatPrompt = buildJudgePrompt({ ...baseCase, category: "chat" }, "午安呀")
+    expect(voicePrompt).toContain("語音通話額外審查重點")
+    expect(chatPrompt).not.toContain("語音通話額外審查重點")
   })
 })
 
