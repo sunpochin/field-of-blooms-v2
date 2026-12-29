@@ -414,3 +414,60 @@ Extended the LINE admin whitelist command surface (`src/domain/adminCommands.ts`
 ### 小朋友版
 
 以前如果想幫某一戶長輩關掉某個提醒，或是希望小花田不要主動聊到某個讓長輩難過的主題，都必須請工程師進後台改設定。現在管理員只要在 LINE 上傳「設定」，就能像打開家裡的電燈開關一樣，一眼看到哪些關心有開、哪些關著，還可以傳「關閉 Duolingo」或私訊傳「新增避開 股票」立刻調整，而且每一戶都有自己獨立的小本本，改了自己家絕對不會動到別人家；在家庭群組裡小花田還會幫忙把避開主題的名字藏起來，不讓長輩看到難過喔！
+
+## 2026-12-30 — 客廳 iPad 主畫面 PWA 持久化配對與防詐安心介面
+
+### English
+
+Upgraded the `/call` living-room tablet PWA to support iPadOS "Add to Home Screen" standalone launch without hitting `401`, display clear family-installed anti-scam reassurance badges, and smooth out iPad Safari audio unlock and sleep-wake recovery:
+
+1. **Bare Shell + Fail-Closed Verification (`src/routes/voiceCall.ts`, `src/routes/voiceCallPage.ts`)**:
+   - Allowed bare `GET /call` (when no `token` query parameter is supplied) to return the zero-PII, zero-secret PWA shell with `Cache-Control: no-store` and `Referrer-Policy: no-referrer` so iPadOS launching from `start_url: "/call"` can boot and restore credentials from `localStorage` or pair once. Passing `?token=` (including empty `?token=`) still validates strictly and fails closed with `401`, and `GET /call/ws` remains strictly fail-closed.
+   - Added `POST /call/auth` (JSON `{ token, household }`, `Cache-Control: no-store`) to verify credentials via `verifyVoiceCallToken` without logging or echoing secrets (`503` unconfigured, `400` invalid JSON, `401` unauthorized, `200 { ok: true, household }`).
+   - Added a one-time family pairing form (`panelSetup`) accepting either a pasted full `/call?token=...` URL or a raw token, scrubbed `?token=` from the address bar with `window.history.replaceState(null, "", "/call")` after saving to `localStorage`, and cleared stored credentials only on explicit `401` (preserving credentials across temporary Wi-Fi outages/`5xx`).
+2. **Anti-Scam Trust UI & iPad Safari Polish (`src/routes/voiceCallPage.ts`)**:
+   - Added high-contrast `.trust-badge` banners across standby, ringing, and in-call screens clarifying that this is a family-installed safe phone (not a scam call), zero PII included.
+   - Embedded an inline SVG daisy icon in `renderVoiceCallManifest` (with `id: "/call"` and `scope: "/call"`) and `<link rel="icon">`, added `apple-mobile-web-app-title`, `100dvh`, and `safe-area-inset-*` padding.
+   - Added an auto-hiding `#audioHintBanner` in standby, passive `pointerdown`/`touchstart` gesture unlocking for iPad Safari, and immediate `connectStandby()` recovery on `visibilitychange` when waking from sleep with a closed WebSocket (canceling any pending backoff timer).
+3. **Rejected Alternatives**:
+   - Embedding `?token=` inside `manifest.webmanifest` `start_url` (exposes static credentials in manifest responses and breaks multi-tenant household isolation).
+   - Direct outbound PSTN calling via overseas Twilio (blocked by mandatory Taiwan 7-second anti-scam voice warning for international calls) or domestic carrier SIP Trunk (requires corporate entity registration and recurring line/minute fees).
+
+### 中文版
+
+升級客廳平板 `/call` 語音電話 PWA，解決 iPadOS「加入主畫面」重開時因 `start_url` 不帶 `?token=` 而觸發 `401` 的問題，並補上防詐安心識別與 iPad Safari 喚醒／解鎖體驗打磨：
+
+1. **無個資外殼＋嚴格驗證分離（`src/routes/voiceCall.ts`、`src/routes/voiceCallPage.ts`）**：
+   - 裸 `GET /call`（未帶 `token` 參數）在已設定 `VOICE_CALL_TOKEN` 時回傳不含任何個資或密鑰的 PWA 外殼（`Cache-Control: no-store`、`Referrer-Policy: no-referrer`），讓從主畫面啟動的 iPad 可讀取 `localStorage` 或進入一次性配對畫面；只要 URL 有帶 `token`（含空字串 `?token=`）仍即時驗證並以 `401` 擋下無效密碼，`GET /call/ws` 亦維持 100% fail-closed。
+   - 新增 `POST /call/auth` 端點驗證 `{ token, household }`（回傳 `503`/`400`/`401`/`200` 並強制 `no-store`，不記錄或回顯密鑰）。
+   - 新增一次性家人配對表單（`panelSetup`），支援直接貼上完整 `/call?token=...` 連結或純密碼；網址帶入密鑰存入 `localStorage` 後立刻透過 `window.history.replaceState(null, "", "/call")` 清掉網址列參數；僅在明確收到 `401` 時清除本機密碼，遇暫時斷網或 `5xx` 則保留密碼交給自動重連恢復。
+2. **防詐安心識別與 iPad Safari 打磨（`src/routes/voiceCallPage.ts`）**：
+   - 在待機、來電響鈴與通話中三個畫面加入高對比 `.trust-badge` 徽章，明確標示「家人專屬安裝・安全安心電話（不是詐騙）」，不含任何個資。
+   - `manifest.webmanifest` 補齊 `id`、`scope` 與無外部 CDN 的內嵌小花田 SVG 圖示，頁面加上 `apple-mobile-web-app-title`、`100dvh` 與 `safe-area-inset-*` 安全邊距。
+   - 新增待機畫面自動隱藏的 `#audioHintBanner` 音訊解鎖提示與首次觸控自動解鎖監聽；`visibilitychange` 回到前景時若發現休眠斷線會立即取消退避並重連待機 WebSocket。
+3. **排除方案**：
+   - 將靜態密碼寫進 `manifest.webmanifest` 的 `start_url`（會外洩密鑰並破壞多租戶分戶隔離）。
+   - 透過海外 Twilio 外撥手機（受台灣電信境外來電強制 7 秒防詐語音警示干擾）或台灣本地 SIP Trunk（需公司統編登記與持續月租通話費）。
+
+### 小朋友版
+
+以前把小花田加到 iPad 主畫面後，一打開它會忘記通關密語而被鎖在門外（出現 401 錯誤），而且媽媽看到電話響可能會擔心是不是詐騙電話。現在小花田學會了「記住家人的密碼」，只要家人第一次貼上連結配對好，以後從主畫面點開都會自動乖乖連上線，而且畫面上還有大大的綠色安心盾牌寫著「家人專屬安裝・不是詐騙」；平板睡醒或輕點螢幕一下也會自己恢復連線跟打開聲音，讓媽媽用起來更安心！
+
+---
+
+## 2026-12-30 — 通用推播裝置表與 Android FCM HTTP v1 基礎模組（Wave 1）
+
+### 中文版
+
+為備用 **Samsung Galaxy A55（Android）** 原生全螢幕來電體驗建立後端基礎設施（Wave 1，對應 `#33`）：
+
+1. **D1 通用推播裝置表（`migrations/0010_push_devices.sql`、`src/db/repo.ts`）**：
+   - 新增 `push_devices` 資料表（`platform` 支援 `android_fcm` 與預留 `ios_apns`）與 `(household_id, platform)` 索引；部署前須先經維護者確認再套用遠端 migration（`npm run db:migrate:remote`）。
+   - `upsertPushDevice` 以 `device_token` 為唯一鍵覆寫最新歸屬；`deletePushDevice` 強制比對 `household_id`，防止跨戶惡意刪除。
+2. **行動裝置 API（`src/routes/voiceCall.ts`）**：
+   - 新增 `POST /call/devices`、`DELETE /call/devices` 與 `POST /call/decline`，皆採 fail-closed `verifyVoiceCallToken` 驗證（優先讀 `Authorization: Bearer <token>` 並相容 query `token`）與 `Cache-Control: no-store`。
+   - `GET /call` 維持只驗證 query `token`（裸 `/call` 仍回傳無個資外殼供 iPadOS 主畫面 PWA 使用），不接受僅帶 `Authorization: Bearer` 的瀏覽器請求，避免渲染出無法連線的頁面。
+3. **FCM HTTP v1 高優先推播模組（`src/voice/fcmPush.ts`、`src/config/env.ts`、`wrangler.toml.example`）**：
+   - 使用 Web Crypto（RSASSA-PKCS1-v1_5 / SHA-256）簽署 Google Service Account JWT 換取 OAuth2 access token（依 `projectId:clientEmail` 快取 50 分鐘）。
+   - 訊息刻意採高優先 **data-only** 格式（`android.priority: "HIGH"`、`ttl: "60s"`，不帶 `notification` 欄位），確保 Android 在鎖螢幕或背景時能觸發 `FirebaseMessagingService.onMessageReceived` 喚醒全螢幕來電。
+   - **部署前提與波次邊界**：須以 `wrangler secret put` 設定 `FCM_PROJECT_ID`、`FCM_CLIENT_EMAIL` 與 `FCM_PRIVATE_KEY`（缺漏時安全回傳零筆，不拋錯）；`safeLog` 僅記錄統計數字，嚴禁印出私鑰、JWT 或完整 token。本 Wave 1 **尚未**串接 `triggerHouseholdVoiceRing` 主動喚醒與 Durable Object `/internal/decline` 房間廣播（由 Wave 2 `#36` 接續完成）。
