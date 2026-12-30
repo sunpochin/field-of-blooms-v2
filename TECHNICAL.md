@@ -486,3 +486,23 @@ Upgraded the `/call` living-room tablet PWA to support iPadOS "Add to Home Scree
    - Android 手機按掛斷／拒接後呼叫 `/call/decline` 轉發至此端點；僅在 `callId` 相符（或無進行中 `pendingRing`）時清除 `pendingRing` 並廣播 `call_declined` 停止客廳平板響鈴，避免誤關新一通來電。
 3. **管理員與排程回饋細化（`src/domain/adminCommands.ts`、`src/scheduled/daytimeCheckIn.ts`）**：
    - `打電話` 指令明確區分並回報客廳平板與 Android 手機各自的觸達台數；若雙通道皆為 0，提示檢查平板連線與手機註冊狀態（嚴禁在群組輸出任何 `VOICE_CALL_TOKEN`）。
+
+## 2026-12-30 — Samsung Galaxy A55 專用小花田電話 Android App（`:core` + `:app`）
+
+### 中文版
+
+改以備用 **Samsung Galaxy A55（Android）** 作為長輩專用電話機，建立獨立 Android 多模組專案（對應 `#34`、`#35`、`#37`），搭配 Wave 1 後端推播基礎（`#33` / PR `#38`）實現免開瀏覽器的全螢幕原生來電體驗：
+
+1. **語音核心模組（`android/core/`）**：
+   - 複用既有 `wss://<worker>/call/ws?mode=call` 協議，零重複開發 Gemini Live 橋接。
+   - `AudioRecord` 採 `VOICE_COMMUNICATION` + 16kHz mono PCM16，自動啟用裝置硬體 `AcousticEchoCanceler` 與 `NoiseSuppressor`；`AudioTrack` 播 24kHz mono PCM16，收到 `interrupted` 立即清空佇列與硬體緩衝（Barge-in）。
+   - OkHttp WebSocket 每 20 秒送 `ping` 心跳，結束先送 `hangup` 確保伺服器寫回 D1 記憶與統計，絕不印出 `token` 或音訊／轉錄內容。
+2. **全螢幕來電 App（`android/app/`）**：
+   - `BloomFirebaseMessagingService` 接收高優先 data-only FCM 訊息後啟動 Foreground Service（`phoneCall|microphone`），搭配 `setFullScreenIntent` 與 `showWhenLocked` / `turnScreenOn` 喚醒高對比超大接聽／掛斷畫面。
+   - 以純 `AudioTrack` 合成 `440+480Hz` 雙音傳統連續電話鈴聲（最長 90 秒自動停鈴）；憑證透過 `EncryptedSharedPreferences`（Android Keystore AES256-GCM）儲存並禁用備份（`allowBackup="false"`）。
+   - `build.gradle.kts` 僅在偵測到 `google-services.json` 時條件套用 Google Services plugin，讓尚未建置 Firebase 憑證時也能編譯、測試本地全螢幕響鈴與主動撥打。
+3. **排除方案**：
+   - 僅依賴 iOS TestFlight 作為主要電話機（需每 90 天續簽／發佈，改將備用 Android 機設為專用電話更省心；既有 iOS Issues `#27`–`#31` 保留備查）。
+   - 直接外撥傳統 PSTN 電話（海外 Twilio 觸發台灣強制 7 秒防詐語音且有通話費）。
+4. **設定手冊**：詳見 [`docs/ANDROID_A55_SETUP.md`](docs/ANDROID_A55_SETUP.md)（Firebase 憑證、One UI 省電設定與實機驗收清單）。
+

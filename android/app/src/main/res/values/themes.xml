@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 檔案用途：定義小花田電話 App 的無標題列高對比基礎佈景主題。 -->
+<!-- 所在層：android/app/src/main/res/values；視窗主題設定。 -->
+<!-- 主要關聯：AndroidManifest.xml、MainActivity.kt、IncomingCallActivity.kt。 -->
+<resources>
+    <style name="Theme.FieldOfBloomsCall" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>
