@@ -22,6 +22,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -29,6 +30,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -39,6 +41,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -47,9 +50,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -69,10 +75,14 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+// 貼上密碼時去除前後空白與換行，避免從終端機或備忘錄複製多出不可見空白造成 401，且僅於非空白時覆寫欄位。
+internal fun normalizePastedToken(raw: String?): String = raw?.trim().orEmpty()
+
 @SuppressLint("BatteryLife")
 @Composable
 private fun HomeScreen() {
     val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
     val store = remember { DeviceSettingsStore(context) }
     var settings by remember { mutableStateOf(store.load()) }
     var serverUrl by remember { mutableStateOf(settings.serverBaseUrl) }
@@ -80,6 +90,7 @@ private fun HomeScreen() {
     var tokenText by remember { mutableStateOf(settings.voiceCallToken) }
     var deviceLabel by remember { mutableStateOf(settings.deviceLabel) }
     var showSetup by remember { mutableStateOf(!settings.isConfigured) }
+    var showToken by remember { mutableStateOf(false) }
     var isRegistering by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
 
@@ -239,7 +250,11 @@ private fun HomeScreen() {
         }
 
         OutlinedButton(
-            onClick = { showSetup = !showSetup },
+            onClick = {
+                showSetup = !showSetup
+                // 收起設定面板時自動重新遮罩密碼，避免下次打開 App 時螢幕意外露出通話密碼。
+                if (!showSetup) showToken = false
+            },
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(if (showSetup) "收起家人設定" else "開啟家人設定 / 註冊裝置")
@@ -274,10 +289,55 @@ private fun HomeScreen() {
                         value = tokenText,
                         onValueChange = { tokenText = it },
                         label = { Text("通話密碼（VOICE_CALL_TOKEN）") },
-                        visualTransformation = PasswordVisualTransformation(),
+                        // 遮罩密碼時 Android 會限制複製與選取手勢，並由鍵盤自動更正干擾；提供顯示切換並關閉自動更正以方便家人貼上與校對。
+                        visualTransformation = if (showToken) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = if (showToken) KeyboardType.Ascii else KeyboardType.Password,
+                            autoCorrectEnabled = false
+                        ),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    // 將三個操作按鈕放在欄位下方，保留完整輸入寬度方便選取 32 碼密碼，也免引入龐大的 material-icons-extended 依賴。
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        TextButton(
+                            onClick = { showToken = !showToken },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (showToken) "隱藏密碼" else "顯示密碼")
+                        }
+                        TextButton(
+                            onClick = {
+                                val pasted = normalizePastedToken(clipboardManager.getText()?.text)
+                                if (pasted.isEmpty()) {
+                                    message = "剪貼簿目前沒有文字可貼上"
+                                } else {
+                                    tokenText = pasted
+                                    message = "已貼上通話密碼，請按「儲存並註冊裝置」"
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("貼上")
+                        }
+                        TextButton(
+                            enabled = tokenText.isNotEmpty(),
+                            onClick = {
+                                tokenText = ""
+                                message = "已清空通話密碼欄位"
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("清空")
+                        }
+                    }
                     OutlinedTextField(
                         value = deviceLabel,
                         onValueChange = { deviceLabel = it },
@@ -313,6 +373,7 @@ private fun HomeScreen() {
                                             isRegistering = false
                                             res.onSuccess {
                                                 settings = store.load()
+                                                showToken = false
                                                 message = "✅ 已完成註冊！現在可以鎖螢幕測試來電。"
                                             }.onFailure { err ->
                                                 message = "註冊失敗（已保留待重試）：${err.message ?: "請檢查網址與密碼"}"
