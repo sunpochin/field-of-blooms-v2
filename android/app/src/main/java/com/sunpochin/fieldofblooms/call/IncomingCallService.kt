@@ -24,6 +24,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.sunpochin.fieldofblooms.core.LiveVoiceCallSession
+import com.sunpochin.fieldofblooms.core.StandbyServerEvent
+import com.sunpochin.fieldofblooms.core.VoiceCallProtocol
 import com.sunpochin.fieldofblooms.core.VoiceCallState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +36,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import java.util.concurrent.TimeUnit
 
 enum class CallPhase {
     IDLE,
@@ -61,6 +69,13 @@ class IncomingCallService : Service() {
     private var sessionCollectorJobs: List<Job> = emptyList()
     private var wakeLock: PowerManager.WakeLock? = null
     private var ringTimeoutRunnable: Runnable? = null
+    // 響鈴期間開啟暫時 standby WebSocket 監聽 call_answered/call_declined，避免平板已處理後手機仍持續響鈴。
+    private val ringWatcherClient = OkHttpClient.Builder()
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+    private var ringWatcherSocket: WebSocket? = null
+    private var ringResolutionCheckRunnable: Runnable? = null
+    private var ringConfirmedPending = false
 
     override fun onCreate() {
         super.onCreate()
@@ -83,9 +98,12 @@ class IncomingCallService : Service() {
 
     override fun onDestroy() {
         cancelRingTimeout()
+        stopRingWatcher()
         ringtonePlayer.stop()
         teardownVoiceSession()
         releaseWakeLock()
+        ringWatcherClient.dispatcher.executorService.shutdown()
+        ringWatcherClient.connectionPool.evictAll()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -147,6 +165,9 @@ class IncomingCallService : Service() {
         }
         ringtonePlayer.start()
         scheduleRingTimeout(ringTimeoutMs)
+        if (!isTestRing) {
+            startRingWatcher(DeviceSettingsStore(applicationContext).load(), callId)
+        }
 
         // 直接啟動鎖螢幕全螢幕 Activity（搭配通知 fullScreenIntent 雙保險）。
         runCatching { startActivity(createIncomingActivityIntent()) }
@@ -154,6 +175,7 @@ class IncomingCallService : Service() {
 
     private fun handleStartOutgoing() {
         cancelRingTimeout()
+        stopRingWatcher()
         ringtonePlayer.stop()
         val settings = DeviceSettingsStore(applicationContext).load()
         val notification = buildOngoingNotification("正在撥打給小花田…")
@@ -186,6 +208,7 @@ class IncomingCallService : Service() {
         if (current.phase != CallPhase.RINGING) return
 
         cancelRingTimeout()
+        stopRingWatcher()
         ringtonePlayer.stop()
         val settings = DeviceSettingsStore(applicationContext).load()
 
@@ -284,6 +307,7 @@ class IncomingCallService : Service() {
 
     private fun handleDeclineCall() {
         cancelRingTimeout()
+        stopRingWatcher()
         ringtonePlayer.stop()
         val current = _uiState.value
         if (!current.isTestRing && current.callId.isNotBlank()) {
@@ -297,6 +321,7 @@ class IncomingCallService : Service() {
 
     private fun handleHangupCall() {
         cancelRingTimeout()
+        stopRingWatcher()
         ringtonePlayer.stop()
         teardownVoiceSession()
         finishCallWithStatus("已掛斷電話")
@@ -309,6 +334,7 @@ class IncomingCallService : Service() {
 
     private fun finishCallWithStatus(statusText: String) {
         cancelRingTimeout()
+        stopRingWatcher()
         ringtonePlayer.stop()
         teardownVoiceSession()
         _uiState.value = _uiState.value.copy(
@@ -318,6 +344,85 @@ class IncomingCallService : Service() {
         releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    private fun startRingWatcher(settings: DeviceSettings, callId: String) {
+        stopRingWatcher()
+        if (!settings.isConfigured || callId.isBlank()) return
+        val request = runCatching {
+            val url = VoiceCallProtocol.buildStandbyWebSocketUrl(
+                settings.serverBaseUrl,
+                settings.householdId
+            )
+            Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer ${settings.voiceCallToken}")
+                .build()
+        }.getOrNull() ?: return
+
+        val listener = object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val event = VoiceCallProtocol.parseStandbyEvent(text)
+                mainHandler.post {
+                    if (ringWatcherSocket !== webSocket) return@post
+                    val current = _uiState.value
+                    if (current.phase != CallPhase.RINGING || current.callId != callId) return@post
+                    when (event) {
+                        is StandbyServerEvent.IncomingCall -> {
+                            if (event.callId == callId) {
+                                ringConfirmedPending = true
+                                ringResolutionCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+                                ringResolutionCheckRunnable = null
+                            }
+                        }
+                        StandbyServerEvent.Ready -> {
+                            // 若手機連上 standby 時伺服器已不再補送同一通 incoming_call，表示其他裝置已先行接聽或拒接。
+                            if (!ringConfirmedPending) {
+                                ringResolutionCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+                                val checkRunnable = Runnable {
+                                    if (
+                                        ringWatcherSocket === webSocket &&
+                                        !ringConfirmedPending &&
+                                        _uiState.value.phase == CallPhase.RINGING &&
+                                        _uiState.value.callId == callId
+                                    ) {
+                                        finishCallWithStatus("來電已在其他裝置處理")
+                                    }
+                                }
+                                ringResolutionCheckRunnable = checkRunnable
+                                mainHandler.postDelayed(checkRunnable, 3_000L)
+                            }
+                        }
+                        is StandbyServerEvent.CallAnswered -> {
+                            if (event.callId.isBlank() || event.callId == callId) {
+                                finishCallWithStatus("已在其他裝置接聽")
+                            }
+                        }
+                        is StandbyServerEvent.CallDeclined -> {
+                            if (event.callId.isBlank() || event.callId == callId) {
+                                finishCallWithStatus("已在其他裝置拒接")
+                            }
+                        }
+                        StandbyServerEvent.Unknown -> Unit
+                    }
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                // 監聽通道失敗不中斷本地響鈴，交由逾時機制保底。
+                Log.w(TAG, "ringWatcher failed: ${t.javaClass.simpleName}")
+            }
+        }
+        ringWatcherSocket = ringWatcherClient.newWebSocket(request, listener)
+    }
+
+    private fun stopRingWatcher() {
+        ringResolutionCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+        ringResolutionCheckRunnable = null
+        ringConfirmedPending = false
+        val previous = ringWatcherSocket
+        ringWatcherSocket = null
+        previous?.close(1000, "ring_ended")
     }
 
     private fun scheduleRingTimeout(timeoutMs: Long) {

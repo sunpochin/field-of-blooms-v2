@@ -15,14 +15,20 @@ import android.media.audiofx.NoiseSuppressor
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class VoiceAudioEngine(
     private val onCapturedChunk: (ByteArray) -> Unit,
     private val onError: (String) -> Unit = {}
 ) : CallAudioEngine {
+    private data class PlaybackChunk(val generation: Long, val bytes: ByteArray)
+
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
-    private val playbackQueue = LinkedBlockingQueue<ByteArray>()
+    private val playbackQueue = LinkedBlockingQueue<PlaybackChunk>()
+    // 透過世代號與播放鎖協調 barge-in 清音與背景播放執行緒，防止已出隊的舊音訊在 flush 後被寫回硬體緩衝。
+    private val playbackGeneration = AtomicLong(0L)
+    private val playbackLock = Any()
 
     @Volatile
     private var audioRecord: AudioRecord? = null
@@ -109,36 +115,45 @@ class VoiceAudioEngine(
         }
         track.play()
 
+        playbackGeneration.set(0L)
         recordThread = Thread({ captureLoop(recorder) }, "bloom-audio-capture").apply { start() }
         playThread = Thread({ playbackLoop(track) }, "bloom-audio-playback").apply { start() }
     }
 
     override fun enqueuePlayback(pcm24kBytes: ByteArray) {
         if (!running.get() || pcm24kBytes.isEmpty()) return
-        playbackQueue.offer(pcm24kBytes)
+        playbackQueue.offer(PlaybackChunk(playbackGeneration.get(), pcm24kBytes))
     }
 
-    // 長輩插話（Barge-in）時必須立刻清空佇列與硬體緩衝，讓小花田馬上安靜聽長輩講話。
+    // 長輩插話（Barge-in）時必須立刻遞增世代號並清空佇列與硬體緩衝，讓小花田馬上安靜聽長輩講話。
     override fun flushPlayback() {
-        playbackQueue.clear()
-        val track = audioTrack ?: return
-        runCatching {
-            track.pause()
-            track.flush()
-            if (running.get()) {
-                track.play()
+        synchronized(playbackLock) {
+            playbackGeneration.incrementAndGet()
+            playbackQueue.clear()
+            val track = audioTrack ?: return
+            runCatching {
+                track.pause()
+                track.flush()
+                if (running.get()) {
+                    track.play()
+                }
             }
         }
     }
 
     override fun stop() {
         if (!running.compareAndSet(true, false)) return
+        playbackGeneration.incrementAndGet()
         playbackQueue.clear()
 
-        recordThread?.interrupt()
-        playThread?.interrupt()
+        val oldRecordThread = recordThread
+        val oldPlayThread = playThread
+        oldRecordThread?.interrupt()
+        oldPlayThread?.interrupt()
         recordThread = null
         playThread = null
+        // 先等播放執行緒退出再釋放 AudioTrack，避免 track.write() 與 release() 競態。
+        runCatching { oldPlayThread?.join(200) }
 
         runCatching { echoCanceler?.release() }
         echoCanceler = null
@@ -185,7 +200,12 @@ class VoiceAudioEngine(
                 break
             }
             if (chunk != null && running.get()) {
-                track.write(chunk, 0, chunk.size)
+                synchronized(playbackLock) {
+                    // 寫入前在鎖內再次比對世代號，避免 flushPlayback() 前已出隊的舊句片段在清音後重新播放。
+                    if (running.get() && chunk.generation == playbackGeneration.get()) {
+                        track.write(chunk.bytes, 0, chunk.bytes.size)
+                    }
+                }
             }
         }
     }

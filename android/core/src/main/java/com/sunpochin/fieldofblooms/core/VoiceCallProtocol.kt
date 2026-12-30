@@ -20,6 +20,15 @@ sealed class VoiceCallServerEvent {
     data object Unknown : VoiceCallServerEvent()
 }
 
+// 待機通道只監聽跨裝置響鈴狀態同步（例如平板先接聽或拒接），讓手機立即停鈴。
+sealed class StandbyServerEvent {
+    data object Ready : StandbyServerEvent()
+    data class IncomingCall(val callId: String) : StandbyServerEvent()
+    data class CallAnswered(val callId: String) : StandbyServerEvent()
+    data class CallDeclined(val callId: String) : StandbyServerEvent()
+    data object Unknown : StandbyServerEvent()
+}
+
 object VoiceCallProtocol {
     const val INPUT_SAMPLE_RATE_HZ = 16_000
     const val OUTPUT_SAMPLE_RATE_HZ = 24_000
@@ -64,19 +73,38 @@ object VoiceCallProtocol {
         }
     }
 
+    fun parseStandbyEvent(rawJson: String): StandbyServerEvent {
+        val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return StandbyServerEvent.Unknown
+        return when (obj.optString("type")) {
+            "ready" -> StandbyServerEvent.Ready
+            "incoming_call" -> StandbyServerEvent.IncomingCall(obj.optString("callId", ""))
+            "call_answered" -> StandbyServerEvent.CallAnswered(obj.optString("callId", ""))
+            "call_declined" -> StandbyServerEvent.CallDeclined(obj.optString("callId", ""))
+            else -> StandbyServerEvent.Unknown
+        }
+    }
+
+    private fun toWsBaseUrl(baseUrl: String): String {
+        val trimmed = baseUrl.trim().trimEnd('/')
+        return when {
+            trimmed.startsWith("https://", ignoreCase = true) -> "wss://" + trimmed.substring(8)
+            trimmed.startsWith("http://", ignoreCase = true) -> "ws://" + trimmed.substring(7)
+            trimmed.startsWith("wss://", ignoreCase = true) || trimmed.startsWith("ws://", ignoreCase = true) -> trimmed
+            else -> "wss://$trimmed"
+        }
+    }
+
+    // 待機連線不把 token 放在 URL query string，改由 caller 透過 Authorization: Bearer 標頭傳遞。
+    fun buildStandbyWebSocketUrl(baseUrl: String, householdId: Int): String =
+        "${toWsBaseUrl(baseUrl)}/call/ws?mode=standby&household=$householdId"
+
     fun buildCallWebSocketUrl(
         baseUrl: String,
         householdId: Int,
         token: String,
         callId: String? = null
     ): String {
-        val trimmed = baseUrl.trim().trimEnd('/')
-        val wsBase = when {
-            trimmed.startsWith("https://", ignoreCase = true) -> "wss://" + trimmed.substring(8)
-            trimmed.startsWith("http://", ignoreCase = true) -> "ws://" + trimmed.substring(7)
-            trimmed.startsWith("wss://", ignoreCase = true) || trimmed.startsWith("ws://", ignoreCase = true) -> trimmed
-            else -> "wss://$trimmed"
-        }
+        val wsBase = toWsBaseUrl(baseUrl)
         val params = buildList {
             add("mode=call")
             add("household=$householdId")

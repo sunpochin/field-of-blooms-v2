@@ -90,6 +90,43 @@ class VoiceCallProtocolTest {
     }
 
     @Test
+    fun buildsStandbyUrlWithoutTokenInQueryAndParsesStandbyEvents() {
+        assertEquals(
+            "wss://bloom.example.workers.dev/call/ws?mode=standby&household=3",
+            VoiceCallProtocol.buildStandbyWebSocketUrl("https://bloom.example.workers.dev/", 3)
+        )
+        assertEquals(
+            "ws://localhost:8787/call/ws?mode=standby&household=1",
+            VoiceCallProtocol.buildStandbyWebSocketUrl("http://localhost:8787", 1)
+        )
+
+        assertEquals(
+            StandbyServerEvent.Ready,
+            VoiceCallProtocol.parseStandbyEvent("""{"type":"ready","mode":"standby"}""")
+        )
+        assertEquals(
+            StandbyServerEvent.IncomingCall("call-42"),
+            VoiceCallProtocol.parseStandbyEvent("""{"type":"incoming_call","callId":"call-42"}""")
+        )
+        assertEquals(
+            StandbyServerEvent.CallAnswered("call-42"),
+            VoiceCallProtocol.parseStandbyEvent("""{"type":"call_answered","callId":"call-42"}""")
+        )
+        assertEquals(
+            StandbyServerEvent.CallDeclined("call-42"),
+            VoiceCallProtocol.parseStandbyEvent("""{"type":"call_declined","callId":"call-42"}""")
+        )
+        assertEquals(
+            StandbyServerEvent.Unknown,
+            VoiceCallProtocol.parseStandbyEvent("""{"type":"other"}""")
+        )
+        assertEquals(
+            StandbyServerEvent.Unknown,
+            VoiceCallProtocol.parseStandbyEvent("not-json")
+        )
+    }
+
+    @Test
     fun chunksPcm16IntoAlignedFrames() {
         val input = ByteArray(7_000) { it.toByte() }
         val chunks = VoiceCallProtocol.chunkPcm16(input, chunkBytes = 3_200)
