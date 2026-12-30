@@ -55,7 +55,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
-import java.time.Instant
+import android.os.Handler
+import android.os.Looper
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -79,6 +80,7 @@ private fun HomeScreen() {
     var tokenText by remember { mutableStateOf(settings.voiceCallToken) }
     var deviceLabel by remember { mutableStateOf(settings.deviceLabel) }
     var showSetup by remember { mutableStateOf(!settings.isConfigured) }
+    var isRegistering by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
 
     var micGranted by remember {
@@ -113,6 +115,14 @@ private fun HomeScreen() {
         }
         if (needed.isNotEmpty()) {
             permLauncher.launch(needed.toTypedArray())
+        }
+        // 啟動時若發現有前次失敗殘留的 pendingFcmToken，自動於序列化佇列中補註冊。
+        DeviceRegistrationCoordinator.retryPendingIfNeeded(context) { res ->
+            if (res.isSuccess) {
+                Handler(Looper.getMainLooper()).post {
+                    settings = store.load()
+                }
+            }
         }
     }
 
@@ -276,36 +286,48 @@ private fun HomeScreen() {
                         modifier = Modifier.fillMaxWidth()
                     )
                     Button(
+                        enabled = !isRegistering,
                         onClick = {
                             val hh = householdText.toIntOrNull()?.takeIf { it >= 1 } ?: 1
-                            store.saveConfig(serverUrl, hh, tokenText, deviceLabel)
+                            val saveResult = store.saveConfig(serverUrl, hh, tokenText, deviceLabel)
+                            if (saveResult.isFailure) {
+                                message = saveResult.exceptionOrNull()?.message
+                                    ?: "無法安全保存設定，請確認裝置加密儲存狀態"
+                                return@Button
+                            }
                             val updated = store.load()
                             settings = updated
                             if (!firebaseReady) {
                                 message = "已加密儲存設定！（待放入 google-services.json 後即可註冊推播）"
                                 return@Button
                             }
+                            isRegistering = true
                             message = "正在向伺服器註冊 Galaxy A55…"
                             FirebaseMessaging.getInstance().token
                                 .addOnSuccessListener { fcmToken ->
-                                    Thread {
-                                        val res = DeviceRegistryApi().registerDevice(updated, fcmToken)
-                                        res.onSuccess {
-                                            store.saveRegistrationResult(fcmToken, Instant.now().toString())
-                                            settings = store.load()
-                                            message = "✅ 已完成註冊！現在可以鎖螢幕測試來電。"
-                                        }.onFailure { err ->
-                                            message = "註冊失敗：${err.message ?: "請檢查網址與密碼"}"
+                                    DeviceRegistrationCoordinator.enqueueRegistration(
+                                        context = context,
+                                        fcmToken = fcmToken
+                                    ) { res ->
+                                        Handler(Looper.getMainLooper()).post {
+                                            isRegistering = false
+                                            res.onSuccess {
+                                                settings = store.load()
+                                                message = "✅ 已完成註冊！現在可以鎖螢幕測試來電。"
+                                            }.onFailure { err ->
+                                                message = "註冊失敗（已保留待重試）：${err.message ?: "請檢查網址與密碼"}"
+                                            }
                                         }
-                                    }.start()
+                                    }
                                 }
                                 .addOnFailureListener {
+                                    isRegistering = false
                                     message = "取得 FCM Token 失敗，請確認 google-services.json 與網路"
                                 }
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("儲存並註冊裝置")
+                        Text(if (isRegistering) "註冊中…" else "儲存並註冊裝置")
                     }
                     if (settings.lastRegisteredAt.isNotBlank()) {
                         Text(

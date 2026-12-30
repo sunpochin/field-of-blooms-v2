@@ -100,9 +100,23 @@ class IncomingCallService : Service() {
     }
 
     private fun handleIncomingCall(intent: Intent) {
-        // 降級前景服務移除 microphone 類型前必須先釋放舊通話音訊與 collectors，避免鈴聲與舊音訊重疊及誤殺新來電。
-        teardownVoiceSession()
         val callId = intent.getStringExtra(EXTRA_CALL_ID).orEmpty().ifBlank { "local-test" }
+        val isTestRing = intent.getBooleanExtra(EXTRA_IS_TEST_RING, false)
+        val current = _uiState.value
+
+        // 忽略同一通來電的延遲重複推播，避免重新響鈴或中斷正在進行的通話。
+        if (!isTestRing && (current.phase == CallPhase.RINGING || current.phase == CallPhase.IN_CALL) && current.callId == callId) {
+            return
+        }
+        // 忙碌政策：長輩正在通話中收到另一通新來電時，不強制掛斷進行中的對話，改回報忙線拒接。
+        if (current.phase == CallPhase.IN_CALL && !isTestRing && current.callId != callId) {
+            val settings = DeviceSettingsStore(applicationContext).load()
+            Thread { DeviceRegistryApi().declineCall(settings, callId) }.start()
+            return
+        }
+
+        // 確認要接手新來電並降級前景服務前，先釋放舊通話音訊與 collectors。
+        teardownVoiceSession()
         val callerName = intent.getStringExtra(EXTRA_CALLER_NAME)
             ?.ifBlank { IncomingCallPayload.DEFAULT_CALLER_NAME }
             ?: IncomingCallPayload.DEFAULT_CALLER_NAME
@@ -113,7 +127,6 @@ class IncomingCallService : Service() {
             EXTRA_RING_TIMEOUT_MS,
             IncomingCallPayload.DEFAULT_RING_TIMEOUT_MS
         )
-        val isTestRing = intent.getBooleanExtra(EXTRA_IS_TEST_RING, false)
 
         acquireScreenWakeLock()
         _uiState.value = ActiveCallUiState(
@@ -140,9 +153,13 @@ class IncomingCallService : Service() {
     }
 
     private fun handleStartOutgoing() {
+        cancelRingTimeout()
+        ringtonePlayer.stop()
         val settings = DeviceSettingsStore(applicationContext).load()
         val notification = buildOngoingNotification("正在撥打給小花田…")
         if (!hasMicrophonePermission()) {
+            // 缺權限結束前仍先以 phoneCall 型別滿足 startForegroundService 合約，避免系統拋超時例外。
+            startCallForeground(notification, includeMicrophone = false)
             finishCallWithStatus("尚未允許麥克風權限，請先到設定開啟")
             return
         }
@@ -164,15 +181,19 @@ class IncomingCallService : Service() {
     }
 
     private fun handleAnswerCall() {
+        val current = _uiState.value
+        // 僅在響鈴中接受接聽動作，防止重複或過期點擊重啟連線與麥克風。
+        if (current.phase != CallPhase.RINGING) return
+
         cancelRingTimeout()
         ringtonePlayer.stop()
-        val current = _uiState.value
         val settings = DeviceSettingsStore(applicationContext).load()
 
-        if (current.isTestRing && !settings.isConfigured) {
+        // 測試響鈴一律維持純本地、不連網，符合響鈴畫面「不會連網扣費」的說明。
+        if (current.isTestRing) {
             _uiState.value = current.copy(
                 phase = CallPhase.IN_CALL,
-                statusText = "測試響鈴接聽成功！（填妥設定後可實際連線）"
+                statusText = "測試響鈴接聽成功！（本測試不會連網）"
             )
             updateNotification("測試通話中")
             return
@@ -193,7 +214,7 @@ class IncomingCallService : Service() {
             phase = CallPhase.IN_CALL,
             statusText = "正在連線小花田…"
         )
-        beginVoiceSession(settings, callId = if (current.isTestRing) null else current.callId)
+        beginVoiceSession(settings, callId = current.callId)
     }
 
     private fun hasMicrophonePermission(): Boolean =
@@ -301,10 +322,11 @@ class IncomingCallService : Service() {
 
     private fun scheduleRingTimeout(timeoutMs: Long) {
         cancelRingTimeout()
+        val timeoutSec = maxOf(1L, timeoutMs / 1_000L)
         val runnable = Runnable {
             if (_uiState.value.phase == CallPhase.RINGING) {
                 ringtonePlayer.stop()
-                finishCallWithStatus("未接來電（已超過 90 秒）")
+                finishCallWithStatus("未接來電（已超過 $timeoutSec 秒）")
             }
         }
         ringTimeoutRunnable = runnable

@@ -17,7 +17,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class VoiceAudioEngine(
-    private val onCapturedChunk: (ByteArray) -> Unit
+    private val onCapturedChunk: (ByteArray) -> Unit,
+    private val onError: (String) -> Unit = {}
 ) : CallAudioEngine {
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
@@ -101,6 +102,11 @@ class VoiceAudioEngine(
         audioTrack = track
 
         recorder.startRecording()
+        // 某些裝置或權限異常下 startRecording() 不會拋例外但會停在 STOPPED；立即檢查並釋放避免假接通。
+        if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            stop()
+            throw IllegalStateException("AudioRecord failed to enter RECORDSTATE_RECORDING")
+        }
         track.play()
 
         recordThread = Thread({ captureLoop(recorder) }, "bloom-audio-capture").apply { start() }
@@ -158,6 +164,13 @@ class VoiceAudioEngine(
         val buffer = ByteArray(VoiceCallProtocol.DEFAULT_CHUNK_BYTES)
         while (running.get() && !Thread.currentThread().isInterrupted) {
             val read = recorder.read(buffer, 0, buffer.size)
+            if (read < 0) {
+                // 正常 stop() 期間 running 已為 false，忽略收尾錯誤碼；仍在通話中才上報錄音失敗。
+                if (running.get()) {
+                    onError("audio_record_failed_$read")
+                }
+                break
+            }
             if (read > 0 && !muted.get()) {
                 onCapturedChunk(buffer.copyOf(read))
             }

@@ -40,7 +40,7 @@ class LiveVoiceCallSessionTest {
     fun callConnectedAfterEndCallDoesNotStartAudioEngine() {
         val socket = FakeSocketClient()
         val engine = FakeAudioEngine()
-        val session = LiveVoiceCallSession(socketClient = socket, audioEngineFactory = { engine })
+        val session = LiveVoiceCallSession(socketClient = socket, audioEngineFactory = { _, _ -> engine })
 
         session.startCall("https://bloom.example.workers.dev", 1, "token", "call-1")
         session.endCall()
@@ -56,7 +56,7 @@ class LiveVoiceCallSessionTest {
     fun onClosedTransitionsSessionToEndedAndStopsEngine() {
         val socket = FakeSocketClient()
         val engine = FakeAudioEngine()
-        val session = LiveVoiceCallSession(socketClient = socket, audioEngineFactory = { engine })
+        val session = LiveVoiceCallSession(socketClient = socket, audioEngineFactory = { _, _ -> engine })
 
         session.startCall("https://bloom.example.workers.dev", 1, "token", "call-2")
         socket.listener?.onEvent(VoiceCallServerEvent.CallConnected("call-2", 180))
@@ -65,5 +65,27 @@ class LiveVoiceCallSessionTest {
         assertEquals(1, engine.starts.get())
         assertEquals(1, engine.stops.get())
         assertEquals(VoiceCallState.Ended("superseded_by_new_call"), session.state.value)
+    }
+
+    @Test
+    fun onAudioEngineErrorTransitionsSessionToFailedAndStopsEngine() {
+        val socket = FakeSocketClient()
+        val engine = FakeAudioEngine()
+        var reportError: ((String) -> Unit)? = null
+        val session = LiveVoiceCallSession(
+            socketClient = socket,
+            audioEngineFactory = { _, onError ->
+                reportError = onError
+                engine
+            }
+        )
+
+        session.startCall("https://bloom.example.workers.dev", 1, "token", "call-3")
+        socket.listener?.onEvent(VoiceCallServerEvent.CallConnected("call-3", 180))
+        reportError?.invoke("audio_record_failed_-3")
+
+        assertEquals(1, engine.stops.get())
+        assertEquals(1, socket.disconnectCalls)
+        assertEquals(VoiceCallState.Failed("audio_record_failed_-3"), session.state.value)
     }
 }

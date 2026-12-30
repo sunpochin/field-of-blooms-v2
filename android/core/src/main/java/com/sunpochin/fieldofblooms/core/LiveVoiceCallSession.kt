@@ -19,8 +19,11 @@ interface CallAudioEngine {
 
 class LiveVoiceCallSession(
     private val socketClient: VoiceCallSocketClient = VoiceCallSocketClient(),
-    private val audioEngineFactory: (onCapturedChunk: (ByteArray) -> Unit) -> CallAudioEngine = { onChunk ->
-        VoiceAudioEngine(onChunk)
+    private val audioEngineFactory: (
+        onCapturedChunk: (ByteArray) -> Unit,
+        onError: (String) -> Unit
+    ) -> CallAudioEngine = { onChunk, onError ->
+        VoiceAudioEngine(onChunk, onError)
     }
 ) : VoiceCallSessionController {
 
@@ -41,9 +44,10 @@ class LiveVoiceCallSession(
             return
         }
 
-        val engine = audioEngineFactory { chunk ->
-            socketClient.sendAudioChunk(chunk)
-        }
+        val engine = audioEngineFactory(
+            { chunk -> socketClient.sendAudioChunk(chunk) },
+            { reason -> finishWithState(VoiceCallState.Failed(reason)) }
+        )
         synchronized(lifecycleLock) {
             ending = false
             engine.setMuted(_isMuted.value)

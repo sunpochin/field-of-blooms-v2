@@ -1,6 +1,6 @@
-// 檔案用途：使用 Android Keystore（EncryptedSharedPreferences）安全儲存伺服器網址、家庭編號與通話密碼。
-// 所在層：android/app；憑證保存邊界，嚴禁寫入明文 log 或允許系統雲端備份。
-// 主要關聯：MainActivity.kt、BloomFirebaseMessagingService.kt、IncomingCallService.kt。
+// 檔案用途：使用 Android Keystore（EncryptedSharedPreferences）安全儲存伺服器網址、家庭編號、通話密碼與待重試 FCM Token。
+// 所在層：android/app；憑證保存邊界，加密失敗時 fail-closed 拒存明文，嚴禁寫入 log 或允許系統雲端備份。
+// 主要關聯：MainActivity.kt、BloomFirebaseMessagingService.kt、DeviceRegistrationCoordinator.kt、IncomingCallService.kt。
 
 package com.sunpochin.fieldofblooms.call
 
@@ -15,41 +15,67 @@ data class DeviceSettings(
     val voiceCallToken: String = "",
     val deviceLabel: String = "Galaxy A55",
     val lastRegisteredAt: String = "",
-    val lastFcmToken: String = ""
+    val lastFcmToken: String = "",
+    val pendingFcmToken: String = ""
 ) {
     val isConfigured: Boolean
         get() = serverBaseUrl.isNotBlank() && voiceCallToken.isNotBlank()
 }
 
 class DeviceSettingsStore(context: Context) {
-    private val prefs: SharedPreferences = createEncryptedPrefs(context.applicationContext)
+    private val prefs: SharedPreferences? = createEncryptedPrefs(context.applicationContext)
 
-    fun load(): DeviceSettings = DeviceSettings(
-        serverBaseUrl = prefs.getString(KEY_SERVER_URL, "").orEmpty(),
-        householdId = prefs.getInt(KEY_HOUSEHOLD_ID, 1).coerceAtLeast(1),
-        voiceCallToken = prefs.getString(KEY_VOICE_TOKEN, "").orEmpty(),
-        deviceLabel = prefs.getString(KEY_DEVICE_LABEL, "Galaxy A55").orEmpty().ifBlank { "Galaxy A55" },
-        lastRegisteredAt = prefs.getString(KEY_LAST_REGISTERED_AT, "").orEmpty(),
-        lastFcmToken = prefs.getString(KEY_LAST_FCM_TOKEN, "").orEmpty()
-    )
+    val isEncryptionAvailable: Boolean
+        get() = prefs != null
 
-    fun saveConfig(serverBaseUrl: String, householdId: Int, voiceCallToken: String, deviceLabel: String) {
-        prefs.edit()
+    fun load(): DeviceSettings {
+        val store = prefs ?: return DeviceSettings()
+        return DeviceSettings(
+            serverBaseUrl = store.getString(KEY_SERVER_URL, "").orEmpty(),
+            householdId = store.getInt(KEY_HOUSEHOLD_ID, 1).coerceAtLeast(1),
+            voiceCallToken = store.getString(KEY_VOICE_TOKEN, "").orEmpty(),
+            deviceLabel = store.getString(KEY_DEVICE_LABEL, "Galaxy A55").orEmpty().ifBlank { "Galaxy A55" },
+            lastRegisteredAt = store.getString(KEY_LAST_REGISTERED_AT, "").orEmpty(),
+            lastFcmToken = store.getString(KEY_LAST_FCM_TOKEN, "").orEmpty(),
+            pendingFcmToken = store.getString(KEY_PENDING_FCM_TOKEN, "").orEmpty()
+        )
+    }
+
+    fun saveConfig(
+        serverBaseUrl: String,
+        householdId: Int,
+        voiceCallToken: String,
+        deviceLabel: String
+    ): Result<Unit> = runCatching {
+        val store = prefs ?: error("裝置加密儲存區無法初始化，已拒絕以明文保存通話密碼")
+        val ok = store.edit()
             .putString(KEY_SERVER_URL, serverBaseUrl.trim().trimEnd('/'))
             .putInt(KEY_HOUSEHOLD_ID, householdId.coerceAtLeast(1))
             .putString(KEY_VOICE_TOKEN, voiceCallToken.trim())
             .putString(KEY_DEVICE_LABEL, deviceLabel.trim().ifBlank { "Galaxy A55" })
-            .apply()
+            .commit()
+        if (!ok) error("寫入加密設定失敗，請重試")
+    }
+
+    fun savePendingFcmToken(fcmToken: String) {
+        val trimmed = fcmToken.trim()
+        if (trimmed.isEmpty()) return
+        prefs?.edit()?.putString(KEY_PENDING_FCM_TOKEN, trimmed)?.apply()
     }
 
     fun saveRegistrationResult(fcmToken: String, registeredAtIso: String) {
-        prefs.edit()
+        val store = prefs ?: return
+        val editor = store.edit()
             .putString(KEY_LAST_FCM_TOKEN, fcmToken)
             .putString(KEY_LAST_REGISTERED_AT, registeredAtIso)
-            .apply()
+        // 僅在伺服器確認接受的是當前待重試 token 時才清除，避免覆蓋剛抵達的新 token。
+        if (store.getString(KEY_PENDING_FCM_TOKEN, "").orEmpty() == fcmToken) {
+            editor.remove(KEY_PENDING_FCM_TOKEN)
+        }
+        editor.apply()
     }
 
-    private fun createEncryptedPrefs(appContext: Context): SharedPreferences =
+    private fun createEncryptedPrefs(appContext: Context): SharedPreferences? =
         runCatching {
             val masterKey = MasterKey.Builder(appContext)
                 .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
@@ -61,10 +87,7 @@ class DeviceSettingsStore(context: Context) {
                 EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
             )
-        }.getOrElse {
-            // 極少數 OEM Keystore 初始化異常時退回私有模式，避免整支電話 App 啟動崩潰。
-            appContext.getSharedPreferences("${PREFS_NAME}_fallback", Context.MODE_PRIVATE)
-        }
+        }.getOrNull()
 
     companion object {
         private const val PREFS_NAME = "bloom_voice_secure_prefs"
@@ -74,5 +97,6 @@ class DeviceSettingsStore(context: Context) {
         private const val KEY_DEVICE_LABEL = "device_label"
         private const val KEY_LAST_REGISTERED_AT = "last_registered_at"
         private const val KEY_LAST_FCM_TOKEN = "last_fcm_token"
+        private const val KEY_PENDING_FCM_TOKEN = "pending_fcm_token"
     }
 }

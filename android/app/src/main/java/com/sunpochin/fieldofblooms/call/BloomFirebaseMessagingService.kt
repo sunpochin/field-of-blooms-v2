@@ -1,6 +1,6 @@
 // 檔案用途：接收 Firebase Cloud Messaging 高優先 data-only 來電訊息與 Token 更新，喚醒 IncomingCallService。
 // 所在層：android/app；系統級推播入口，即使 App 關閉或螢幕鎖定也會由 Play Services 喚起。
-// 主要關聯：IncomingCallPayload.kt、IncomingCallService.kt、DeviceRegistryApi.kt。
+// 主要關聯：IncomingCallPayload.kt、IncomingCallService.kt、DeviceRegistrationCoordinator.kt。
 
 package com.sunpochin.fieldofblooms.call
 
@@ -8,20 +8,13 @@ import android.content.Intent
 import androidx.core.content.ContextCompat
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
-import java.time.Instant
 
 class BloomFirebaseMessagingService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
-        val store = DeviceSettingsStore(applicationContext)
-        val settings = store.load()
-        if (!settings.isConfigured) return
-        Thread {
-            DeviceRegistryApi().registerDevice(settings, token).onSuccess {
-                store.saveRegistrationResult(token, Instant.now().toString())
-            }
-        }.start()
+        // 交給單一序列協調器先持久化 pendingFcmToken 再註冊，避免亂序覆寫與失敗遺失。
+        DeviceRegistrationCoordinator.enqueueRegistration(applicationContext, token)
     }
 
     override fun onMessageReceived(message: RemoteMessage) {

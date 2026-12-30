@@ -26,7 +26,12 @@ export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"
 # 跑單元測試並產出 Debug APK（無 google-services.json 亦可編譯並測試本地響鈴）
 ./android/gradlew -p android :core:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug
 
-# 透過無線 adb 安裝並啟動（將 <IP:PORT> 換成手機無線偵錯顯示的位址）
+# 首次使用無線偵錯需先配對（手機開啟「開發人員選項 → 無線偵錯 → 使用配對碼配對裝置」）：
+adb pair <配對IP:PORT> <6位數配對碼>
+adb connect <連線IP:PORT>
+adb devices
+
+# 透過無線 adb 安裝並啟動（將 <IP:PORT> 換成手機無線偵錯顯示的連線位址）
 adb -s <IP:PORT> install -r android/app/build/outputs/apk/debug/app-debug.apk
 adb -s <IP:PORT> shell am start -n com.sunpochin.fieldofblooms.call/.MainActivity
 ```

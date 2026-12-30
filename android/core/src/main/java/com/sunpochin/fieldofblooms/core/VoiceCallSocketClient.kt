@@ -21,7 +21,8 @@ open class VoiceCallSocketClient(
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build(),
     private val heartbeatIntervalSec: Long = 20L,
-    private val heartbeatTimeoutMs: Long = 60_000L
+    private val heartbeatTimeoutMs: Long = 60_000L,
+    private val handshakeTimeoutMs: Long = 15_000L
 ) {
     interface Listener {
         fun onOpen()
@@ -33,6 +34,8 @@ open class VoiceCallSocketClient(
     private var webSocket: WebSocket? = null
     // 以 AtomicReference 確保跨執行緒（OkHttp onOpen vs 主執行緒 hangup）happens-before 可見性，避免 executor 洩漏。
     private val heartbeatExecutorRef = AtomicReference<ScheduledExecutorService?>(null)
+    // 僅限制握手階段的上限，保持已建立長連線 readTimeout(0)，避免無回應時永久卡在 Connecting。
+    private val handshakeExecutorRef = AtomicReference<ScheduledExecutorService?>(null)
     private val closed = AtomicBoolean(false)
     // 使用單調時鐘 nanoTime 計算心跳間隔，避免通話期間 NTP 或時區校正造成系統時間跳變誤斷話。
     private val lastServerActivityNs = AtomicLong(0L)
@@ -46,12 +49,15 @@ open class VoiceCallSocketClient(
             return
         }
         lastServerActivityNs.set(System.nanoTime())
-        webSocket = client.newWebSocket(request, createWebSocketListener(listener))
+        val ws = client.newWebSocket(request, createWebSocketListener(listener))
+        webSocket = ws
+        startHandshakeTimeout(ws, listener)
     }
 
     internal fun createWebSocketListener(listener: Listener): WebSocketListener =
         object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                stopHandshakeTimeout()
                 if (closed.get()) return
                 lastServerActivityNs.set(System.nanoTime())
                 startHeartbeat(webSocket, listener)
@@ -65,6 +71,7 @@ open class VoiceCallSocketClient(
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                stopHandshakeTimeout()
                 // 伺服器主動關閉（例如 superseded_by_new_call）時必須回覆 close frame 完成握手，
                 // 並透過 closed 閘門確保只通知一次上層收尾，避免前景通知與心跳卡在連線中。
                 val safeCode = normalizeCloseCode(code)
@@ -76,6 +83,7 @@ open class VoiceCallSocketClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                stopHandshakeTimeout()
                 if (closed.compareAndSet(false, true)) {
                     stopHeartbeat()
                     listener.onClosed(reason.ifBlank { "closed_$code" })
@@ -83,6 +91,7 @@ open class VoiceCallSocketClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                stopHandshakeTimeout()
                 if (closed.compareAndSet(false, true)) {
                     stopHeartbeat()
                     val code = response?.code
@@ -101,12 +110,45 @@ open class VoiceCallSocketClient(
     open fun disconnectWithHangup() {
         val ws = webSocket
         webSocket = null
+        stopHandshakeTimeout()
         if (closed.compareAndSet(false, true)) {
             stopHeartbeat()
             // 先送 hangup 讓伺服器立即觸發 endCall 與 D1 統計／記憶寫入，再正常關閉連線。
             ws?.send(VoiceCallProtocol.encodeHangupCommand())
             ws?.close(1000, "client_hangup")
         }
+    }
+
+    private fun startHandshakeTimeout(ws: WebSocket, listener: Listener) {
+        val executor = Executors.newSingleThreadScheduledExecutor()
+        handshakeExecutorRef.getAndSet(executor)?.shutdownNow()
+        if (closed.get()) {
+            stopHandshakeTimeout()
+            return
+        }
+        executor.schedule(
+            {
+                if (closed.compareAndSet(false, true)) {
+                    try {
+                        stopHeartbeat()
+                        ws.cancel()
+                        listener.onFailure("handshake_timeout")
+                    } finally {
+                        executor.shutdown()
+                        handshakeExecutorRef.compareAndSet(executor, null)
+                    }
+                } else {
+                    executor.shutdown()
+                    handshakeExecutorRef.compareAndSet(executor, null)
+                }
+            },
+            handshakeTimeoutMs,
+            TimeUnit.MILLISECONDS
+        )
+    }
+
+    private fun stopHandshakeTimeout() {
+        handshakeExecutorRef.getAndSet(null)?.shutdownNow()
     }
 
     companion object {
