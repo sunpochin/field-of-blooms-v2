@@ -24,7 +24,7 @@
 LINE webhook ─> 身分解析 ─> 管理指令／意圖分類 ─> 每日流程或家人信箱
                                                 │
                                                 ├─> LINE／TTS 語音回覆
-                                                ├─> Gemini／OpenAI（聊天、轉錄、經文解釋）
+                                                ├─> Gemini（聊天、轉錄、經文解釋、排程關心）
                                                 └─> D1 metadata、R2 語音檔
 
 Cron ─> 排程 dispatcher ─> Cloudflare Queue ─> 據點提醒／日間關心／週摘要／清理
@@ -57,7 +57,7 @@ Cron ─> 排程 dispatcher ─> Cloudflare Queue ─> 據點提醒／日間關�
 
 - [`src/db/repo.ts`](../src/db/repo.ts)：D1 查詢／寫入的集中轉接層；資料模型或多租戶 fallback 變更先從這裡開始追。
 - [`src/gemini/`](../src/gemini/)：Gemini API client、提示詞、型別與敏感內容防護邊界。
-- [`src/openai/`](../src/openai/)：OpenAI client；經文解釋等流程的模型轉接。
+- [`src/openai/`](../src/openai/)：OpenAI client；僅保留供 `evals/` 跨模型評測使用（線上回覆已統一走 Gemini）。
 - [`src/line/`](../src/line/)：LINE signature、事件解析、訊息發送與 Rich Menu。
 - [`src/voice/`](../src/voice/)：語音轉發、TTS 與即時語音通話 Durable Object（`VoiceCallRoom`、`liveProtocol`）。
 - [`src/routes/voiceCall.ts`](../src/routes/voiceCall.ts) 與 [`src/routes/voiceCallPage.ts`](../src/routes/voiceCallPage.ts)：客廳平板響鈴 PWA 頁面與 WebSocket 升級路由。
