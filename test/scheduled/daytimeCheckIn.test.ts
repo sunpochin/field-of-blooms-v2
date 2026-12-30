@@ -318,7 +318,11 @@ describe("sendDaytimeCheckIn", () => {
     )
 
     // walk（同時把純氛圍開場提示帶進語音響鈴 greetingPrompt）
-    const ringFetch = vi.fn().mockResolvedValueOnce(new Response("ok"))
+    const ringFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ delivered: 1, callId: "walk-c1" }), { status: 200 })
+      )
     const envWithDo = {
       ...baseEnv,
       VOICE_CALL_ROOM: {

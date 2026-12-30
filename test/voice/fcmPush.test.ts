@@ -175,7 +175,7 @@ describe("fcmPush", () => {
       { callId: "c-1", householdId: 1, reason: "測試" },
       { fetchImpl: fetchMock }
     )
-    expect(result).toEqual({ sent: 0, invalidTokens: [], failed: 0 })
+    expect(result).toEqual({ sent: 0, sentTokens: [], invalidTokens: [], failed: 0 })
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
@@ -231,6 +231,7 @@ describe("fcmPush", () => {
     )
 
     expect(result.sent).toBe(1)
+    expect(result.sentTokens).toEqual([okToken])
     expect(result.failed).toBe(1)
     expect(result.invalidTokens.sort()).toEqual([unregisteredToken, invalidToken].sort())
 

@@ -1094,16 +1094,18 @@ export const listPushDevicesByHousehold = async (
   return res.results ?? []
 }
 
+// 僅更新屬於該 household_id 的裝置時間戳，防止推播期間裝置轉綁至他戶造成的窄窗跨戶寫入。
 export const markPushDevicePushed = async (
   db: D1Database,
+  householdId: number,
   deviceTokens: string[]
 ): Promise<void> => {
   if (deviceTokens.length === 0) return
   const placeholders = deviceTokens.map(() => "?").join(", ")
   await db
     .prepare(
-      `UPDATE push_devices SET last_pushed_at = datetime('now'), updated_at = datetime('now') WHERE device_token IN (${placeholders})`
+      `UPDATE push_devices SET last_pushed_at = datetime('now'), updated_at = datetime('now') WHERE household_id = ? AND device_token IN (${placeholders})`
     )
-    .bind(...deviceTokens)
+    .bind(householdId, ...deviceTokens)
     .run()
 }
