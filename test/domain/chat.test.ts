@@ -204,8 +204,8 @@ describe("generateSutraReply", () => {
     expect(promptArg).toContain("《心經》")
   })
 
-  it("uses GPT instead of Gemini when OPENAI_API_KEY is configured", async () => {
-    vi.mocked(openai.callOpenAi).mockResolvedValue("  《心經》說：色即是空...  ")
+  it("uses Gemini instead of GPT even when OPENAI_API_KEY is configured", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue("  《心經》說：色即是空...  ")
 
     const reply = await generateSutraReply(
       { ...baseEnv, OPENAI_API_KEY: "openai-test-key", OPENAI_TEXT_MODEL: "gpt-5.4-mini" } as Env,
@@ -214,7 +214,19 @@ describe("generateSutraReply", () => {
     )
 
     expect(reply).toBe("《心經》說：色即是空...")
-    expect(openai.callOpenAi).toHaveBeenCalled()
+    expect(gemini.callGemini).toHaveBeenCalled()
+    expect(openai.callOpenAi).not.toHaveBeenCalled()
+  })
+
+  it("returns fallback without calling OpenAI when only OPENAI_API_KEY is configured", async () => {
+    const reply = await generateSutraReply(
+      { OPENAI_API_KEY: "openai-test-key", OPENAI_TEXT_MODEL: "gpt-5.4-mini" } as Env,
+      asD1(fake),
+      "《心經》"
+    )
+
+    expect(reply).toContain("小花田的腦袋突然有點迷糊")
+    expect(openai.callOpenAi).not.toHaveBeenCalled()
     expect(gemini.callGemini).not.toHaveBeenCalled()
   })
 })
@@ -302,8 +314,8 @@ describe("generateQuranReply", () => {
     expect(promptArg).toContain(verse.verseId)
   })
 
-  it("uses GPT instead of Gemini when OPENAI_API_KEY is configured", async () => {
-    vi.mocked(openai.callOpenAi).mockResolvedValue("  今天想跟您分享《古蘭經》裡的一句話……  ")
+  it("uses Gemini instead of GPT even when OPENAI_API_KEY is configured", async () => {
+    vi.mocked(gemini.callGemini).mockResolvedValue("  今天想跟您分享《古蘭經》裡的一句話……  ")
 
     const reply = await generateQuranReply(
       { ...baseEnv, OPENAI_API_KEY: "openai-test-key", OPENAI_TEXT_MODEL: "gpt-5.4-mini" } as Env,
@@ -312,8 +324,8 @@ describe("generateQuranReply", () => {
     )
 
     expect(reply).toBe("今天想跟您分享《古蘭經》裡的一句話……")
-    expect(openai.callOpenAi).toHaveBeenCalled()
-    expect(gemini.callGemini).not.toHaveBeenCalled()
+    expect(gemini.callGemini).toHaveBeenCalled()
+    expect(openai.callOpenAi).not.toHaveBeenCalled()
   })
 })
 

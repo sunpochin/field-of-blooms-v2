@@ -23,7 +23,7 @@ A voice-first daily active-output and companionship AI bot for non-typing senior
 LINE webhook ─> 身分解析 (D1 multi-tenant) ─> 管理指令／意圖分類 ─> 每日流程或家人信箱
                                                                   │
                                                                   ├─> LINE／TTS 語音回覆
-                                                                  ├─> Gemini / OpenAI（聊天、STT、TTS、經文解讀）
+                                                                  ├─> Gemini（聊天、STT、TTS、經文解讀、排程關心）
                                                                   └─> D1 metadata（不存回答原文）、R2 語音檔 (UUID)
 
 Realtime Voice Call (/call, /call/ws)
@@ -153,7 +153,7 @@ npm run deploy
 - `GEMINI_LIVE_MODEL`（可選，預設 `gemini-2.5-flash-native-audio-latest`）
 - `VOICE_CALL_TOKEN`（客廳平板 `/call` 與 `/call/ws` 專屬連線密碼；未設定時強制 fail-closed 回 `503`）
 - `VOICE_CALL_MAX_DURATION_MS`（可選，單通即時通話硬熔斷上限，預設 `180000` ms = 3 分鐘）
-- `OPENAI_API_KEY` / `OPENAI_TEXT_MODEL`（可選，經文解釋優先用 GPT；未設 key 則退回 Gemini）
+- `OPENAI_API_KEY` / `OPENAI_TEXT_MODEL`（可選，僅供 `evals/` 跨模型評測使用；線上回覆已統一走 Gemini）
 - `VOICE_PUBLIC_BASE_URL`
 - `CAREGIVER_NAME` / `GATHERING_PLACE_NAME` / `ELDER_PROFILE_HINT`（可選，用於個人化提示詞與提醒文案）
 - `TELEGRAM_BOT_TOKEN` / `SON_TELEGRAM_CHAT_ID`（可選，僅供 LLM Eval `--notify-telegram` 與 GitHub Actions 評測報告私訊使用；Worker 主程式已移除 Telegram 通道）

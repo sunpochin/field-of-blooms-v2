@@ -15,7 +15,7 @@ LINE Messaging Webhook (/webhook/line)
   ├─> Admin 白名單指令 (狀態 / 設定與功能開關 / 避開主題 / 立即出題 / 跳過今天 / 暫停恢復 / 綁定此群組 / 出題時間 / 打電話 / 統計匯出)
   ├─> 家人語音信箱 (1-on-1 私聊轉交長輩 + 同步推送 mailbox_voice 給同戶客廳平板；群組內自然對話不回音)
   └─> 長輩互動 (dailyFlow + stateMachine + sensitiveFilter + distress red-flag)
-        ├─> Gemini Flash (聊天 / 逐字稿 / 佛道經典 / 日間關心) & OpenAI (經文備援)
+        ├─> Gemini Flash (聊天 / 逐字稿 / 經文解釋 / 日間關心)
         ├─> Gemini TTS (Leda 24kHz PCM → WAV → R2 公開網址)
         └─> LINE Reply (免費優先) → 過期自動退回原目標 Push
 
@@ -40,7 +40,7 @@ Cloudflare Cron (*/10 * * * *)
 
 | 領域 | 採行設計與實測依據 | 排除方案與理由 |
 |---|---|---|
-| **對話引擎（B+C 方案）** | 以 `gemini-2.5-flash` 支援多輪自由聊天、7 天短期記憶、智慧追問與固定按鈕分流；經文解釋支援 `OPENAI_API_KEY` 切換 GPT，未設 key 則無縫退回 Gemini。 | v1 原案「完全不接 AI 自由聊天」過於僵化；改用 B+C 並以雙層測試護欄控管風險。 |
+| **對話引擎（B+C 方案）** | 以 `gemini-2.5-flash` 統一承接多輪自由聊天、7 天短期記憶、智慧追問、經文解釋與排程關心；`src/openai/client.ts` 與 `OPENAI_API_KEY` 僅保留供 `evals/` 跨模型評測使用。 | v1 原案「完全不接 AI 自由聊天」過於僵化；線上改由 Gemini 單一供應商集中運用既有額度，排除於 `chat.ts` 繼續優先分流至 OpenAI。 |
 | **照護安全與隱私隔離** | `sensitiveFilter` 阻擋失智／憂鬱／「妳忘了嗎」等禁詞（聊天上限 500 字、經文 `SCRIPTURE_MAX_REPLY_LENGTH = 900`）；`detectElderDistressSignal` 偵測跌倒／胸痛等紅旗詞即時私訊照護者；告警、週摘要與長輩語音備份優先私訊 `caregiver`，絕不貼進家庭群組；`safeLog` 嚴禁記錄對話原文。 | 將所有訊息統一貼進家庭群組（造成照護告警暴露與回音洗版）；或在 log 中印出使用者語音逐字稿。 |
 | **R2 語音與照片儲存** | `src/config/r2Keys.ts` 集中管理前綴常數與防誤刪護欄：暫存語音固定 `voice/`、`tts/`、`mailbox/`（附 `crypto.randomUUID()` 防枚舉與覆寫）；永久老照片固定 `photos/<householdId>/<uuid>.<ext>` 並以 `config` `prompt_household:<id>` 雙重隔離，免改 D1 schema。`scripts/check-r2-lifecycle.ts` 提供唯讀 lifecycle 檢查與安全範本。**實機注意**：`expire-voice-90d` 規則僅能套用於 `voice/`、`tts/`、`mailbox/`，絕對不可套用於全 bucket（空 prefix）或 `photos/`。 | 僅用日期與 `Date.now()` 當檔名（易遭枚舉與併發覆寫）；或將 lifecycle 刪除規則套用於全 bucket（會誤刪老照片）。 |
 | **排程冪等與 Fail-Loudly** | `scheduled()` 使用 `event.scheduledTime` 避免 >60s 延遲漏發；`tryClaimSlot` / `releaseClaimedSlot` 複用 `config` 表單一 SQLite UPSERT 搶佔 `last_sent_slot`；Queue 採單筆 `ack()`/`retry()` 隔離並於達上限時 `sendOpsAlert`；`sendOpsAlert` 查 D1 失敗時立刻退回 `env` 目標。 | 在 Cron 迴圈直接同步推播所有家庭（會觸發 Workers 50 併發 subrequest 上限）；或 D1 故障時連告警一起失效。 |
@@ -49,6 +49,18 @@ Cloudflare Cron (*/10 * * * *)
 | **即時雙向語音通話（取代 20.4s 串行 Spike）** | 以 Cloudflare Durable Object（`VoiceCallRoom`）結合 WebSocket Hibernation 待機與 Gemini Multimodal Live API（`BidiGenerateContent`）雙向即時串流，搭配客廳平板 PWA 響鈴接聽（零境外來電 7 秒防詐警示與通話費），將原本三段串行（STT→LLM→TTS）實測 **P50=20.4s / P95=23.7s** 瓶頸重構為原生雙向低延遲通話，並設 3 分鐘硬熔斷防出站 WebSocket 長駐計費。 | 維持三段串行 HTTP 語音；或直接接 Twilio 外撥（受台灣電信境外來電 7 秒防詐語音警示干擾且無互動對話）。 |
 | **Open-Source Hygiene** | `wrangler.toml` 與 `.dev.vars` 列入 `.gitignore`；個人化稱呼與據點透過 `CAREGIVER_NAME`、`GATHERING_PLACE_NAME`、`ELDER_PROFILE_HINT` 注入；公開測試與 Eval 一律使用去識別化合成資料。 | 將舊私有儲存庫直接轉公開（歷史 commit 含真實 ID 與家庭細節）。 |
 | **輕量 PR 審查與合併閘門 (`reviewlatch.json`)** | 根目錄僅放無註解純政策檔 `reviewlatch.json`（鎖定 `baseBranches: ["main"]`、`releaseBranches: []`、GitHub Actions `test` `appId: 15368`、`coderabbitai[bot]` `coderabbit` 審查證據與 `squash` 合併），並由 `package.json` 的 `pr:status`、`pr:threads`、`pr:merge`、`agy:review-post` 直接呼叫 `$PATH` 上的共用 `reviewlatch` CLI。`eval` 因有 `paths:` 過濾不列入 `requiredChecks`，以免非 prompt PR 卡死。2026-12-29 起由 `codex` 切為 `coderabbit`，對齊公開 repo 採用 CodeRabbit 的設定，避免政策與實際審查 bot 不一致及 Codex usage limit 卡關。 | 複製整包 `vendor/reviewlatch` 原始碼進專案（違背方案 1 零冗餘瘦身原則）；在公開 `package.json` 硬編本機個人家目錄絕對路徑；或維持鎖定 `chatgpt-codex-connector[bot]` 與公開 repo 的 CodeRabbit 流程脫節。 |
+
+## 2026-12-30 — 線上回覆統一使用 Gemini（保留 OpenAI 僅供 Eval 跨模型評測）
+
+### 設計決策與排除方案
+
+- **線上回覆統一走 Gemini**：`src/domain/chat.ts` 的 `callExplanationModel` 與 `runGuardedReply` 移除 `OPENAI_API_KEY` 優先分流，所有經文解釋（東方智慧／古蘭經／聖經）與排程關心（據點聚會／Duolingo／吃飯／散步）一律改用 `env.GEMINI_API_KEY` 與 `env.GEMINI_TEXT_MODEL`（`gemini-2.5-flash`），即使 Worker 仍存有 `OPENAI_API_KEY` secret 也不再消耗 OpenAI 額度；未設 `GEMINI_API_KEY` 時直接退回保底句。
+- **保留 `src/openai/client.ts` 供 `evals/` 使用**：`evals/run.ts`、`evals/judge.ts` 與 `.github/workflows/eval.yml` 仍保留 OpenAI 作為低頻率的跨模型裁判（Cross-Provider Judge），避免單一廠商盲審；亦不未經使用者核准逕自刪除線上 Worker 的 `OPENAI_API_KEY` secret。
+- **排除方案**：(1) 僅靠 `wrangler secret delete OPENAI_API_KEY` 切換（屬遠端 secret 異動，且若日後補設 key 仍會靜默切回 OpenAI）；(2) 一併刪除 `src/openai/client.ts`（會破壞 `evals/` 的跨模型評測能力）。
+
+### 小朋友版
+
+原本小花田回答聊天用 Gemini，但講故事（經文）和打招呼鬧鐘如果看到抽屜裡有 OpenAI 的鑰匙，就會跑去叫 OpenAI 幫忙。現在我們改好規定：小花田平常說話、講經文和早安問候全部只找 Gemini 幫忙，把我們剩下的 Gemini 額度好好用起來；至於 OpenAI 的工具只留著偶爾當模擬考老師，不會在平常聊天時亂花錢喔！
 
 ## 2026-12-29 — LINE 一鍵新增老照片懷舊題與 R2 防誤刪安全閥
 

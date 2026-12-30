@@ -1,4 +1,4 @@
-// 檔案用途：封裝 OpenAI Chat Completions API 呼叫、逾時中斷與 429/503 重試，作為經文與評測備援模型。
+// 檔案用途：封裝 OpenAI Chat Completions API 呼叫、逾時中斷與 429/503 重試，保留供 evals/ 跨模型評測使用。
 // 所在層：src/openai；隔離外部 OpenAI REST 介面，確保不將對話內容寫入日誌。
 // 主要關聯：src/domain/chat.ts 與 evals/。
 

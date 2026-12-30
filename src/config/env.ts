@@ -47,8 +47,8 @@ export interface Env {
   FCM_CLIENT_EMAIL?: string
   FCM_PRIVATE_KEY?: string
 
-  // 經文解釋（心經／古蘭經按鈕）備援模型。有設定 OPENAI_API_KEY 時優先用 GPT，
-  // 沒設定就沿用 Gemini（GEMINI_TEXT_MODEL）——兩個選項都保留，靠是否設 key 切換。
+  // 線上回覆（含經文解釋與排程關心）已統一使用 Gemini；
+  // OPENAI_API_KEY / OPENAI_TEXT_MODEL 僅保留供 evals/ 跨模型評測使用。
   OPENAI_API_KEY?: string
   OPENAI_TEXT_MODEL?: string
 
