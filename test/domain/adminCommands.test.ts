@@ -448,6 +448,7 @@ describe("handleAdminCommand", () => {
       )
     const envWithDo = {
       ...baseEnv,
+      VOICE_CALL_TOKEN: "tablet-secret",
       VOICE_CALL_ROOM: {
         idFromName: vi.fn((n: string) => n as unknown as DurableObjectId),
         get: vi.fn(() => ({ fetch: ringFetch }))

@@ -1102,6 +1102,22 @@ export const getHouseholdVoiceStatus = async (
   return parseVoiceCallRoomStatus(await response.json())
 }
 
+const FCM_DISPATCH_TIMEOUT_MS = 8_000
+
+const withTimeout = async <T>(promise: Promise<T>, timeoutMs: number): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timeout")), timeoutMs)
+      })
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
 export interface TriggerVoiceRingResult {
   delivered: number
   wsDelivered: number
@@ -1133,31 +1149,35 @@ export const triggerHouseholdVoiceRing = async (
   const callId = data.callId
   let fcmSent = 0
 
-  // FCM 推播失敗或 D1 查詢異常只記安全 log，絕不拖累已經送出的客廳平板響鈴。
+  // 以有界超時包住 FCM 與 D1 收尾：推播失敗或卡頓只記安全 log，絕不拖垮已送出的客廳平板響鈴、webhook 或 Queue。
   if (env.DB && hasFcmConfig(env)) {
     try {
-      const devices = await repo.listPushDevicesByHousehold(env.DB, householdId, "android_fcm")
-      const tokens = devices.map((d) => d.device_token)
-      if (tokens.length > 0) {
-        const fcmResult = await sendFcmIncomingCallPush(env, tokens, {
-          callId,
-          householdId,
-          reason: payload.reason
-        })
-        fcmSent = fcmResult.sent
+      await withTimeout(
+        (async () => {
+          const devices = await repo.listPushDevicesByHousehold(env.DB, householdId, "android_fcm")
+          const tokens = devices.map((d) => d.device_token)
+          if (tokens.length === 0) return
+          const fcmResult = await sendFcmIncomingCallPush(env, tokens, {
+            callId,
+            householdId,
+            reason: payload.reason
+          })
+          fcmSent = fcmResult.sent
 
-        // 失效清理與成功標記彼此隔離：單筆 D1 刪除失敗不可中斷成功裝置的時間戳更新。
-        if (fcmResult.invalidTokens.length > 0) {
-          await Promise.allSettled(
-            fcmResult.invalidTokens.map((invalidToken) =>
-              repo.deletePushDevice(env.DB, householdId, invalidToken)
+          // 失效清理與成功標記彼此隔離：單筆 D1 刪除失敗不可中斷成功裝置的時間戳更新。
+          if (fcmResult.invalidTokens.length > 0) {
+            await Promise.allSettled(
+              fcmResult.invalidTokens.map((invalidToken) =>
+                repo.deletePushDevice(env.DB, householdId, invalidToken)
+              )
             )
-          )
-        }
-        if (fcmResult.sentTokens.length > 0) {
-          await repo.markPushDevicePushed(env.DB, householdId, fcmResult.sentTokens)
-        }
-      }
+          }
+          if (fcmResult.sentTokens.length > 0) {
+            await repo.markPushDevicePushed(env.DB, householdId, fcmResult.sentTokens)
+          }
+        })(),
+        FCM_DISPATCH_TIMEOUT_MS
+      )
     } catch {
       safeLog({ type: "fcm_ring_dispatch_failed", detail: String(householdId) })
     }

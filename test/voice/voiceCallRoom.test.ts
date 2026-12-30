@@ -1046,8 +1046,13 @@ describe("VoiceCallRoom Durable Object", () => {
       "android_fcm"
     )
     expect(remaining).toHaveLength(2)
-    expect(remaining.find((d) => d.device_token === validToken)?.last_pushed_at).not.toBeNull()
-    expect(remaining.find((d) => d.device_token === failedToken)?.last_pushed_at).toBeNull()
+    expect(remaining.map((d) => d.device_token).sort()).toEqual([failedToken, validToken].sort())
+    const validRow = remaining.find((d) => d.device_token === validToken)
+    const failedRow = remaining.find((d) => d.device_token === failedToken)
+    expect(validRow).toBeDefined()
+    expect(failedRow).toBeDefined()
+    expect(validRow?.last_pushed_at).not.toBeNull()
+    expect(failedRow?.last_pushed_at).toBeNull()
 
     // 無 FCM secrets 時向下相容純平板 WebSocket。
     vi.mocked(fcmPush.hasFcmConfig).mockReturnValueOnce(false)
