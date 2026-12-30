@@ -60,19 +60,23 @@ class DeviceSettingsStore(context: Context) {
     fun savePendingFcmToken(fcmToken: String) {
         val trimmed = fcmToken.trim()
         if (trimmed.isEmpty()) return
-        prefs?.edit()?.putString(KEY_PENDING_FCM_TOKEN, trimmed)?.apply()
+        synchronized(pendingTokenLock) {
+            prefs?.edit()?.putString(KEY_PENDING_FCM_TOKEN, trimmed)?.commit()
+        }
     }
 
     fun saveRegistrationResult(fcmToken: String, registeredAtIso: String) {
         val store = prefs ?: return
-        val editor = store.edit()
-            .putString(KEY_LAST_FCM_TOKEN, fcmToken)
-            .putString(KEY_LAST_REGISTERED_AT, registeredAtIso)
-        // 僅在伺服器確認接受的是當前待重試 token 時才清除，避免覆蓋剛抵達的新 token。
-        if (store.getString(KEY_PENDING_FCM_TOKEN, "").orEmpty() == fcmToken) {
-            editor.remove(KEY_PENDING_FCM_TOKEN)
+        synchronized(pendingTokenLock) {
+            val editor = store.edit()
+                .putString(KEY_LAST_FCM_TOKEN, fcmToken)
+                .putString(KEY_LAST_REGISTERED_AT, registeredAtIso)
+            // 以同一把鎖序列化讀寫並使用 commit()，防止舊註冊成功時誤刪剛剛寫入的新 pendingFcmToken。
+            if (store.getString(KEY_PENDING_FCM_TOKEN, "").orEmpty() == fcmToken) {
+                editor.remove(KEY_PENDING_FCM_TOKEN)
+            }
+            editor.commit()
         }
-        editor.apply()
     }
 
     private fun createEncryptedPrefs(appContext: Context): SharedPreferences? =
@@ -90,6 +94,7 @@ class DeviceSettingsStore(context: Context) {
         }.getOrNull()
 
     companion object {
+        private val pendingTokenLock = Any()
         private const val PREFS_NAME = "bloom_voice_secure_prefs"
         private const val KEY_SERVER_URL = "server_base_url"
         private const val KEY_HOUSEHOLD_ID = "household_id"

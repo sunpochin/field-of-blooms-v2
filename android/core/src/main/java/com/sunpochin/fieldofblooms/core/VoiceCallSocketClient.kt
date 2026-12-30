@@ -37,26 +37,33 @@ open class VoiceCallSocketClient(
     // 僅限制握手階段的上限，保持已建立長連線 readTimeout(0)，避免無回應時永久卡在 Connecting。
     private val handshakeExecutorRef = AtomicReference<ScheduledExecutorService?>(null)
     private val closed = AtomicBoolean(false)
+    // 防止 handshake timer 在 onOpen() 已完成之後才安裝，導致健康通話被 15 秒超時誤斷。
+    private val handshakeCompleted = AtomicBoolean(false)
     // 使用單調時鐘 nanoTime 計算心跳間隔，避免通話期間 NTP 或時區校正造成系統時間跳變誤斷話。
     private val lastServerActivityNs = AtomicLong(0L)
 
     open fun connect(url: String, listener: Listener) {
         closed.set(false)
+        handshakeCompleted.set(false)
         // 避免家人填入畸形網址（例如含空白）時 Request.Builder().url() 拋出未捕捉例外造成 App 閃退。
         val request = runCatching { Request.Builder().url(url).build() }.getOrElse {
             closed.set(true)
+            handshakeCompleted.set(true)
             listener.onFailure("invalid_url")
             return
         }
         lastServerActivityNs.set(System.nanoTime())
         val ws = client.newWebSocket(request, createWebSocketListener(listener))
         webSocket = ws
-        startHandshakeTimeout(ws, listener)
+        if (!closed.get() && !handshakeCompleted.get()) {
+            startHandshakeTimeout(ws, listener)
+        }
     }
 
     internal fun createWebSocketListener(listener: Listener): WebSocketListener =
         object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                handshakeCompleted.set(true)
                 stopHandshakeTimeout()
                 if (closed.get()) return
                 lastServerActivityNs.set(System.nanoTime())
@@ -71,6 +78,7 @@ open class VoiceCallSocketClient(
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                handshakeCompleted.set(true)
                 stopHandshakeTimeout()
                 // 伺服器主動關閉（例如 superseded_by_new_call）時必須回覆 close frame 完成握手，
                 // 並透過 closed 閘門確保只通知一次上層收尾，避免前景通知與心跳卡在連線中。
@@ -83,6 +91,7 @@ open class VoiceCallSocketClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                handshakeCompleted.set(true)
                 stopHandshakeTimeout()
                 if (closed.compareAndSet(false, true)) {
                     stopHeartbeat()
@@ -91,6 +100,7 @@ open class VoiceCallSocketClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                handshakeCompleted.set(true)
                 stopHandshakeTimeout()
                 if (closed.compareAndSet(false, true)) {
                     stopHeartbeat()
@@ -121,13 +131,14 @@ open class VoiceCallSocketClient(
 
     private fun startHandshakeTimeout(ws: WebSocket, listener: Listener) {
         val executor = Executors.newSingleThreadScheduledExecutor()
-        handshakeExecutorRef.getAndSet(executor)?.shutdownNow()
-        if (closed.get()) {
-            stopHandshakeTimeout()
-            return
-        }
+        // 先排程再發佈 ref，防止另一執行緒先呼叫 stopHandshakeTimeout() 造成 RejectedExecutionException。
         executor.schedule(
             {
+                if (closed.get() || handshakeCompleted.get()) {
+                    executor.shutdown()
+                    handshakeExecutorRef.compareAndSet(executor, null)
+                    return@schedule
+                }
                 if (closed.compareAndSet(false, true)) {
                     try {
                         stopHeartbeat()
@@ -145,6 +156,10 @@ open class VoiceCallSocketClient(
             handshakeTimeoutMs,
             TimeUnit.MILLISECONDS
         )
+        handshakeExecutorRef.getAndSet(executor)?.shutdownNow()
+        if (closed.get() || handshakeCompleted.get()) {
+            stopHandshakeTimeout()
+        }
     }
 
     private fun stopHandshakeTimeout() {
