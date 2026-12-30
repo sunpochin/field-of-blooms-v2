@@ -36,7 +36,7 @@ class CallAudioRouter(
     private var previousSpeakerphoneOn = false
     private var previousSpeakerVolume = -1
 
-    // 接通前即切換到免持擴音並拉滿通話音量：Android 會依輸出裝置分開記住 STREAM_VOICE_CALL 音量，因此必須先切到喇叭再讀寫音量。
+    // 接通前即切換到免持擴音並拉滿通話音量：Android 會依輸出裝置分開記住 STREAM_VOICE_CALL 音量，因此必須在確認已切到喇叭後才備份並拉滿音量。
     fun activateSpeakerMaxVolume(): Boolean = synchronized(lock) {
         if (!activated) {
             previousMode = backend.getMode()
@@ -45,12 +45,7 @@ class CallAudioRouter(
             runCatching { backend.requestVoiceCallFocus() }
         }
         runCatching { backend.setMode(AudioManager.MODE_IN_COMMUNICATION) }
-        val speakerRouted = runCatching { backend.routeToBuiltinSpeaker() }.getOrDefault(false)
-        if (previousSpeakerVolume < 0) {
-            previousSpeakerVolume = runCatching { backend.getVoiceCallVolume() }.getOrDefault(-1)
-        }
-        applyMaxVoiceCallVolume()
-        return speakerRouted
+        return routeAndMaximizeSpeaker()
     }
 
     // AudioTrack 開始播放後部分 Samsung One UI 機型會重設音訊路由，需於 Connected 狀態再次鎖定擴音與最大音量而不覆寫原備份值。
@@ -59,8 +54,18 @@ class CallAudioRouter(
             return activateSpeakerMaxVolume()
         }
         runCatching { backend.setMode(AudioManager.MODE_IN_COMMUNICATION) }
+        return routeAndMaximizeSpeaker()
+    }
+
+    private fun routeAndMaximizeSpeaker(): Boolean {
         val speakerRouted = runCatching { backend.routeToBuiltinSpeaker() }.getOrDefault(false)
-        applyMaxVoiceCallVolume()
+        // 僅在確認已成功切入擴音喇叭後才備份與放大音量，避免切換失敗時誤把聽筒音量寫成擴音備份並拉滿聽筒。
+        if (speakerRouted) {
+            if (previousSpeakerVolume < 0) {
+                previousSpeakerVolume = runCatching { backend.getVoiceCallVolume() }.getOrDefault(-1)
+            }
+            applyMaxVoiceCallVolume()
+        }
         return speakerRouted
     }
 

@@ -111,4 +111,25 @@ class CallAudioRouterTest {
         router.release()
         assertEquals(countAfterFirstRelease, backend.events.size)
     }
+
+    @Test
+    fun failedInitialSpeakerRouteDoesNotTouchEarpieceVolumeAndRetrySavesSpeakerVolume() {
+        val backend = FakeRoutingBackend()
+        backend.routeSucceeds = false
+        val router = CallAudioRouter(backend)
+
+        assertFalse(router.activateSpeakerMaxVolume())
+        assertEquals("初次切擴音失敗時不可改動聽筒音量", 6, backend.earpieceVolume)
+        assertEquals("初次切擴音失敗時不可改動喇叭音量", 9, backend.speakerVolume)
+
+        // Connected 重試成功後才備份真實喇叭音量(9)並拉滿至 15。
+        backend.routeSucceeds = true
+        assertTrue(router.ensureSpeakerMaxVolume())
+        assertEquals(15, backend.speakerVolume)
+        assertEquals(6, backend.earpieceVolume)
+
+        router.release()
+        assertEquals("掛斷後應還原喇叭原本音量(9)而非聽筒音量(6)", 9, backend.speakerVolume)
+        assertEquals("聽筒音量自始至終不可被改動", 6, backend.earpieceVolume)
+    }
 }
