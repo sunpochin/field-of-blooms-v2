@@ -28,9 +28,15 @@ object DeviceRegistrationCoordinator {
                 onComplete?.invoke(Result.failure(IllegalStateException("尚未設定伺服器網址或通話密碼")))
                 return@execute
             }
-            val result = api.registerDevice(latestSettings, fcmToken)
+            if (latestSettings.pendingFcmToken.isBlank() && latestSettings.lastFcmToken == fcmToken) {
+                onComplete?.invoke(Result.success(Unit))
+                return@execute
+            }
+            // 送出 HTTP 前讀取最新 pendingFcmToken，避免佇列中較舊任務拿過期 token 覆蓋或清除新 token 的補註冊狀態。
+            val targetToken = latestSettings.pendingFcmToken.ifBlank { fcmToken }
+            val result = api.registerDevice(latestSettings, targetToken)
             result.onSuccess {
-                store.saveRegistrationResult(fcmToken, Instant.now().toString())
+                store.saveRegistrationResult(targetToken, Instant.now().toString())
             }
             onComplete?.invoke(result)
         }
@@ -43,6 +49,16 @@ object DeviceRegistrationCoordinator {
         val store = DeviceSettingsStore(context.applicationContext)
         val settings = store.load()
         if (!settings.isConfigured || settings.pendingFcmToken.isBlank()) return
-        enqueueRegistration(context, settings.pendingFcmToken, onComplete)
+        // 重試不重寫 pendingFcmToken，避免啟動時讀到舊 token A 卻覆蓋同時抵達的新 token B。
+        executor.execute {
+            val latestSettings = store.load()
+            val tokenToRegister = latestSettings.pendingFcmToken
+            if (!latestSettings.isConfigured || tokenToRegister.isBlank()) return@execute
+            val result = api.registerDevice(latestSettings, tokenToRegister)
+            result.onSuccess {
+                store.saveRegistrationResult(tokenToRegister, Instant.now().toString())
+            }
+            onComplete?.invoke(result)
+        }
     }
 }
