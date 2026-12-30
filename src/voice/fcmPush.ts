@@ -12,6 +12,23 @@ const DEFAULT_RING_TIMEOUT_MS = 90_000
 // Google OAuth2 access token 有效期為 60 分鐘；提前 10 分鐘換發避免臨界過期導致來電失敗。
 const ACCESS_TOKEN_CACHE_TTL_MS = 50 * 60 * 1000
 const JWT_EXPIRES_IN_SEC = 3600
+// 為 OAuth 與 FCM 外部請求加上硬超時，避免第三方端點卡頓拖垮 LINE webhook 回覆或排程 Queue ack。
+const DEFAULT_FCM_REQUEST_TIMEOUT_MS = 5_000
+
+const fetchWithTimeout = async (
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs = DEFAULT_FCM_REQUEST_TIMEOUT_MS
+): Promise<Response> => {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetchImpl(url, { ...init, signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 const utf8Encoder = new TextEncoder()
 
@@ -38,6 +55,7 @@ export interface FcmIncomingCallPayload {
 
 export interface FcmPushResult {
   sent: number
+  sentTokens: string[]
   invalidTokens: string[]
   failed: number
 }
@@ -141,7 +159,7 @@ export const getFcmAccessToken = async (env: Env, deps: FcmPushDeps = {}): Promi
     grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
     assertion
   })
-  const response = await fetchImpl(GOOGLE_OAUTH_TOKEN_URL, {
+  const response = await fetchWithTimeout(fetchImpl, GOOGLE_OAUTH_TOKEN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: form.toString()
@@ -221,7 +239,7 @@ export const sendFcmIncomingCallPush = async (
   deps: FcmPushDeps = {}
 ): Promise<FcmPushResult> => {
   if (!hasFcmConfig(env) || tokens.length === 0) {
-    return { sent: 0, invalidTokens: [], failed: 0 }
+    return { sent: 0, sentTokens: [], invalidTokens: [], failed: 0 }
   }
 
   const projectId = env.FCM_PROJECT_ID?.trim() ?? ""
@@ -231,12 +249,13 @@ export const sendFcmIncomingCallPush = async (
 
   let sent = 0
   let failed = 0
+  const sentTokens: string[] = []
   const invalidTokens: string[] = []
 
   await Promise.all(
     tokens.map(async (deviceToken) => {
       try {
-        const res = await fetchImpl(endpoint, {
+        const res = await fetchWithTimeout(fetchImpl, endpoint, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${accessToken}`,
@@ -246,6 +265,7 @@ export const sendFcmIncomingCallPush = async (
         })
         if (res.ok) {
           sent++
+          sentTokens.push(deviceToken)
           return
         }
         const errText = await res.text()
@@ -266,5 +286,5 @@ export const sendFcmIncomingCallPush = async (
     status: sent,
     detail: `invalid=${invalidTokens.length},failed=${failed}`
   })
-  return { sent, invalidTokens, failed }
+  return { sent, sentTokens, invalidTokens, failed }
 }

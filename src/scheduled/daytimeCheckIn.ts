@@ -185,10 +185,18 @@ export const sendDaytimeCheckIn = async (
       })
       if (!ringResult) {
         safeLog({ type: "walk_voice_ring_failed", detail: String(householdId) })
-        await sendOpsAlert("大廳散步來電響鈴回應異常，未能喚醒客廳平板", env, householdId)
+        await sendOpsAlert(
+          "大廳散步來電響鈴回應異常，未能喚醒客廳平板或 Android 手機",
+          env,
+          householdId
+        )
       } else if (ringResult.delivered === 0) {
         safeLog({ type: "walk_voice_ring_undelivered", detail: String(householdId) })
-        await sendOpsAlert("大廳散步來電響鈴未送達（目前沒有在線待機的客廳平板）", env, householdId)
+        await sendOpsAlert(
+          "大廳散步來電響鈴未送達（目前沒有在線待機的客廳平板或已註冊的 Android 手機）",
+          env,
+          householdId
+        )
       }
     } catch {
       safeLog({ type: "walk_voice_ring_failed", detail: String(householdId) })

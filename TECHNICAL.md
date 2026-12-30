@@ -471,3 +471,18 @@ Upgraded the `/call` living-room tablet PWA to support iPadOS "Add to Home Scree
    - 使用 Web Crypto（RSASSA-PKCS1-v1_5 / SHA-256）簽署 Google Service Account JWT 換取 OAuth2 access token（依 `projectId:clientEmail` 快取 50 分鐘）。
    - 訊息刻意採高優先 **data-only** 格式（`android.priority: "HIGH"`、`ttl: "60s"`，不帶 `notification` 欄位），確保 Android 在鎖螢幕或背景時能觸發 `FirebaseMessagingService.onMessageReceived` 喚醒全螢幕來電。
    - **部署前提與波次邊界**：須以 `wrangler secret put` 設定 `FCM_PROJECT_ID`、`FCM_CLIENT_EMAIL` 與 `FCM_PRIVATE_KEY`（缺漏時安全回傳零筆，不拋錯）；`safeLog` 僅記錄統計數字，嚴禁印出私鑰、JWT 或完整 token。本 Wave 1 **尚未**串接 `triggerHouseholdVoiceRing` 主動喚醒與 Durable Object `/internal/decline` 房間廣播（由 Wave 2 `#36` 接續完成）。
+
+---
+
+## 2026-12-30 — 雙通道來電喚醒串接與拒接同步（Wave 2，對應 `#36`）
+
+### 中文版
+
+1. **雙通道喚醒（`src/voice/voiceCallRoom.ts`）**：
+   - `triggerHouseholdVoiceRing` 先透過 Durable Object `/internal/ring` 取得 `callId` 與 `wsDelivered`，若已設定 `FCM_*` secrets 且 D1 有 `android_fcm` 裝置，立即以**同一組 `callId`** 呼叫 `sendFcmIncomingCallPush`。
+   - 遇 FCM 回報 `invalidTokens`（`404`/`UNREGISTERED`/無效 token）自動呼叫 `repo.deletePushDevice` 清理失效裝置，並以 `repo.markPushDevicePushed` 更新有效裝置最後推播時間。
+   - 整個 FCM 流程包在 `try/catch`（僅記安全 log），絕不影響已送出的客廳平板響鈴或 LINE 排程推播。
+2. **拒接跨裝置同步（DO `POST /internal/decline`）**：
+   - Android 手機按掛斷／拒接後呼叫 `/call/decline` 轉發至此端點；僅在 `callId` 相符（或無進行中 `pendingRing`）時清除 `pendingRing` 並廣播 `call_declined` 停止客廳平板響鈴，避免誤關新一通來電。
+3. **管理員與排程回饋細化（`src/domain/adminCommands.ts`、`src/scheduled/daytimeCheckIn.ts`）**：
+   - `打電話` 指令明確區分並回報客廳平板與 Android 手機各自的觸達台數；若雙通道皆為 0，提示檢查平板連線與手機註冊狀態（嚴禁在群組輸出任何 `VOICE_CALL_TOKEN`）。

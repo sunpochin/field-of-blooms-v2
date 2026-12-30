@@ -603,7 +603,11 @@ describe("push_devices repository", () => {
     expect(androidOnly[0]?.device_label).toBe("媽媽的 Galaxy A55")
     expect(androidOnly[0]?.last_pushed_at).toBeNull()
 
-    await repo.markPushDevicePushed(asD1(fake), [tokenAndroid])
+    await repo.markPushDevicePushed(asD1(fake), 2, [tokenAndroid])
+    const afterWrongHh = await repo.listPushDevicesByHousehold(asD1(fake), 1, "android_fcm")
+    expect(afterWrongHh[0]?.last_pushed_at).toBeNull()
+
+    await repo.markPushDevicePushed(asD1(fake), 1, [tokenAndroid])
     const afterPush = await repo.listPushDevicesByHousehold(asD1(fake), 1, "android_fcm")
     expect(afterPush[0]?.last_pushed_at).not.toBeNull()
 
