@@ -98,6 +98,7 @@ const formatSettingsSummary = (
     `  - 經文：${formatWisdomList(s.enabledWisdomTraditions)}`,
     `  - 吃飯關心：${onOff(s.enableMealCheckIn)}`,
     `  - 散步關心：${onOff(s.enableWalkCheckIn)}`,
+    `・晚間來電：${s.enableDailyVoiceCall ? "開啟（每日 20:10）" : "關閉"}`,
     `・據點提醒：${gatheringStatus}`,
     `・看護設定：${caregiverStatus}`,
     `・避開主題：${topicsStatus}`,

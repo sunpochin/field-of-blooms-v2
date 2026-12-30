@@ -11,6 +11,7 @@ export { VoiceCallRoom } from "./voice/voiceCallRoom"
 import { sendWeeklyDigest } from "./scheduled/weeklyDigest"
 import { sendReheGatheringReminder } from "./scheduled/reheGathering"
 import { hasEnabledDaytimeCheckIn, sendDaytimeCheckIn } from "./scheduled/daytimeCheckIn"
+import { sendDailyVoiceCall } from "./scheduled/dailyVoiceCall"
 import {
   currentHourTaipei,
   currentMinuteTaipei,
@@ -38,6 +39,9 @@ const CHAT_TURN_PURGE_MINUTE = 10
 const QUEUE_MAX_ATTEMPTS = 3
 const MORNING_REMINDER_HOUR = 8
 const MORNING_REMINDER_MINUTE = 30
+// 長輩固定 20:00 量完血壓，20:10 避開吃飯、洗澡與週日 20:00 週摘要窗口，每天固定來電關心。
+const DAILY_VOICE_CALL_HOUR = 20
+const DAILY_VOICE_CALL_MINUTE = 10
 
 const enqueueTasks = async (env: Env, messages: TaskQueueMessage[]): Promise<void> => {
   if (messages.length === 0) return
@@ -84,10 +88,19 @@ export const runScheduled = async (env: Env, scheduledDate: Date = new Date()): 
 
   const weekday = currentWeekdayTaipei(scheduledDate)
   const isMorningSlot = hour === MORNING_REMINDER_HOUR && minute === MORNING_REMINDER_MINUTE
-  if (!isMorningSlot && minute !== 0) return
+  const isDailyVoiceCallSlot = hour === DAILY_VOICE_CALL_HOUR && minute === DAILY_VOICE_CALL_MINUTE
+  if (!isMorningSlot && !isDailyVoiceCallSlot && minute !== 0) return
 
   // 一次批次載入所有未暫停家庭與設定，避免同一輪 cron 重複查 D1。
   const activeHouseholds: ActiveHouseholdSettings[] = await listActiveHouseholdSettings(env.DB)
+
+  if (isDailyVoiceCallSlot) {
+    const callIds = activeHouseholds
+      .filter(({ settings }) => settings.enableDailyVoiceCall)
+      .map((h) => h.householdId)
+    await enqueueHouseholdTasks(env, "sendDailyVoiceCall", callIds, slotKey)
+    return
+  }
 
   if (isMorningSlot) {
     const gatheringIds: number[] = []
@@ -153,6 +166,8 @@ export default {
             message.body.hour,
             message.body.slotKey
           )
+        } else if (message.body.action === "sendDailyVoiceCall") {
+          await sendDailyVoiceCall(env, env.DB, message.body.householdId, message.body.slotKey)
         } else if (message.body.action === "purgeOldChatTurns") {
           await purgeOldChatTurns(env.DB)
         } else {

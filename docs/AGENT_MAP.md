@@ -67,7 +67,7 @@ Cron ─> 排程 dispatcher ─> Cloudflare Queue ─> 據點提醒／日間關�
 
 ### 排程與資料庫
 
-- [`src/scheduled/`](../src/scheduled/)：`daytimeCheckIn`、據點聚會提醒（`reheGathering`）、週摘要（`weeklyDigest`）等 Queue 工作。
+- [`src/scheduled/`](../src/scheduled/)：`daytimeCheckIn`、`dailyVoiceCall`（20:10 固定晚間來電）、據點聚會提醒（`reheGathering`）、週摘要（`weeklyDigest`）等 Queue 工作。
 - [`migrations/`](../migrations/)：D1 migration 與 seed；資料表、權限或健康照護資料變更前必須遵守 `AGENTS.md` 的 migration approval rule。
 - [`src/config/env.ts`](../src/config/env.ts)：Worker bindings 與環境變數型別；新增 binding 時同步檢查 `wrangler.toml.example`。
 - [`evals/`](../evals/)：兩層式輕量 LLM Eval 測試套件（`cases.ts`、`cli.ts`、`graders.ts`、`judge.ts`、`report.ts`、`run.ts`）與預設追蹤基準線（`evals/baselines/README.md`），透過 `eval:dry`、`eval:check`、`eval:baseline` 直接驗證線上 prompt 與安全規則。

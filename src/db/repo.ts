@@ -80,6 +80,7 @@ export interface ResolvedHouseholdSettings extends OptionalPersonaSettings {
   enableDuolingo: boolean
   enableMealCheckIn: boolean
   enableWalkCheckIn: boolean
+  enableDailyVoiceCall: boolean
   enableGatheringReminder: boolean
   gatheringWeekdays: number[]
   enabledWisdomTraditions: WisdomTradition[]
@@ -269,6 +270,7 @@ const sanitizeHouseholdSettingsObject = (obj: {
     "enableDuolingo",
     "enableMealCheckIn",
     "enableWalkCheckIn",
+    "enableDailyVoiceCall",
     "enableGatheringReminder"
   ] as const) {
     if (typeof obj[k] === "boolean") res[k] = obj[k]
@@ -311,7 +313,7 @@ export const resolveHouseholdSettings = (
   householdId: number,
   raw?: HouseholdSettings | null
 ): ResolvedHouseholdSettings => {
-  // 只有預設家庭 (1) 保留既有照護習慣預設值（含每日樓下大廳散步與具體作息關心）；第 2 戶起採中性保守預設（opt-in），避免誤推看護或特定宗教／生活習慣提醒。
+  // 只有預設家庭 (1) 保留既有照護習慣預設值（含每日樓下大廳散步文字關心與 20:10 固定晚間來電）；第 2 戶起採中性保守預設（opt-in），避免誤推看護、特定宗教或夜間自動響鈴。
   const defaults: ResolvedHouseholdSettings =
     householdId === DEFAULT_HOUSEHOLD_ID
       ? {
@@ -319,10 +321,12 @@ export const resolveHouseholdSettings = (
           enableDuolingo: true,
           enableMealCheckIn: true,
           enableWalkCheckIn: true,
+          enableDailyVoiceCall: true,
           enableGatheringReminder: true,
           gatheringWeekdays: [3, 4],
           enabledWisdomTraditions: ["quran", "bible", "sutra"],
-          daytimeCheckInHours: [8, 13, 16, 19],
+          // 移除 19:00 時段，避免與 20:00 量血壓與 20:10 固定語音來電打架。
+          daytimeCheckInHours: [8, 13, 16],
           avoidTopics: []
         }
       : {
@@ -330,6 +334,7 @@ export const resolveHouseholdSettings = (
           enableDuolingo: false,
           enableMealCheckIn: true,
           enableWalkCheckIn: false,
+          enableDailyVoiceCall: false,
           enableGatheringReminder: false,
           gatheringWeekdays: [],
           enabledWisdomTraditions: [],
