@@ -172,13 +172,9 @@ open class VoiceCallSocketClient(
     }
 
     private fun startHeartbeat(ws: WebSocket, listener: Listener) {
+        if (closed.get()) return
         val executor = Executors.newSingleThreadScheduledExecutor()
-        heartbeatExecutorRef.getAndSet(executor)?.shutdownNow()
-        // 雙重檢查：若在建立與安裝期間已被其他執行緒標記關閉，立刻關閉新 executor 防止永久洩漏。
-        if (closed.get()) {
-            stopHeartbeat()
-            return
-        }
+        // 先完成排程再發布至 heartbeatExecutorRef，避免掛斷同時呼叫 stopHeartbeat() 關閉 executor 而拋出 RejectedExecutionException。
         executor.scheduleAtFixedRate(
             {
                 if (closed.get()) {
@@ -212,6 +208,11 @@ open class VoiceCallSocketClient(
             heartbeatIntervalSec,
             TimeUnit.SECONDS
         )
+        heartbeatExecutorRef.getAndSet(executor)?.shutdownNow()
+        // 雙重檢查：若在建立與安裝期間已被其他執行緒標記關閉，立刻關閉新 executor 防止永久洩漏。
+        if (closed.get()) {
+            stopHeartbeat()
+        }
     }
 
     private fun stopHeartbeat() {
