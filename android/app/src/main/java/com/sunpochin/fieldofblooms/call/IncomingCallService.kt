@@ -63,6 +63,7 @@ data class ActiveCallUiState(
 class IncomingCallService : Service() {
 
     private val ringtonePlayer = PhoneRingtonePlayer()
+    private val callAudioRouter by lazy { CallAudioRouter(applicationContext) }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var voiceSession: LiveVoiceCallSession? = null
@@ -115,6 +116,8 @@ class IncomingCallService : Service() {
         val previous = voiceSession
         voiceSession = null
         previous?.endCall()
+        // 必須等 AudioTrack 停止後才解除擴音與通話模式，避免掛斷瞬間音訊跳回聽筒或爆音。
+        callAudioRouter.release()
     }
 
     private fun handleIncomingCall(intent: Intent) {
@@ -271,6 +274,8 @@ class IncomingCallService : Service() {
         }
         val session = LiveVoiceCallSession()
         voiceSession = session
+        // 開啟 AudioRecord/AudioTrack 前即鎖定免持擴音與最大音量，避免 Android 預設將 USAGE_VOICE_COMMUNICATION 導向聽筒。
+        callAudioRouter.activateSpeakerMaxVolume()
 
         val muteJob = serviceScope.launch {
             session.isMuted.collect { muted ->
@@ -288,8 +293,11 @@ class IncomingCallService : Service() {
                         _uiState.value = _uiState.value.copy(statusText = "正在連線小花田…")
                     }
                     is VoiceCallState.Connected -> {
+                        // AudioTrack 開始播放後再次確認擴音與最大音量未被系統音訊策略重置。
+                        val speakerOn = callAudioRouter.ensureSpeakerMaxVolume()
+                        val speakerLabel = if (speakerOn) "・擴音最大聲" else ""
                         _uiState.value = _uiState.value.copy(
-                            statusText = "已接通，請直接說話（最長 ${state.maxDurationSec / 60} 分鐘）"
+                            statusText = "已接通$speakerLabel，請直接說話（最長 ${state.maxDurationSec / 60} 分鐘）"
                         )
                     }
                     is VoiceCallState.Ended -> {
