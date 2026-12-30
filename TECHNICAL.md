@@ -72,7 +72,7 @@ Cloudflare Cron (*/10 * * * *)
 1. **預設排程調整（`src/db/repo.ts`）**：household `1` 的 `daytimeCheckInHours` 由 `[8, 13, 16, 19]` 改為 `[8, 13, 16]`；新增 `enableDailyVoiceCall` 設定（household `1` 預設 `true`，household `2+` 預設 `false`，採保守 opt-in 避免誤撥他戶）。
 2. **獨立 20:10 固定來電（`src/scheduled/dailyVoiceCall.ts`、`src/index.ts`、`src/config/env.ts`）**：沿用既有 `*/10 * * * *` Cron，於台北時間 `20:10`（長輩 `20:00` 量完血壓後、避開吃飯洗澡與週日 `20:00` 週摘要）派送 `sendDailyVoiceCall` Queue 任務；採 `daily_voice_call` slot 冪等去重，響鈴失敗或未送達時 `sendOpsAlert` 但不拋錯重試（避免連環響鈴擾民）。
 3. **與日間文字輪替解耦（`src/scheduled/daytimeCheckIn.ts`）**：移除 `reminderType === "walk"` 後的自動響鈴副作用，保留原本的散步文字關心，避免遇週三／週四聚會時段減少造成來電時間漂移或漏撥。
-4. **管理員查詢（`src/domain/adminCommands.ts`）**：`設定` 摘要新增 `晚間來電：開啟（每日 20:10）／關閉`。
+4. **管理員查詢與開關（`src/domain/adminCommands.ts`）**：`設定` 摘要新增 `晚間來電：開啟（每日 20:10）／關閉`，並支援 `開啟 晚間來電`／`關閉 晚間來電`（不混入日間關心時段提示，第 2 戶亦可透過 LINE opt-in）。
 
 ### 小朋友版
 
