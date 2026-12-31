@@ -15,7 +15,7 @@ LINE Messaging Webhook (/webhook/line)
   ├─> Admin 白名單指令 (狀態 / 設定與功能開關 / 避開主題 / 立即出題 / 跳過今天 / 暫停恢復 / 綁定此群組 / 出題時間 / 打電話 / 統計匯出)
   ├─> 家人語音信箱 (1-on-1 私聊轉交長輩 + 同步推送 mailbox_voice 給同戶客廳平板；群組內自然對話不回音)
   └─> 長輩互動 (dailyFlow + stateMachine + sensitiveFilter + distress red-flag)
-        ├─> Gemini Flash (聊天 / 逐字稿 / 佛道經典 / 日間關心) & OpenAI (經文備援)
+        ├─> Gemini Flash (聊天 / 逐字稿 / 經文解釋 / 日間關心)
         ├─> Gemini TTS (Leda 24kHz PCM → WAV → R2 公開網址)
         └─> LINE Reply (免費優先) → 過期自動退回原目標 Push
 
@@ -40,7 +40,7 @@ Cloudflare Cron (*/10 * * * *)
 
 | 領域 | 採行設計與實測依據 | 排除方案與理由 |
 |---|---|---|
-| **對話引擎（B+C 方案）** | 以 `gemini-2.5-flash` 支援多輪自由聊天、7 天短期記憶、智慧追問與固定按鈕分流；經文解釋支援 `OPENAI_API_KEY` 切換 GPT，未設 key 則無縫退回 Gemini。 | v1 原案「完全不接 AI 自由聊天」過於僵化；改用 B+C 並以雙層測試護欄控管風險。 |
+| **對話引擎（B+C 方案）** | 以 `gemini-2.5-flash` 統一承接多輪自由聊天、7 天短期記憶、智慧追問、經文解釋與排程關心；`src/openai/client.ts` 與 `OPENAI_API_KEY` 僅保留供 `evals/` 跨模型評測使用。 | v1 原案「完全不接 AI 自由聊天」過於僵化；線上改由 Gemini 單一供應商集中運用既有額度，排除於 `chat.ts` 繼續優先分流至 OpenAI。 |
 | **照護安全與隱私隔離** | `sensitiveFilter` 阻擋失智／憂鬱／「妳忘了嗎」等禁詞（聊天上限 500 字、經文 `SCRIPTURE_MAX_REPLY_LENGTH = 900`）；`detectElderDistressSignal` 偵測跌倒／胸痛等紅旗詞即時私訊照護者；告警、週摘要與長輩語音備份優先私訊 `caregiver`，絕不貼進家庭群組；`safeLog` 嚴禁記錄對話原文。 | 將所有訊息統一貼進家庭群組（造成照護告警暴露與回音洗版）；或在 log 中印出使用者語音逐字稿。 |
 | **R2 語音與照片儲存** | `src/config/r2Keys.ts` 集中管理前綴常數與防誤刪護欄：暫存語音固定 `voice/`、`tts/`、`mailbox/`（附 `crypto.randomUUID()` 防枚舉與覆寫）；永久老照片固定 `photos/<householdId>/<uuid>.<ext>` 並以 `config` `prompt_household:<id>` 雙重隔離，免改 D1 schema。`scripts/check-r2-lifecycle.ts` 提供唯讀 lifecycle 檢查與安全範本。**實機注意**：`expire-voice-90d` 規則僅能套用於 `voice/`、`tts/`、`mailbox/`，絕對不可套用於全 bucket（空 prefix）或 `photos/`。 | 僅用日期與 `Date.now()` 當檔名（易遭枚舉與併發覆寫）；或將 lifecycle 刪除規則套用於全 bucket（會誤刪老照片）。 |
 | **排程冪等與 Fail-Loudly** | `scheduled()` 使用 `event.scheduledTime` 避免 >60s 延遲漏發；`tryClaimSlot` / `releaseClaimedSlot` 複用 `config` 表單一 SQLite UPSERT 搶佔 `last_sent_slot`；Queue 採單筆 `ack()`/`retry()` 隔離並於達上限時 `sendOpsAlert`；`sendOpsAlert` 查 D1 失敗時立刻退回 `env` 目標。 | 在 Cron 迴圈直接同步推播所有家庭（會觸發 Workers 50 併發 subrequest 上限）；或 D1 故障時連告警一起失效。 |
@@ -49,6 +49,18 @@ Cloudflare Cron (*/10 * * * *)
 | **即時雙向語音通話（取代 20.4s 串行 Spike）** | 以 Cloudflare Durable Object（`VoiceCallRoom`）結合 WebSocket Hibernation 待機與 Gemini Multimodal Live API（`BidiGenerateContent`）雙向即時串流，搭配客廳平板 PWA 響鈴接聽（零境外來電 7 秒防詐警示與通話費），將原本三段串行（STT→LLM→TTS）實測 **P50=20.4s / P95=23.7s** 瓶頸重構為原生雙向低延遲通話，並設 3 分鐘硬熔斷防出站 WebSocket 長駐計費。 | 維持三段串行 HTTP 語音；或直接接 Twilio 外撥（受台灣電信境外來電 7 秒防詐語音警示干擾且無互動對話）。 |
 | **Open-Source Hygiene** | `wrangler.toml` 與 `.dev.vars` 列入 `.gitignore`；個人化稱呼與據點透過 `CAREGIVER_NAME`、`GATHERING_PLACE_NAME`、`ELDER_PROFILE_HINT` 注入；公開測試與 Eval 一律使用去識別化合成資料。 | 將舊私有儲存庫直接轉公開（歷史 commit 含真實 ID 與家庭細節）。 |
 | **輕量 PR 審查與合併閘門 (`reviewlatch.json`)** | 根目錄僅放無註解純政策檔 `reviewlatch.json`（鎖定 `baseBranches: ["main"]`、`releaseBranches: []`、GitHub Actions `test` `appId: 15368`、`coderabbitai[bot]` `coderabbit` 審查證據與 `squash` 合併），並由 `package.json` 的 `pr:status`、`pr:threads`、`pr:merge`、`agy:review-post` 直接呼叫 `$PATH` 上的共用 `reviewlatch` CLI。`eval` 因有 `paths:` 過濾不列入 `requiredChecks`，以免非 prompt PR 卡死。2026-12-29 起由 `codex` 切為 `coderabbit`，對齊公開 repo 採用 CodeRabbit 的設定，避免政策與實際審查 bot 不一致及 Codex usage limit 卡關。 | 複製整包 `vendor/reviewlatch` 原始碼進專案（違背方案 1 零冗餘瘦身原則）；在公開 `package.json` 硬編本機個人家目錄絕對路徑；或維持鎖定 `chatgpt-codex-connector[bot]` 與公開 repo 的 CodeRabbit 流程脫節。 |
+
+## 2026-12-30 — 線上回覆統一使用 Gemini（保留 OpenAI 僅供 Eval 跨模型評測）
+
+### 設計決策與排除方案
+
+- **線上回覆統一走 Gemini**：`src/domain/chat.ts` 的 `callExplanationModel` 與 `runGuardedReply` 移除 `OPENAI_API_KEY` 優先分流，所有經文解釋（東方智慧／古蘭經／聖經）與排程關心（據點聚會／Duolingo／吃飯／散步）一律改用 `env.GEMINI_API_KEY` 與 `env.GEMINI_TEXT_MODEL`（`gemini-2.5-flash`），即使 Worker 仍存有 `OPENAI_API_KEY` secret 也不再消耗 OpenAI 額度；未設 `GEMINI_API_KEY` 時直接退回保底句。
+- **保留 `src/openai/client.ts` 供 `evals/` 使用**：`evals/run.ts`、`evals/judge.ts` 與 `.github/workflows/eval.yml` 仍保留 OpenAI 作為低頻率的跨模型裁判（Cross-Provider Judge），避免單一廠商盲審；亦不未經使用者核准逕自刪除線上 Worker 的 `OPENAI_API_KEY` secret。
+- **排除方案**：(1) 僅靠 `wrangler secret delete OPENAI_API_KEY` 切換（屬遠端 secret 異動，且若日後補設 key 仍會靜默切回 OpenAI）；(2) 一併刪除 `src/openai/client.ts`（會破壞 `evals/` 的跨模型評測能力）。
+
+### 小朋友版
+
+原本小花田回答聊天用 Gemini，但講故事（經文）和打招呼鬧鐘如果看到抽屜裡有 OpenAI 的鑰匙，就會跑去叫 OpenAI 幫忙。現在我們改好規定：小花田平常說話、講經文和早安問候全部只找 Gemini 幫忙，把我們剩下的 Gemini 額度好好用起來；至於 OpenAI 的工具只留著偶爾當模擬考老師，不會在平常聊天時亂花錢喔！
 
 ## 2026-12-29 — LINE 一鍵新增老照片懷舊題與 R2 防誤刪安全閥
 
@@ -414,3 +426,96 @@ Extended the LINE admin whitelist command surface (`src/domain/adminCommands.ts`
 ### 小朋友版
 
 以前如果想幫某一戶長輩關掉某個提醒，或是希望小花田不要主動聊到某個讓長輩難過的主題，都必須請工程師進後台改設定。現在管理員只要在 LINE 上傳「設定」，就能像打開家裡的電燈開關一樣，一眼看到哪些關心有開、哪些關著，還可以傳「關閉 Duolingo」或私訊傳「新增避開 股票」立刻調整，而且每一戶都有自己獨立的小本本，改了自己家絕對不會動到別人家；在家庭群組裡小花田還會幫忙把避開主題的名字藏起來，不讓長輩看到難過喔！
+
+## 2026-12-30 — 客廳 iPad 主畫面 PWA 持久化配對與防詐安心介面
+
+### English
+
+Upgraded the `/call` living-room tablet PWA to support iPadOS "Add to Home Screen" standalone launch without hitting `401`, display clear family-installed anti-scam reassurance badges, and smooth out iPad Safari audio unlock and sleep-wake recovery:
+
+1. **Bare Shell + Fail-Closed Verification (`src/routes/voiceCall.ts`, `src/routes/voiceCallPage.ts`)**:
+   - Allowed bare `GET /call` (when no `token` query parameter is supplied) to return the zero-PII, zero-secret PWA shell with `Cache-Control: no-store` and `Referrer-Policy: no-referrer` so iPadOS launching from `start_url: "/call"` can boot and restore credentials from `localStorage` or pair once. Passing `?token=` (including empty `?token=`) still validates strictly and fails closed with `401`, and `GET /call/ws` remains strictly fail-closed.
+   - Added `POST /call/auth` (JSON `{ token, household }`, `Cache-Control: no-store`) to verify credentials via `verifyVoiceCallToken` without logging or echoing secrets (`503` unconfigured, `400` invalid JSON, `401` unauthorized, `200 { ok: true, household }`).
+   - Added a one-time family pairing form (`panelSetup`) accepting either a pasted full `/call?token=...` URL or a raw token, scrubbed `?token=` from the address bar with `window.history.replaceState(null, "", "/call")` after saving to `localStorage`, and cleared stored credentials only on explicit `401` (preserving credentials across temporary Wi-Fi outages/`5xx`).
+2. **Anti-Scam Trust UI & iPad Safari Polish (`src/routes/voiceCallPage.ts`)**:
+   - Added high-contrast `.trust-badge` banners across standby, ringing, and in-call screens clarifying that this is a family-installed safe phone (not a scam call), zero PII included.
+   - Embedded an inline SVG daisy icon in `renderVoiceCallManifest` (with `id: "/call"` and `scope: "/call"`) and `<link rel="icon">`, added `apple-mobile-web-app-title`, `100dvh`, and `safe-area-inset-*` padding.
+   - Added an auto-hiding `#audioHintBanner` in standby, passive `pointerdown`/`touchstart` gesture unlocking for iPad Safari, and immediate `connectStandby()` recovery on `visibilitychange` when waking from sleep with a closed WebSocket (canceling any pending backoff timer).
+3. **Rejected Alternatives**:
+   - Embedding `?token=` inside `manifest.webmanifest` `start_url` (exposes static credentials in manifest responses and breaks multi-tenant household isolation).
+   - Direct outbound PSTN calling via overseas Twilio (blocked by mandatory Taiwan 7-second anti-scam voice warning for international calls) or domestic carrier SIP Trunk (requires corporate entity registration and recurring line/minute fees).
+
+### 中文版
+
+升級客廳平板 `/call` 語音電話 PWA，解決 iPadOS「加入主畫面」重開時因 `start_url` 不帶 `?token=` 而觸發 `401` 的問題，並補上防詐安心識別與 iPad Safari 喚醒／解鎖體驗打磨：
+
+1. **無個資外殼＋嚴格驗證分離（`src/routes/voiceCall.ts`、`src/routes/voiceCallPage.ts`）**：
+   - 裸 `GET /call`（未帶 `token` 參數）在已設定 `VOICE_CALL_TOKEN` 時回傳不含任何個資或密鑰的 PWA 外殼（`Cache-Control: no-store`、`Referrer-Policy: no-referrer`），讓從主畫面啟動的 iPad 可讀取 `localStorage` 或進入一次性配對畫面；只要 URL 有帶 `token`（含空字串 `?token=`）仍即時驗證並以 `401` 擋下無效密碼，`GET /call/ws` 亦維持 100% fail-closed。
+   - 新增 `POST /call/auth` 端點驗證 `{ token, household }`（回傳 `503`/`400`/`401`/`200` 並強制 `no-store`，不記錄或回顯密鑰）。
+   - 新增一次性家人配對表單（`panelSetup`），支援直接貼上完整 `/call?token=...` 連結或純密碼；網址帶入密鑰存入 `localStorage` 後立刻透過 `window.history.replaceState(null, "", "/call")` 清掉網址列參數；僅在明確收到 `401` 時清除本機密碼，遇暫時斷網或 `5xx` 則保留密碼交給自動重連恢復。
+2. **防詐安心識別與 iPad Safari 打磨（`src/routes/voiceCallPage.ts`）**：
+   - 在待機、來電響鈴與通話中三個畫面加入高對比 `.trust-badge` 徽章，明確標示「家人專屬安裝・安全安心電話（不是詐騙）」，不含任何個資。
+   - `manifest.webmanifest` 補齊 `id`、`scope` 與無外部 CDN 的內嵌小花田 SVG 圖示，頁面加上 `apple-mobile-web-app-title`、`100dvh` 與 `safe-area-inset-*` 安全邊距。
+   - 新增待機畫面自動隱藏的 `#audioHintBanner` 音訊解鎖提示與首次觸控自動解鎖監聽；`visibilitychange` 回到前景時若發現休眠斷線會立即取消退避並重連待機 WebSocket。
+3. **排除方案**：
+   - 將靜態密碼寫進 `manifest.webmanifest` 的 `start_url`（會外洩密鑰並破壞多租戶分戶隔離）。
+   - 透過海外 Twilio 外撥手機（受台灣電信境外來電強制 7 秒防詐語音警示干擾）或台灣本地 SIP Trunk（需公司統編登記與持續月租通話費）。
+
+### 小朋友版
+
+以前把小花田加到 iPad 主畫面後，一打開它會忘記通關密語而被鎖在門外（出現 401 錯誤），而且媽媽看到電話響可能會擔心是不是詐騙電話。現在小花田學會了「記住家人的密碼」，只要家人第一次貼上連結配對好，以後從主畫面點開都會自動乖乖連上線，而且畫面上還有大大的綠色安心盾牌寫著「家人專屬安裝・不是詐騙」；平板睡醒或輕點螢幕一下也會自己恢復連線跟打開聲音，讓媽媽用起來更安心！
+
+---
+
+## 2026-12-30 — 通用推播裝置表與 Android FCM HTTP v1 基礎模組（Wave 1）
+
+### 中文版
+
+為備用 **Samsung Galaxy A55（Android）** 原生全螢幕來電體驗建立後端基礎設施（Wave 1，對應 `#33`）：
+
+1. **D1 通用推播裝置表（`migrations/0010_push_devices.sql`、`src/db/repo.ts`）**：
+   - 新增 `push_devices` 資料表（`platform` 支援 `android_fcm` 與預留 `ios_apns`）與 `(household_id, platform)` 索引；部署前須先經維護者確認再套用遠端 migration（`npm run db:migrate:remote`）。
+   - `upsertPushDevice` 以 `device_token` 為唯一鍵覆寫最新歸屬；`deletePushDevice` 強制比對 `household_id`，防止跨戶惡意刪除。
+2. **行動裝置 API（`src/routes/voiceCall.ts`）**：
+   - 新增 `POST /call/devices`、`DELETE /call/devices` 與 `POST /call/decline`，皆採 fail-closed `verifyVoiceCallToken` 驗證（優先讀 `Authorization: Bearer <token>` 並相容 query `token`）與 `Cache-Control: no-store`。
+   - `GET /call` 維持只驗證 query `token`（裸 `/call` 仍回傳無個資外殼供 iPadOS 主畫面 PWA 使用），不接受僅帶 `Authorization: Bearer` 的瀏覽器請求，避免渲染出無法連線的頁面。
+3. **FCM HTTP v1 高優先推播模組（`src/voice/fcmPush.ts`、`src/config/env.ts`、`wrangler.toml.example`）**：
+   - 使用 Web Crypto（RSASSA-PKCS1-v1_5 / SHA-256）簽署 Google Service Account JWT 換取 OAuth2 access token（依 `projectId:clientEmail` 快取 50 分鐘）。
+   - 訊息刻意採高優先 **data-only** 格式（`android.priority: "HIGH"`、`ttl: "60s"`，不帶 `notification` 欄位），確保 Android 在鎖螢幕或背景時能觸發 `FirebaseMessagingService.onMessageReceived` 喚醒全螢幕來電。
+   - **部署前提與波次邊界**：須以 `wrangler secret put` 設定 `FCM_PROJECT_ID`、`FCM_CLIENT_EMAIL` 與 `FCM_PRIVATE_KEY`（缺漏時安全回傳零筆，不拋錯）；`safeLog` 僅記錄統計數字，嚴禁印出私鑰、JWT 或完整 token。本 Wave 1 **尚未**串接 `triggerHouseholdVoiceRing` 主動喚醒與 Durable Object `/internal/decline` 房間廣播（由 Wave 2 `#36` 接續完成）。
+
+---
+
+## 2026-12-30 — 雙通道來電喚醒串接與拒接同步（Wave 2，對應 `#36`）
+
+### 中文版
+
+1. **雙通道喚醒（`src/voice/voiceCallRoom.ts`）**：
+   - `triggerHouseholdVoiceRing` 先透過 Durable Object `/internal/ring` 取得 `callId` 與 `wsDelivered`，若已設定 `FCM_*` secrets 且 D1 有 `android_fcm` 裝置，立即以**同一組 `callId`** 呼叫 `sendFcmIncomingCallPush`。
+   - 遇 FCM 回報 `invalidTokens`（`404`/`UNREGISTERED`/無效 token）自動呼叫 `repo.deletePushDevice` 清理失效裝置，並以 `repo.markPushDevicePushed` 更新有效裝置最後推播時間。
+   - 整個 FCM 流程包在 `try/catch`（僅記安全 log），絕不影響已送出的客廳平板響鈴或 LINE 排程推播。
+2. **拒接跨裝置同步（DO `POST /internal/decline`）**：
+   - Android 手機按掛斷／拒接後呼叫 `/call/decline` 轉發至此端點；僅在 `callId` 相符（或無進行中 `pendingRing`）時清除 `pendingRing` 並廣播 `call_declined` 停止客廳平板響鈴，避免誤關新一通來電。
+3. **管理員與排程回饋細化（`src/domain/adminCommands.ts`、`src/scheduled/daytimeCheckIn.ts`）**：
+   - `打電話` 指令明確區分並回報客廳平板與 Android 手機各自的觸達台數；若雙通道皆為 0，提示檢查平板連線與手機註冊狀態（嚴禁在群組輸出任何 `VOICE_CALL_TOKEN`）。
+
+## 2026-12-30 — Samsung Galaxy A55 專用小花田電話 Android App（`:core` + `:app`）
+
+### 中文版
+
+改以備用 **Samsung Galaxy A55（Android）** 作為長輩專用電話機，建立獨立 Android 多模組專案（對應 `#34`、`#35`、`#37`），搭配 Wave 1 後端推播基礎（`#33` / PR `#38`）實現免開瀏覽器的全螢幕原生來電體驗：
+
+1. **語音核心模組（`android/core/`）**：
+   - 複用既有 `wss://<worker>/call/ws?mode=call` 協議，零重複開發 Gemini Live 橋接。
+   - `AudioRecord` 採 `VOICE_COMMUNICATION` + 16kHz mono PCM16，自動啟用裝置硬體 `AcousticEchoCanceler` 與 `NoiseSuppressor`；`AudioTrack` 播 24kHz mono PCM16，收到 `interrupted` 立即清空佇列與硬體緩衝（Barge-in）。
+   - OkHttp WebSocket 每 20 秒送 `ping` 心跳，結束先送 `hangup` 確保伺服器寫回 D1 記憶與統計，絕不印出 `token` 或音訊／轉錄內容。
+2. **全螢幕來電 App（`android/app/`）**：
+   - `BloomFirebaseMessagingService` 接收高優先 data-only FCM 訊息後啟動 Foreground Service（`phoneCall|microphone`），搭配 `setFullScreenIntent` 與 `showWhenLocked` / `turnScreenOn` 喚醒高對比超大接聽／掛斷畫面。
+   - 以純 `AudioTrack` 合成 `440+480Hz` 雙音傳統連續電話鈴聲（最長 90 秒自動停鈴）；憑證透過 `EncryptedSharedPreferences`（Android Keystore AES256-GCM）儲存並禁用備份（`allowBackup="false"`）。
+   - `build.gradle.kts` 僅在偵測到 `google-services.json` 時條件套用 Google Services plugin，讓尚未建置 Firebase 憑證時也能編譯、測試本地全螢幕響鈴與主動撥打。
+   - 家人設定的 `VOICE_CALL_TOKEN` 欄位關閉鍵盤自動更正，並在欄位下方提供「顯示／隱藏密碼、貼上、清空」三個純文字按鈕（取代預設僅遮罩且難選取／難刪空的體驗；不額外引入 `material-icons-extended`，且在收起設定或註冊成功後自動重新遮罩避免殘留明文）。
+3. **排除方案**：
+   - 僅依賴 iOS TestFlight 作為主要電話機（需每 90 天續簽／發佈，改將備用 Android 機設為專用電話更省心；既有 iOS Issues `#27`–`#31` 保留備查）。
+   - 直接外撥傳統 PSTN 電話（海外 Twilio 觸發台灣強制 7 秒防詐語音且有通話費）。
+4. **設定手冊**：詳見 [`docs/ANDROID_A55_SETUP.md`](docs/ANDROID_A55_SETUP.md)（Firebase 憑證、One UI 省電設定與實機驗收清單）。
+

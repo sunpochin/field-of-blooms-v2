@@ -67,7 +67,7 @@
   1. 確認本機 `wrangler.toml` 已設定 `VOICE_CALL_ROOM` Durable Object binding、`[[migrations]]`（`new_sqlite_classes = ["VoiceCallRoom"]`）與 `GEMINI_LIVE_MODEL`（預設 `gemini-2.5-flash-native-audio-latest`）
   2. 執行 `wrangler secret put VOICE_CALL_TOKEN` 設定專屬密碼（並確認 `GEMINI_API_KEY` 已設定；缺 `VOICE_CALL_TOKEN` 時 `/call` 與 `/call/ws` 會 fail-closed 回 `503`）
   3. 執行 `npm run deploy` 部署上線
-  4. 在客廳平板瀏覽器開啟 `https://<your-worker>.workers.dev/call?token=<VOICE_CALL_TOKEN>`（第 2 戶以上須改用該戶專屬 HMAC 衍生密碼：`/call?household=<id>&token=<DERIVED_TOKEN>`，規則與 `src/voice/liveProtocol.ts` 的 `deriveHouseholdVoiceToken` 相同——以 `VOICE_CALL_TOKEN` 為金鑰對 `"household:<id>"` 做 HMAC-SHA256 轉小寫 hex；請在本機讀取環境變數計算，勿將主密碼貼進指令或外傳）並**加入書籤、直接保持分頁開啟**（暫勿改從主畫面 PWA 圖示重開：目前 `manifest.webmanifest` 的 `start_url` 固定為 `/call`，不包含 `token`／`household` 查詢參數，重開會回 `401`）
+  4. 在客廳平板瀏覽器開啟 `https://<your-worker>.workers.dev/call?token=<VOICE_CALL_TOKEN>`（第 2 戶以上須改用該戶專屬 HMAC 衍生密碼：`/call?household=<id>&token=<DERIVED_TOKEN>`，規則與 `src/voice/liveProtocol.ts` 的 `deriveHouseholdVoiceToken` 相同——以 `VOICE_CALL_TOKEN` 為金鑰對 `"household:<id>"` 做 HMAC-SHA256 轉小寫 hex；請在本機讀取環境變數計算，勿將主密碼貼進指令或外傳），**已支援 iPad「加入主畫面」全螢幕 PWA**：首次從主畫面圖示打開時（因 iPadOS 會隔離 Safari 與主畫面的 `localStorage`），只要把同一條 `/call?token=...` 連結或密碼貼進配對畫面儲存一次，之後重開都會自動透過 `POST /call/auth` 驗證並連上線，不會再出現 `401`。
   5. 點一下「**🔔 測試鈴聲 / 開啟聲音**」解鎖瀏覽器自動播放並試聽 3 循環傳統電話雙音鈴聲，確認音量足夠且右上角靜音提示消失
   6. 平板常插電放客廳桌邊（頁面會自動申請 Wake Lock 維持螢幕常亮與待機 WebSocket 自動重連）
   7. 家人在 LINE 傳 `打電話`（或 `打電話 <主題>`）實測響鈴、長輩按綠色「**📞 接聽小花田**」、插話打斷（Barge-in）、紅旗詞僅私訊照護者，以及 3 分鐘自動結束熔斷

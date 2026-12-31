@@ -69,8 +69,10 @@ export const buildVoiceCallCsp = (
 export const securityHeadersMiddleware: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
   await next()
 
-  // WebSocket 101 Switching Protocols 回應在 Workers runtime 中標頭為不可變，不能事後修改。
-  if (c.res.status === 101) return
+  // WebSocket 101 或附掛 webSocket 的回應不可重建與修改標頭；其餘由 DO stub.fetch() 等回傳之 Response
+  // 在 workerd 中 headers 為不可變，先複製為可變 Response 避免 426/503 被誤拋成 HTTP 500。
+  if (c.res.status === 101 || Reflect.get(c.res, "webSocket")) return
+  c.res = new Response(c.res.body, c.res)
 
   const headers = c.res.headers
   headers.set("X-Content-Type-Options", "nosniff")

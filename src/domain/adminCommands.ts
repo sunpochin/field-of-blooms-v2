@@ -427,15 +427,20 @@ export const handleAdminCommand = async (
       if (!result) {
         safeLog({ type: "voice_call_ring_failed", detail: String(householdId) })
         await sendOpsAlert("語音來電響鈴觸發異常（Durable Object 回應失敗）", env, householdId)
-        return "呼叫客廳平板時發生暫時性錯誤，請稍後再試"
+        return "呼叫客廳平板或 Android 手機時發生暫時性錯誤，請稍後再試"
       }
-      return result.delivered > 0
-        ? "已響鈴呼叫客廳平板，等待長輩接聽 📞"
-        : "目前沒有待機連線中的平板，請確認平板已開啟小花田電話頁面"
+      if (result.delivered === 0) {
+        return "目前沒有在線待機的客廳平板或已註冊的 Android 手機，請確認裝置已開啟小花田電話或連線正常"
+      }
+      const targets: string[] = []
+      if (result.wsDelivered > 0) targets.push(`客廳平板（${result.wsDelivered} 台）`)
+      if (result.fcmSent > 0) targets.push(`Android 手機（${result.fcmSent} 台）`)
+      const targetLabel = targets.length > 0 ? targets.join("與 ") : "通話裝置"
+      return `已響鈴呼叫${targetLabel}，等待長輩接聽 📞`
     } catch {
       safeLog({ type: "voice_call_ring_failed", detail: String(householdId) })
       await sendOpsAlert("語音來電響鈴呼叫失敗，請檢查 Durable Object 狀態", env, householdId)
-      return "呼叫客廳平板時發生暫時性錯誤，請稍後再試"
+      return "呼叫客廳平板或 Android 手機時發生暫時性錯誤，請稍後再試"
     }
   }
 

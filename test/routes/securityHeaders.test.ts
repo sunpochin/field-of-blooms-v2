@@ -70,4 +70,33 @@ describe("securityHeadersMiddleware", () => {
     expect(html1).toContain(`<style nonce="${nonceMatch![1]}">`)
     expect(html1).toContain(`<script nonce="${nonceMatch![1]}">`)
   })
+
+  it("clones immutable non-101 Responses returned by DO stub.fetch() on /call/ws without throwing 500", async () => {
+    const immutableHeaders = new Headers({ "Content-Type": "text/plain; charset=utf-8" })
+    immutableHeaders.set = () => {
+      throw new TypeError("Can't modify immutable headers.")
+    }
+    const immutableRes = new Response("Expected Upgrade: websocket", { status: 426 })
+    Object.defineProperty(immutableRes, "headers", {
+      value: immutableHeaders,
+      configurable: true
+    })
+
+    const env = makeEnv({
+      VOICE_CALL_ROOM: {
+        idFromName: (name: string) => name as unknown as DurableObjectId,
+        get: () => ({
+          fetch: async () => immutableRes
+        })
+      } as unknown as DurableObjectNamespace
+    })
+
+    const res = await worker.fetch(
+      new Request("http://localhost/call/ws?token=tablet-secret&household=1"),
+      env
+    )
+    expect(res.status).toBe(426)
+    expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff")
+    expect(res.headers.get("X-Frame-Options")).toBe("DENY")
+  })
 })

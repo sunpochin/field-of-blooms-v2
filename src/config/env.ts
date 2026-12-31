@@ -42,8 +42,13 @@ export interface Env {
   // 單通即時語音通話最長毫秒數硬上限（預設 180000 = 3 分鐘，防止出站 WebSocket 長駐計費）
   VOICE_CALL_MAX_DURATION_MS?: string
 
-  // 經文解釋（心經／古蘭經按鈕）備援模型。有設定 OPENAI_API_KEY 時優先用 GPT，
-  // 沒設定就沿用 Gemini（GEMINI_TEXT_MODEL）——兩個選項都保留，靠是否設 key 切換。
+  // Android FCM HTTP v1 高優先來電推播憑證（皆為 secret，未齊備時安全跳過推播）
+  FCM_PROJECT_ID?: string
+  FCM_CLIENT_EMAIL?: string
+  FCM_PRIVATE_KEY?: string
+
+  // 線上回覆（含經文解釋與排程關心）已統一使用 Gemini；
+  // OPENAI_API_KEY / OPENAI_TEXT_MODEL 僅保留供 evals/ 跨模型評測使用。
   OPENAI_API_KEY?: string
   OPENAI_TEXT_MODEL?: string
 

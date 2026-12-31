@@ -1003,3 +1003,109 @@ export const getParticipationStats = async (
     voiceCallTurnCount
   }
 }
+
+export type PushDevicePlatform = "android_fcm" | "ios_apns"
+export type PushDeviceEnvironment = "production" | "sandbox"
+
+export interface PushDeviceRecord {
+  id: number
+  household_id: number
+  platform: PushDevicePlatform
+  device_token: string
+  environment: PushDeviceEnvironment
+  device_label: string | null
+  created_at: string
+  updated_at: string
+  last_pushed_at: string | null
+}
+
+// 以 device_token 作為唯一鍵覆寫更新：若舊手機轉綁到其他家庭或重新核發標籤，只保留最新歸屬避免誤推播。
+export const upsertPushDevice = async (
+  db: D1Database,
+  input: {
+    householdId: number
+    platform: PushDevicePlatform
+    deviceToken: string
+    environment?: PushDeviceEnvironment
+    deviceLabel?: string | null
+  }
+): Promise<void> => {
+  await db
+    .prepare(
+      `INSERT INTO push_devices (household_id, platform, device_token, environment, device_label)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(device_token) DO UPDATE SET
+         household_id = excluded.household_id,
+         platform = excluded.platform,
+         environment = excluded.environment,
+         device_label = excluded.device_label,
+         updated_at = datetime('now')`
+    )
+    .bind(
+      input.householdId,
+      input.platform,
+      input.deviceToken,
+      input.environment ?? "production",
+      input.deviceLabel ?? null
+    )
+    .run()
+}
+
+// 刪除時必須同時比對 household_id，防止其他家庭憑猜測或外洩 token 惡意移除別戶裝置。
+export const deletePushDevice = async (
+  db: D1Database,
+  householdId: number,
+  deviceToken: string
+): Promise<boolean> => {
+  const result = await db
+    .prepare("DELETE FROM push_devices WHERE household_id = ? AND device_token = ?")
+    .bind(householdId, deviceToken)
+    .run()
+  return (result.meta?.changes ?? 0) > 0
+}
+
+export const listPushDevicesByHousehold = async (
+  db: D1Database,
+  householdId: number,
+  platform?: PushDevicePlatform
+): Promise<PushDeviceRecord[]> => {
+  if (platform) {
+    const res = await db
+      .prepare(
+        `SELECT id, household_id, platform, device_token, environment, device_label, created_at, updated_at, last_pushed_at
+         FROM push_devices
+         WHERE household_id = ? AND platform = ?
+         ORDER BY updated_at DESC, id DESC`
+      )
+      .bind(householdId, platform)
+      .all<PushDeviceRecord>()
+    return res.results ?? []
+  }
+
+  const res = await db
+    .prepare(
+      `SELECT id, household_id, platform, device_token, environment, device_label, created_at, updated_at, last_pushed_at
+       FROM push_devices
+       WHERE household_id = ?
+       ORDER BY updated_at DESC, id DESC`
+    )
+    .bind(householdId)
+    .all<PushDeviceRecord>()
+  return res.results ?? []
+}
+
+// 僅更新屬於該 household_id 的裝置時間戳，防止推播期間裝置轉綁至他戶造成的窄窗跨戶寫入。
+export const markPushDevicePushed = async (
+  db: D1Database,
+  householdId: number,
+  deviceTokens: string[]
+): Promise<void> => {
+  if (deviceTokens.length === 0) return
+  const placeholders = deviceTokens.map(() => "?").join(", ")
+  await db
+    .prepare(
+      `UPDATE push_devices SET last_pushed_at = datetime('now'), updated_at = datetime('now') WHERE household_id = ? AND device_token IN (${placeholders})`
+    )
+    .bind(householdId, ...deviceTokens)
+    .run()
+}

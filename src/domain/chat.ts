@@ -1,11 +1,10 @@
 // 檔案用途：負責小花田的對話回覆、語音轉錄、經文陪伴與定時關心訊息生成。
-// 所在層：src/domain；集中封裝 Gemini/OpenAI 模型呼叫、每日額度檢查與敏感詞過濾管線。
+// 所在層：src/domain；集中封裝 Gemini 模型呼叫、每日額度檢查與敏感詞過濾管線。
 // 主要關聯：src/gemini/prompt.ts、src/db/repo.ts、src/domain/dailyFlow.ts 與 src/scheduled/。
 
 import type { Env } from "../config/env"
 import * as repo from "../db/repo"
 import { callGemini } from "../gemini/client"
-import { callOpenAi } from "../openai/client"
 import {
   buildChatPrompt,
   buildClosingPrompt,
@@ -72,16 +71,12 @@ const sanitizeReply = (
   return cleaned
 }
 
-const callExplanationModel = (env: Env, prompt: string, logLabel: string) =>
-  env.OPENAI_API_KEY
-    ? callOpenAi(prompt, env.OPENAI_API_KEY, env.OPENAI_TEXT_MODEL, {
-        maxOutputTokens: CHAT_MAX_OUTPUT_TOKENS,
-        logLabel
-      })
-    : callGemini(prompt, env.GEMINI_API_KEY!, env.GEMINI_TEXT_MODEL, undefined, {
-        maxOutputTokens: CHAT_MAX_OUTPUT_TOKENS,
-        logLabel
-      })
+// 線上經文與排程關心統一使用 Gemini（額度集中消耗於 Gemini）；OPENAI_API_KEY 僅保留給 evals/ 跨模型評測，避免誤分流至 OpenAI。
+const callExplanationModel = (env: Env, apiKey: string, prompt: string, logLabel: string) =>
+  callGemini(prompt, apiKey, env.GEMINI_TEXT_MODEL, undefined, {
+    maxOutputTokens: CHAT_MAX_OUTPUT_TOKENS,
+    logLabel
+  })
 
 // 嚴格隔離每戶人設：只有預設家庭 (1) 才允許退回共用 env 設定，第 2 戶以上退回中性預設。
 export const loadHouseholdPersonaOptions = async (
@@ -144,7 +139,8 @@ const runGuardedReply = async (
   const resolveFb = async () =>
     typeof spec.fallback === "string" ? spec.fallback : spec.fallback(await getP())
 
-  if (!env.OPENAI_API_KEY && !env.GEMINI_API_KEY) {
+  // 即使 Worker 仍留存 OPENAI_API_KEY（供 evals/ 或其他用途），未設 GEMINI_API_KEY 時一律退回保底句，避免意外打到 OpenAI。
+  if (!env.GEMINI_API_KEY) {
     safeLog({ type: `${spec.prefix}_skipped_no_api_key` })
     return spec.noKeyFallback ?? resolveFb()
   }
@@ -155,6 +151,7 @@ const runGuardedReply = async (
   const [facts, p] = await Promise.all([repo.getHouseholdFamilyFacts(db, householdId), getP()])
   const reply = await callExplanationModel(
     env,
+    env.GEMINI_API_KEY,
     spec.buildPrompt(facts, p),
     spec.callLabel ?? spec.prefix
   )

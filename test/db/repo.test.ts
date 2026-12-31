@@ -566,3 +566,56 @@ describe("photo prompt isolation and atomicity", () => {
     expect((await repo.getPromptById(asD1(fake), hh20, 20))?.id).toBe(hh20)
   })
 })
+
+describe("push_devices repository", () => {
+  it("upserts, filters by platform, marks pushed time, and enforces household isolation on delete", async () => {
+    const fake = new FakeD1()
+    const tokenAndroid = "android_token_000000000000000000000000000001"
+    const tokenIos = "ios_apns_token_00000000000000000000000000002"
+
+    await repo.upsertPushDevice(asD1(fake), {
+      householdId: 1,
+      platform: "android_fcm",
+      deviceToken: tokenAndroid,
+      deviceLabel: "Galaxy A55"
+    })
+    await repo.upsertPushDevice(asD1(fake), {
+      householdId: 1,
+      platform: "ios_apns",
+      deviceToken: tokenIos,
+      environment: "sandbox",
+      deviceLabel: "iPhone"
+    })
+
+    // 同一 device_token 重複註冊會覆寫更新標籤與歸屬，不會新增重複列。
+    await repo.upsertPushDevice(asD1(fake), {
+      householdId: 1,
+      platform: "android_fcm",
+      deviceToken: tokenAndroid,
+      deviceLabel: "媽媽的 Galaxy A55"
+    })
+
+    const allHh1 = await repo.listPushDevicesByHousehold(asD1(fake), 1)
+    expect(allHh1).toHaveLength(2)
+
+    const androidOnly = await repo.listPushDevicesByHousehold(asD1(fake), 1, "android_fcm")
+    expect(androidOnly).toHaveLength(1)
+    expect(androidOnly[0]?.device_label).toBe("媽媽的 Galaxy A55")
+    expect(androidOnly[0]?.last_pushed_at).toBeNull()
+
+    await repo.markPushDevicePushed(asD1(fake), 2, [tokenAndroid])
+    const afterWrongHh = await repo.listPushDevicesByHousehold(asD1(fake), 1, "android_fcm")
+    expect(afterWrongHh[0]?.last_pushed_at).toBeNull()
+
+    await repo.markPushDevicePushed(asD1(fake), 1, [tokenAndroid])
+    const afterPush = await repo.listPushDevicesByHousehold(asD1(fake), 1, "android_fcm")
+    expect(afterPush[0]?.last_pushed_at).not.toBeNull()
+
+    // 跨戶刪除不得成功，也不會影響原家庭紀錄。
+    expect(await repo.deletePushDevice(asD1(fake), 2, tokenAndroid)).toBe(false)
+    expect(await repo.listPushDevicesByHousehold(asD1(fake), 1, "android_fcm")).toHaveLength(1)
+
+    expect(await repo.deletePushDevice(asD1(fake), 1, tokenAndroid)).toBe(true)
+    expect(await repo.listPushDevicesByHousehold(asD1(fake), 1, "android_fcm")).toHaveLength(0)
+  })
+})

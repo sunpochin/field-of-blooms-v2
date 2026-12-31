@@ -13,7 +13,7 @@ GEMINI_AUDIO_MODEL = "gemini-2.5-flash"
 GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
 GEMINI_TTS_VOICE = "Leda"
 GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-latest"
-# 經文解釋（心經／古蘭經按鈕）改用 GPT；Gemini 選項保留，OPENAI_API_KEY 空著即可切回。
+# 線上經文解釋與排程關心已統一改用 Gemini；OPENAI_TEXT_MODEL 僅保留供 evals/ 跨模型評測參考。
 OPENAI_TEXT_MODEL = "gpt-5.4-mini"
 # R2 公開讀取網址（請替換為您自己的 R2 public domain 或自訂網域）
 VOICE_PUBLIC_BASE_URL = "https://<your-r2-public-domain>"
@@ -82,3 +82,4 @@ new_sqlite_classes = ["VoiceCallRoom"]
 #   SON_LINE_USER_ID
 #   ADMIN_LINE_USER_IDS
 #   VOICE_CALL_TOKEN（客廳平板 /call 與 /call/ws 專屬連線密碼）
+#   FCM_PROJECT_ID / FCM_CLIENT_EMAIL / FCM_PRIVATE_KEY（Android FCM HTTP v1 來電喚醒憑證）
