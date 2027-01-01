@@ -7,8 +7,13 @@ import * as repo from "../db/repo"
 import { loadHouseholdPersonaOptions } from "../domain/chat"
 import { getCaregiverLineTargetIds } from "../domain/memberDelivery"
 import { formatDurationZh } from "../domain/participationSummary"
+import { extractAndSavePersonalMemories } from "../domain/personalMemory"
 import { todayDateStr } from "../domain/time"
-import { buildVoiceCallSystemPrompt, type ChatTurn } from "../gemini/prompt"
+import {
+  buildVoiceCallSystemPrompt,
+  type ChatTurn,
+  type PromptPersonaOptions
+} from "../gemini/prompt"
 import { pushText as linePush } from "../line/client"
 import { sendOpsAlert } from "../ops/alert"
 import { safeLog } from "../privacy/logGuard"
@@ -101,6 +106,7 @@ interface PendingMailboxVoice {
 interface ActiveCallSession {
   callId: string
   householdId: number
+  subjectKey: string
   clientWs: WebSocket
   geminiWs: WebSocket
   pendingGeminiWs: WebSocket | null
@@ -122,6 +128,7 @@ interface ActiveCallSession {
   waitingForFirstAudio: boolean
   userTranscriptBuf: string
   botTranscriptBuf: string
+  callTurns: ChatTurn[]
   turnCount: number
   maxDurationMs: number
   silenceTimeoutMs: number
@@ -134,6 +141,29 @@ interface ActiveCallSession {
   distressAlerted: boolean
   distressAlertPromise: Promise<void> | null
   opsAlerted: boolean
+}
+
+const MAX_CALL_MEMORY_TURNS = 60
+
+const appendBoundedCallTurn = (turns: ChatTurn[], role: "mom" | "bot", content: string): void => {
+  turns.push({ role, content })
+  if (turns.length > MAX_CALL_MEMORY_TURNS) {
+    turns.splice(0, turns.length - MAX_CALL_MEMORY_TURNS)
+  }
+}
+
+const resolveUrlSubjectKey = (url: URL): string | null => {
+  const rawSpeaker = url.searchParams.get("speaker")
+  const rawProfile = url.searchParams.get("profile")
+  const hasSpeaker = rawSpeaker !== null && rawSpeaker.trim() !== ""
+  const hasProfile = rawProfile !== null && rawProfile.trim() !== ""
+  if (hasSpeaker && hasProfile) {
+    const normSpeaker = repo.normalizeMemorySubjectKey(rawSpeaker)
+    const normProfile = repo.normalizeMemorySubjectKey(rawProfile)
+    if (!normSpeaker || !normProfile || normSpeaker !== normProfile) return null
+    return normSpeaker
+  }
+  return repo.resolveMemorySubjectKey(hasSpeaker ? rawSpeaker : rawProfile)
 }
 
 // 整分時補上「鐘」字讓照護者 LINE 通知讀起來更自然（例如「20 分鐘」而非「20 分」）。
@@ -296,6 +326,8 @@ export class VoiceCallRoom implements DurableObject {
   private activePipelineSession: PipelineCallSession | null = null
   // 僅追蹤上一通管線的 D1 落盤 barrier（排除緊急推播），讓 /internal/status 立刻解除通話中仍能維持重連歷史順序。
   private lastPipelinePersistBarrier: Promise<void> | null = null
+  // 追蹤上一通背景個人記憶抽取，讓短時間內立刻重撥的下一通可盡量讀到最新記憶，同時設有短逾時避免阻塞開通。
+  private lastMemoryExtractBarrier: Promise<void> | null = null
   // 單調遞增世代編號：確保連點或併發 /ws?mode=call 在 await D1 期間能立刻作廢舊連線，絕不同時開兩條 Gemini WS。
   private activeCallGeneration = 0
 
@@ -687,6 +719,10 @@ export class VoiceCallRoom implements DurableObject {
         url.searchParams.get("household"),
         repo.DEFAULT_HOUSEHOLD_ID
       )
+      const subjectKey = resolveUrlSubjectKey(url)
+      if (!subjectKey) {
+        return new Response("Invalid speaker profile key", { status: 400 })
+      }
 
       if (mode === "standby") {
         const { client, server } = this.createWebSocketPair()
@@ -789,13 +825,21 @@ export class VoiceCallRoom implements DurableObject {
         await this.startPipelineCallBridge(
           server,
           householdId,
+          subjectKey,
           callId,
           greetingPrompt,
           generation,
           pipelineConfig
         )
       } else {
-        await this.startLiveCallBridge(server, householdId, callId, greetingPrompt, generation)
+        await this.startLiveCallBridge(
+          server,
+          householdId,
+          subjectKey,
+          callId,
+          greetingPrompt,
+          generation
+        )
       }
       return this.createWebSocketResponse(client)
     }
@@ -864,9 +908,85 @@ export class VoiceCallRoom implements DurableObject {
     safeCloseWs(ws, 1011, "standby_error")
   }
 
+  private async waitRecentMemoryBarrier(): Promise<void> {
+    const barrier = this.lastMemoryExtractBarrier
+    if (!barrier) return
+    let timer: ReturnType<typeof setTimeout> | null = null
+    await Promise.race([
+      barrier,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 2_000)
+      })
+    ])
+    if (timer !== null) clearTimeout(timer)
+  }
+
+  // 非預設對象（subjectKey !== "elder"）只載入該對象專屬個人記憶與家庭避開主題，
+  // 不帶入主要長輩的 family_facts、chat_turns 與看護稱呼，確保同戶不同通話者零跨人記憶混雜。
+  private async loadVoicePromptContext(
+    householdId: number,
+    subjectKey: string
+  ): Promise<{ history: ChatTurn[]; systemInstruction: string }> {
+    if (subjectKey !== repo.DEFAULT_MEMORY_SUBJECT_KEY) {
+      const [householdOptions, personalMemories] = await Promise.all([
+        loadHouseholdPersonaOptions(this.env, this.env.DB, householdId),
+        repo.getPersonalMemories(this.env.DB, householdId, subjectKey)
+      ])
+      const isolatedPersona: PromptPersonaOptions = {
+        hasCaregiver: false,
+        avoidTopics: householdOptions.avoidTopics
+      }
+      return {
+        history: [],
+        systemInstruction: buildVoiceCallSystemPrompt(null, [], isolatedPersona, personalMemories)
+      }
+    }
+
+    const [personaOptions, familyFacts, recentRows, personalMemories] = await Promise.all([
+      loadHouseholdPersonaOptions(this.env, this.env.DB, householdId),
+      repo.getHouseholdFamilyFacts(this.env.DB, householdId),
+      repo.getRecentChatTurns(this.env.DB, householdId),
+      repo.getPersonalMemories(this.env.DB, householdId, subjectKey)
+    ])
+    const history: ChatTurn[] = recentRows.map((r) => ({ role: r.role, content: r.content }))
+    return {
+      history,
+      systemInstruction: buildVoiceCallSystemPrompt(
+        familyFacts,
+        history,
+        personaOptions,
+        personalMemories
+      )
+    }
+  }
+
+  private async runPostCallMemoryExtraction(
+    householdId: number,
+    subjectKey: string,
+    callTurns: readonly ChatTurn[]
+  ): Promise<void> {
+    if (callTurns.length === 0) return
+    const task = extractAndSavePersonalMemories({
+      env: this.env,
+      db: this.env.DB,
+      householdId,
+      subjectKey,
+      turns: callTurns
+    }).then(() => undefined)
+    const tracked = task.finally(() => {
+      if (this.lastMemoryExtractBarrier === tracked) {
+        this.lastMemoryExtractBarrier = null
+      }
+    })
+    this.lastMemoryExtractBarrier = tracked
+    this.ctx.waitUntil?.(tracked)
+    await tracked
+  }
+
   private async startLiveCallBridge(
     clientWs: WebSocket,
     householdId: number,
+    subjectKey: string,
     callId: string,
     greetingPrompt: string,
     generation: number
@@ -880,17 +1000,17 @@ export class VoiceCallRoom implements DurableObject {
     let systemInstruction: string
     let geminiWs: WebSocket
     try {
-      const [personaOptions, familyFacts, recentRows] = await Promise.all([
-        loadHouseholdPersonaOptions(this.env, this.env.DB, householdId),
-        repo.getHouseholdFamilyFacts(this.env.DB, householdId),
-        repo.getRecentChatTurns(this.env.DB, householdId)
-      ])
+      await this.waitRecentMemoryBarrier()
       if (clientClosedEarly || generation !== this.activeCallGeneration) {
         safeCloseWs(clientWs, 1000, "superseded_by_new_call")
         return
       }
-      const history: ChatTurn[] = recentRows.map((r) => ({ role: r.role, content: r.content }))
-      systemInstruction = buildVoiceCallSystemPrompt(familyFacts, history, personaOptions)
+      const promptCtx = await this.loadVoicePromptContext(householdId, subjectKey)
+      if (clientClosedEarly || generation !== this.activeCallGeneration) {
+        safeCloseWs(clientWs, 1000, "superseded_by_new_call")
+        return
+      }
+      systemInstruction = promptCtx.systemInstruction
       geminiWs = this.createUpstreamSocket(buildGeminiLiveUrl(this.env.GEMINI_API_KEY!))
     } catch {
       safeLog({ type: "voice_call_bridge_init_failed" })
@@ -917,6 +1037,7 @@ export class VoiceCallRoom implements DurableObject {
     const session: ActiveCallSession = {
       callId,
       householdId,
+      subjectKey,
       clientWs,
       geminiWs,
       pendingGeminiWs: null,
@@ -938,6 +1059,7 @@ export class VoiceCallRoom implements DurableObject {
       waitingForFirstAudio: false,
       userTranscriptBuf: "",
       botTranscriptBuf: "",
+      callTurns: [],
       turnCount: 0,
       cleanedUp: false,
       distressAlerted: false,
@@ -1413,6 +1535,7 @@ export class VoiceCallRoom implements DurableObject {
   private async startPipelineCallBridge(
     clientWs: WebSocket,
     householdId: number,
+    subjectKey: string,
     callId: string,
     greetingPrompt: string,
     generation: number,
@@ -1426,7 +1549,7 @@ export class VoiceCallRoom implements DurableObject {
     let systemInstruction: string
     let history: ChatTurn[]
     try {
-      // 若前一通正在背景完成 D1 落盤，先在有限期限內等待其寫完，避免重連漏看上一句回覆或寫入順序顛倒。
+      // 若前一通正在背景完成 D1 落盤或記憶抽取，先在有限期限內等待其寫完，避免重連漏看上一句回覆或最新記憶。
       const barrier = this.lastPipelinePersistBarrier
       if (barrier) {
         let timer: ReturnType<typeof setTimeout> | null = null
@@ -1442,17 +1565,18 @@ export class VoiceCallRoom implements DurableObject {
           return
         }
       }
-      const [personaOptions, familyFacts, recentRows] = await Promise.all([
-        loadHouseholdPersonaOptions(this.env, this.env.DB, householdId),
-        repo.getHouseholdFamilyFacts(this.env.DB, householdId),
-        repo.getRecentChatTurns(this.env.DB, householdId)
-      ])
+      await this.waitRecentMemoryBarrier()
       if (clientClosedEarly || generation !== this.activeCallGeneration) {
         safeCloseWs(clientWs, 1000, "superseded_by_new_call")
         return
       }
-      history = recentRows.map((r) => ({ role: r.role, content: r.content }))
-      systemInstruction = buildVoiceCallSystemPrompt(familyFacts, history, personaOptions)
+      const promptCtx = await this.loadVoicePromptContext(householdId, subjectKey)
+      if (clientClosedEarly || generation !== this.activeCallGeneration) {
+        safeCloseWs(clientWs, 1000, "superseded_by_new_call")
+        return
+      }
+      history = promptCtx.history
+      systemInstruction = promptCtx.systemInstruction
     } catch {
       safeLog({ type: "voice_call_pipeline_init_failed" })
       safeSendJson(clientWs, { type: "call_ended", reason: "init_failed" })
@@ -1479,6 +1603,8 @@ export class VoiceCallRoom implements DurableObject {
 
     let session: PipelineCallSession | undefined
     const alertedStages = new Set<"stt" | "llm" | "tts">()
+    const callTurns: ChatTurn[] = []
+    let pipelineDistressDetected = false
     session = new PipelineCallSession({
       callId,
       householdId,
@@ -1494,9 +1620,16 @@ export class VoiceCallRoom implements DurableObject {
       silenceMs: turnSilenceMs,
       now: this.now,
       persistTurn: async (role, content) => {
-        await repo.addChatTurn(this.env.DB, role, content, householdId)
+        appendBoundedCallTurn(callTurns, role, content)
+        // 非預設通話對象不寫入家庭共用的 chat_turns，避免其他成員的通話紀錄污染主要長輩的 LINE／電話短期脈絡。
+        if (subjectKey === repo.DEFAULT_MEMORY_SUBJECT_KEY) {
+          await repo.addChatTurn(this.env.DB, role, content, householdId)
+        }
       },
-      onDistressSignal: (signal) => this.pushDistressAlert(householdId, signal),
+      onDistressSignal: (signal) => {
+        pipelineDistressDetected = true
+        return this.pushDistressAlert(householdId, signal)
+      },
       onCleanupStart: () => {
         const persistWait = session ? session.waitForPersistence() : Promise.resolve()
         const prev = this.lastPipelinePersistBarrier
@@ -1522,7 +1655,11 @@ export class VoiceCallRoom implements DurableObject {
       },
       onCallEnded: async (summary) => {
         if (this.activePipelineSession === session) this.activePipelineSession = null
-        await this.finalizePipelineCall(summary, maxDurationMs, silenceTimeoutMs)
+        await this.finalizePipelineCall(summary, maxDurationMs, silenceTimeoutMs, {
+          subjectKey,
+          callTurns,
+          distressAlerted: pipelineDistressDetected
+        })
       }
     })
     this.activePipelineSession = session
@@ -1546,7 +1683,12 @@ export class VoiceCallRoom implements DurableObject {
   private async finalizePipelineCall(
     summary: PipelineCallEndedSummary,
     maxDurationMs = DEFAULT_VOICE_CALL_MAX_DURATION_MS,
-    silenceTimeoutMs = DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS
+    silenceTimeoutMs = DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS,
+    memoryCtx?: {
+      subjectKey: string
+      callTurns: readonly ChatTurn[]
+      distressAlerted: boolean
+    }
   ): Promise<void> {
     try {
       await repo.recordVoiceCallStats(
@@ -1582,6 +1724,14 @@ export class VoiceCallRoom implements DurableObject {
       ),
       "voice_call_summary_push_failed"
     )
+
+    if (memoryCtx && !memoryCtx.distressAlerted && memoryCtx.callTurns.length > 0) {
+      await this.runPostCallMemoryExtraction(
+        summary.householdId,
+        memoryCtx.subjectKey,
+        memoryCtx.callTurns
+      )
+    }
   }
 
   private async checkAndAlertDistress(session: ActiveCallSession): Promise<void> {
@@ -1616,6 +1766,10 @@ export class VoiceCallRoom implements DurableObject {
     session.botTranscriptBuf = ""
 
     if (!userText && !botText) return
+    if (userText) appendBoundedCallTurn(session.callTurns, "mom", userText)
+    if (botText) appendBoundedCallTurn(session.callTurns, "bot", botText)
+    // 非預設通話對象的逐字稿只留供該對象個人記憶萃取，不寫入家庭共用的 chat_turns。
+    if (session.subjectKey !== repo.DEFAULT_MEMORY_SUBJECT_KEY) return
     try {
       if (userText) await repo.addChatTurn(this.env.DB, "mom", userText, session.householdId)
       if (botText) await repo.addChatTurn(this.env.DB, "bot", botText, session.householdId)
@@ -1706,6 +1860,14 @@ export class VoiceCallRoom implements DurableObject {
       ),
       "voice_call_summary_push_failed"
     )
+
+    if (!session.distressAlerted && session.callTurns.length > 0) {
+      await this.runPostCallMemoryExtraction(
+        session.householdId,
+        session.subjectKey,
+        session.callTurns
+      )
+    }
   }
 }
 

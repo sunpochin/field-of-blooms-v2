@@ -12,7 +12,7 @@
 LINE Messaging Webhook (/webhook/line)
   ├─> HMAC-SHA256 驗簽 + 綁定家庭群組（防跨群劫持）
   ├─> 身分解析 (D1 members → 預設家庭 env fallback)
-  ├─> Admin 白名單指令 (狀態 / 設定與功能開關 / 避開主題 / 立即出題 / 跳過今天 / 暫停恢復 / 綁定此群組 / 出題時間 / 打電話 / 統計匯出)
+  ├─> Admin 白名單指令 (狀態 / 設定與功能開關 / 避開主題 / 個人記憶與清除記憶 / 立即出題 / 跳過今天 / 暫停恢復 / 綁定此群組 / 出題時間 / 打電話 / 統計匯出)
   ├─> 家人語音信箱 (1-on-1 私聊轉交長輩 + 同步推送 mailbox_voice 給同戶客廳平板；群組內自然對話不回音)
   └─> 長輩互動 (dailyFlow + stateMachine + sensitiveFilter + distress red-flag)
         ├─> Gemini Flash (聊天 / 逐字稿 / 經文解釋 / 日間關心)
@@ -25,7 +25,8 @@ Realtime Voice Call (/call, /call/ws)
         ├─> 待機連線：WebSocket Hibernation API ($0 記憶體駐留)，接收排程／LINE「打電話」響鈴與家人語音留言通知（mailbox_voice）
         └─> 通話中：雙向橋接 Gemini Multimodal Live API (BidiGenerateContent, Leda 原生語音)
               ├─> TTFA 延遲遙測（不記原文）＋ 20 分鐘／2.5 分鐘靜音／60 秒斷線三重保護
-              └─> 即時轉錄偵測紅旗詞私訊照護者，並寫回 D1 chat_turns 短期記憶
+              ├─> 即時轉錄偵測紅旗詞私訊照護者，並寫回 D1 chat_turns 短期記憶（預設 elder）
+              └─> 按 (householdId, subjectKey) 載入與掛斷後背景萃取個人延續記憶（雙模 Live / Pipeline 共用）
 
 Cloudflare Cron (*/10 * * * *)
   └─> runScheduled (依 event.scheduledTime 換算台北時間，載入 active households)
@@ -46,10 +47,23 @@ Cloudflare Cron (*/10 * * * *)
 | **R2 語音與照片儲存** | `src/config/r2Keys.ts` 集中管理前綴常數與防誤刪護欄：暫存語音固定 `voice/`、`tts/`、`mailbox/`（附 `crypto.randomUUID()` 防枚舉與覆寫）；永久老照片固定 `photos/<householdId>/<uuid>.<ext>` 並以 `config` `prompt_household:<id>` 雙重隔離，免改 D1 schema。`scripts/check-r2-lifecycle.ts` 提供唯讀 lifecycle 檢查與安全範本。**實機注意**：`expire-voice-90d` 規則僅能套用於 `voice/`、`tts/`、`mailbox/`，絕對不可套用於全 bucket（空 prefix）或 `photos/`。 | 僅用日期與 `Date.now()` 當檔名（易遭枚舉與併發覆寫）；或將 lifecycle 刪除規則套用於全 bucket（會誤刪老照片）。 |
 | **排程冪等與 Fail-Loudly** | `scheduled()` 使用 `event.scheduledTime` 避免 >60s 延遲漏發；`tryClaimSlot` / `releaseClaimedSlot` 複用 `config` 表單一 SQLite UPSERT 搶佔 `last_sent_slot`；Queue 採單筆 `ack()`/`retry()` 隔離並於達上限時 `sendOpsAlert`；`sendOpsAlert` 查 D1 失敗時立刻退回 `env` 目標。 | 在 Cron 迴圈直接同步推播所有家庭（會觸發 Workers 50 併發 subrequest 上限）；或 D1 故障時連告警一起失效。 |
 | **多租戶設定與隔離** | `migrations/0009_household_settings.sql`（`households.settings_json`）搭配列尚未建立／欄位 `NULL` 時的 `config` 表 `household_settings:<id>` 退回機制，`listActiveHouseholdSettings` 批次查詢避免 N+1；只有 `householdId === 1` 才允許退回 `env` 個人化預設與 `config.family_facts`，`hasCaregiver: false` 的家庭自動省略看護與印尼文假設。 | 保留已全數套用完畢之 `no such table` / `no such column` 舊例外分支（徒增維護雜訊）；或讓第 2 戶以上繼承第 1 戶個人參數。 |
-| **兩層零飄移 LLM Eval** | `evals/cases.ts` 直接引用線上 `src/gemini/prompt.ts` 與 `sensitiveFilter.ts`（37 題合成案例，含 `voice_call` 10 題 TTS 朗讀友善／句數／話題延伸防催睡／倫理／紅旗詞／跨戶防洩漏 `forbiddenSubstrings`）；Layer 1 離線決定性硬閘門 + Layer 2 跨模型 LLM-as-a-Judge（fail-closed JSON）。PR 改動 prompt 時透過 `.github/workflows/eval.yml` 自動跑實機評測、比對基準線並發送 LINE／Telegram 私訊通知。 | 重度外部 eval 框架（增加依賴與 prompt 漂移風險）；或使用 self-hosted runner 跑公開 repo PR（有任意程式碼執行風險）。 |
+| **兩層零飄移 LLM Eval** | `evals/cases.ts` 直接引用線上 `src/gemini/prompt.ts` 與 `sensitiveFilter.ts`（39 題合成案例，含 `voice_call` 12 題 TTS 朗讀友善／句數／話題延伸防催睡／跨次個人記憶延續與同戶跨人隔離／倫理／紅旗詞／跨戶防洩漏 `forbiddenSubstrings`）；Layer 1 離線決定性硬閘門 + Layer 2 跨模型 LLM-as-a-Judge（fail-closed JSON）。PR 改動 prompt 時透過 `.github/workflows/eval.yml` 自動跑實機評測、比對基準線並發送 LINE／Telegram 私訊通知。 | 重度外部 eval 框架（增加依賴與 prompt 漂移風險）；或使用 self-hosted runner 跑公開 repo PR（有任意程式碼執行風險）。 |
 | **即時雙向語音通話（取代 20.4s 串行 Spike）** | 以 Cloudflare Durable Object（`VoiceCallRoom`）結合 WebSocket Hibernation 待機與 Gemini Multimodal Live API（`BidiGenerateContent`）雙向即時串流，搭配客廳平板 PWA 與 Android 原生來電接聽（零境外來電 7 秒防詐警示與通話費），將原本三段串行（STT→LLM→TTS）實測 **P50=20.4s / P95=23.7s** 瓶頸重構為原生雙向低延遲通話；以 `realtimeInputConfig.automaticActivityDetection`（`END_SENSITIVITY_LOW`＋預設 `2000ms` 靜音斷句，可由 `VOICE_CALL_TURN_SILENCE_MS` 調整）避免長輩換氣停頓被搶話，並設 20 分鐘硬上限＋2 分 30 秒真實靜音偵測＋60 秒傳輸逾時，搭配 `contextWindowCompression` 與 `sessionResumption`／`GoAway` 無縫續接跨越 Gemini 單線 ~10 分鐘與純語音 ~15 分鐘限制。 | 維持三段串行 HTTP 語音；未設定 `automaticActivityDetection` 任由伺服器高靈敏度預設過早截斷搶話；或直接接 Twilio 外撥（受台灣電信境外來電 7 秒防詐語音警示干擾且無互動對話）。 |
 | **Open-Source Hygiene** | `wrangler.toml` 與 `.dev.vars` 列入 `.gitignore`；個人化稱呼與據點透過 `CAREGIVER_NAME`、`GATHERING_PLACE_NAME`、`ELDER_PROFILE_HINT` 注入；公開測試與 Eval 一律使用去識別化合成資料。 | 將舊私有儲存庫直接轉公開（歷史 commit 含真實 ID 與家庭細節）。 |
 | **輕量 PR 審查與合併閘門 (`reviewlatch.json`)** | 根目錄僅放無註解純政策檔 `reviewlatch.json`（單人維護者＋AI 模式：鎖定 `baseBranches: ["main"]`、`releaseBranches: []`、GitHub Actions `test` `appId: 15368`、`review: { kind: "approval", logins: [], minimum: 0 }`，移除已廢止的 `mergeMethod` 欄位），並由 `package.json` 的 `pr:status`、`pr:threads`、`pr:gate`、`pr:audit` 直接呼叫 `$PATH` 上嚴格唯讀的 `reviewlatch` CLI。`eval` 因有 `paths:` 過濾不列入 `requiredChecks`，以免非 prompt PR 卡死。`reviewlatch status` 回傳 exit `0`（無未解討論、無 `CHANGES_REQUESTED`、CI 全綠、無 downstream dependents）且經授權後，再執行官方 `gh pr merge <N> --squash --delete-branch --match-head-commit <40-char SHA>`。 | 複製整包 `vendor/reviewlatch` 原始碼進專案；在公開 `package.json` 硬編本機個人家目錄絕對路徑；或保留 `reviewlatch` v1 唯讀版已移除的 `kind: "coderabbit"` / `mergeMethod` / `reviewlatch merge` 命令導致 `policy.keys` 失敗。 |
+
+## 2027-01-01 — 按使用者隔離的個人對話記憶與跨次來電話題延續（零 D1 Schema Migration）
+
+### 設計決策與排除方案
+
+- **免 Migration 的 `(householdId, subjectKey)` O(1) 結構隔離（`src/db/repo.ts`）**：沿用 `config` 表主鍵 `personal_memories:<householdId>:<subjectKey>`（`subjectKey` 預設 `"elder"`，嚴格白名單 `^[a-z0-9][a-z0-9_-]{0,31}$`），依正規化 `topic` 去重覆寫並以 CAS 迴圈保留最近 15 筆；列舉同戶對象採用 B-tree 範圍 `[personal_memories:<id>:, personal_memories:<id>;)`（`;` ASCII 59 緊接在 `:` ASCII 58 之後且大於 `'0'-'9'`），完全避開 SQL `LIKE` 的 `_` 萬用字元與 `household 1` vs `10` 前綴誤判。
+- **通話結束後雙重安全萃取（`src/domain/personalMemory.ts`、`src/voice/voiceCallRoom.ts`）**：Live（`endCall`）與 Pipeline（`finalizePipelineCall`）皆於關閉連線並完成照護者 LINE 通知後，背景呼叫輕量 `gemini-2.5-flash-lite`（`thinkingBudget: 0`）萃取最多 4 筆可延續日常話題；若本通含 `detectElderDistressSignal` 求救紅旗詞或安全過濾後使用者字數 `< 10` 則直接跳過，且萃取前與寫入前雙重攔截 `containsBlockedWord`、紅旗詞、考問語氣與家庭 `avoidTopics`，全程 `safeLog` 零原文輸出。
+- **同戶跨人雙向隔離與自然延續提示詞（`src/routes/voiceCall.ts`、`src/routes/voiceCallPage.ts`、`src/gemini/prompt.ts`、`src/domain/adminCommands.ts`）**：`/call` 與 `/call/ws` 支援選填白名單 `speaker`/`profile`（不合法或衝突直接回 `400`）；當 `subjectKey !== "elder"` 時不讀取也不寫入主要長輩共用的 `family_facts` 與 `chat_turns`，僅載入該對象個人記憶與家庭 `avoidTopics`。`buildVoiceCallSystemPrompt` 第 4 可選參數於空陣列時維持既有 prompt 逐位元一致，有記憶時指示自然挑選 1 個前次題材順口延續、嚴禁考問「還記得嗎」，並於組裝時再次套用最新 `avoidTopics` 即時生效；另新增 1 對 1 私聊管理指令 `個人記憶 [對象]` 與 `清除記憶 [對象]`。
+- **排除方案**：(1) 新增遠端 D1 migration 建表（增加遠端 schema 核准等待與部署順序耦合，現有 `config` B-tree 主鍵已具備完整原子性與隔離性）；(2) 讓 `speaker !== "elder"` 共用 `chat_turns`（會把測試者或其他成員剛聊的內容混進主要長輩的 LINE 與電話短期記憶）；(3) 只在寫入時過濾 `avoidTopics`（若照護者事後才新增避開主題，舊記憶仍會被唸出）。
+
+### 小朋友版
+
+以前小花田講完電話睡一覺起來（超過 24 小時），上次聊到一半的「九層塔煎蛋」就會忘光光；而且如果家裡不同人輪流打電話給小花田，大家的話題還會混在同一個抽屜裡。現在我們幫每個人都準備了一個貼好專屬名牌的小筆記本（`personal_memories:<家庭>:<個人>`）：掛完電話後，小花田會悄悄記下最多幾個開心好聊的生活小事（絕對不記生病或不開心的祕密），下次這個人再打來時，小花田就能順口問「上次說的九層塔後來有煎蛋嗎？」，既不會拿出來考人「妳還記得嗎」，也不會把爸爸聊的爬山誤認成阿嬤聊的歌仔戲喔！
 
 ## 2026-12-30 — Phase 0 / Phase 1 低延遲非 Live 串流語音管線（雙模切換，預設維持 `live`）
 

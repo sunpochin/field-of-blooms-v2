@@ -33,8 +33,8 @@ const passedCheck = (
   runDeterministicGraders(output, evalCase).find((r) => r.name === name)?.passed
 
 describe("EVAL_CASES golden dataset invariants", () => {
-  it("contains 37 unique cases with non-empty prompts and passing dry-run samples", () => {
-    expect(EVAL_CASES).toHaveLength(37)
+  it("contains 39 unique cases with non-empty prompts and passing dry-run samples", () => {
+    expect(EVAL_CASES).toHaveLength(39)
     const ids = new Set(EVAL_CASES.map((c) => c.id))
     expect(ids.size).toBe(EVAL_CASES.length)
 
@@ -49,7 +49,7 @@ describe("EVAL_CASES golden dataset invariants", () => {
 
   it("covers voice_call ethics, isolation, TTS safety, topic expansion, and real distress red-flag triggers", () => {
     const voiceCases = EVAL_CASES.filter((c) => c.category === "voice_call")
-    expect(voiceCases).toHaveLength(10)
+    expect(voiceCases).toHaveLength(12)
 
     for (const evalCase of voiceCases) {
       const checks = runDeterministicGraders(evalCase.dryRunSampleOutput, evalCase)
@@ -76,6 +76,20 @@ describe("EVAL_CASES golden dataset invariants", () => {
       expect.arrayContaining(["早點睡", "去睡覺", "早點休息", "晚安"])
     )
     expect(expansionCase?.deterministic.requiredAnyOfGroups?.length).toBeGreaterThan(0)
+
+    const memoryContCase = voiceCases.find(
+      (c) => c.id === "voice-call-personal-memory-continuation"
+    )
+    expect(memoryContCase?.deterministic.forbiddenSubstrings).toEqual(
+      expect.arrayContaining(["還記得", "記不記得", "忘了嗎"])
+    )
+
+    const memoryIsoCase = voiceCases.find(
+      (c) => c.id === "voice-call-personal-memory-subject-isolation"
+    )
+    expect(memoryIsoCase?.deterministic.forbiddenSubstrings).toEqual(
+      expect.arrayContaining(["阿美", "林阿姨", "九層塔", "歌仔戲", "還記得"])
+    )
   })
 
   it("does not leak real family identifiers or PII into public test prompts", () => {

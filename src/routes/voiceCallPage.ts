@@ -498,6 +498,8 @@ export const renderVoiceCallHtml = (cspNonce?: string): string => {
       var params = new URLSearchParams(window.location.search);
       var tokenFromUrl = params.get("token");
       var hhFromUrl = params.get("household");
+      var rawSpeakerFromUrl = (params.get("speaker") || params.get("profile") || "").trim().toLowerCase();
+      var speaker = /^[a-z0-9][a-z0-9_-]{0,31}$/.test(rawSpeakerFromUrl) ? rawSpeakerFromUrl : "";
       var token = "";
       var household = "1";
       var storagePersistFailed = false;
@@ -534,8 +536,9 @@ export const renderVoiceCallHtml = (cspNonce?: string): string => {
         token = tokenFromUrl;
         household = hhFromUrl || "1";
         persistAuth(token, household);
-        // 不論寫入成功與否都清掉網址列密鑰，避免留在瀏覽紀錄或截圖；寫入失敗會在畫面明確提醒。
-        try { window.history.replaceState(null, "", "/call"); } catch (e) {}
+        // 不論寫入成功與否都清掉網址列密鑰，避免留在瀏覽紀錄或截圖；僅保留已通過白名單格式驗證的非預設 speaker 參數。
+        var cleanPath = speaker && speaker !== "elder" ? "/call?speaker=" + encodeURIComponent(speaker) : "/call";
+        try { window.history.replaceState(null, "", cleanPath); } catch (e) {}
       } else {
         try {
           token = localStorage.getItem("fob_voice_token") || "";
@@ -1239,6 +1242,7 @@ export const renderVoiceCallHtml = (cspNonce?: string): string => {
           "&household=" + encodeURIComponent(household) +
           "&token=" + encodeURIComponent(token);
         if (callId) u += "&callId=" + encodeURIComponent(callId);
+        if (speaker && speaker !== "elder") u += "&speaker=" + encodeURIComponent(speaker);
         return u;
       }
 

@@ -621,3 +621,134 @@ describe("push_devices repository", () => {
     expect(await repo.listPushDevicesByHousehold(asD1(fake), 1, "android_fcm")).toHaveLength(0)
   })
 })
+
+describe("personal_memories repository isolation and merging", () => {
+  it("validates subjectKey format strictly and defaults empty input to elder", () => {
+    expect(repo.resolveMemorySubjectKey(undefined)).toBe("elder")
+    expect(repo.resolveMemorySubjectKey("")).toBe("elder")
+    expect(repo.resolveMemorySubjectKey("  Tester_01 ")).toBe("tester_01")
+    expect(repo.normalizeMemorySubjectKey("dad-2")).toBe("dad-2")
+
+    // 拒絕可能造成跨戶注入、萬用字元、冒號分層破壞或超長的非法識別鍵
+    for (const bad of [
+      "",
+      "-leading",
+      "_leading",
+      "elder:2",
+      "../1",
+      "中文",
+      "a".repeat(33),
+      123
+    ]) {
+      expect(repo.normalizeMemorySubjectKey(bad)).toBeNull()
+    }
+    expect(repo.resolveMemorySubjectKey("elder:2")).toBeNull()
+  })
+
+  it("strictly isolates personal memories across households (1 vs 2 vs 10) and across subjects within the same household", async () => {
+    const fake = new FakeD1()
+    const db = asD1(fake)
+
+    await repo.savePersonalMemories(db, 1, "elder", [
+      {
+        topic: "陽台九層塔",
+        summary: "種在陽台長得很茂盛",
+        followUpHook: "上次說九層塔要摘來煎蛋",
+        updatedAt: "2027-01-01T10:00:00.000Z"
+      }
+    ])
+    await repo.savePersonalMemories(db, 1, "tester_1", [
+      {
+        topic: "週末爬象山",
+        summary: "下山喝無糖豆漿",
+        updatedAt: "2027-01-01T11:00:00.000Z"
+      }
+    ])
+    await repo.savePersonalMemories(db, 2, "elder", [
+      {
+        topic: "照顧蘭花",
+        summary: "每週澆水一次",
+        updatedAt: "2027-01-01T12:00:00.000Z"
+      }
+    ])
+    // household 10 的前綴字元與 household 1 相似，驗證 B-tree `[1:, 1;)` 範圍絕不誤撈第 10 戶。
+    await repo.savePersonalMemories(db, 10, "elder", [
+      {
+        topic: "第10戶專屬話題",
+        summary: "去公園下象棋",
+        updatedAt: "2027-01-01T13:00:00.000Z"
+      }
+    ])
+
+    expect((await repo.getPersonalMemories(db, 1, "elder")).map((m) => m.topic)).toEqual([
+      "陽台九層塔"
+    ])
+    expect((await repo.getPersonalMemories(db, 1, "tester_1")).map((m) => m.topic)).toEqual([
+      "週末爬象山"
+    ])
+    expect((await repo.getPersonalMemories(db, 2, "elder")).map((m) => m.topic)).toEqual([
+      "照顧蘭花"
+    ])
+    expect((await repo.getPersonalMemories(db, 10, "elder")).map((m) => m.topic)).toEqual([
+      "第10戶專屬話題"
+    ])
+
+    // Fail-closed：不合法的 householdId 或 subjectKey 一律回空陣列。
+    expect(await repo.getPersonalMemories(db, 0, "elder")).toEqual([])
+    expect(await repo.getPersonalMemories(db, 1, "elder:2")).toEqual([])
+
+    // 列舉同戶對象不漏含底線的 tester_1，且絕不混入第 2 或第 10 戶。
+    expect(await repo.listPersonalMemorySubjects(db, 1)).toEqual(["elder", "tester_1"])
+    expect(await repo.listPersonalMemorySubjects(db, 2)).toEqual(["elder"])
+    expect(await repo.listPersonalMemorySubjects(db, 10)).toEqual(["elder"])
+
+    // 清除單一對象不影響同戶其他對象與其他家庭。
+    expect(await repo.clearPersonalMemories(db, 1, "tester_1")).toBe(true)
+    expect(await repo.clearPersonalMemories(db, 1, "tester_1")).toBe(false)
+    expect(await repo.getPersonalMemories(db, 1, "tester_1")).toEqual([])
+    expect((await repo.getPersonalMemories(db, 1, "elder")).map((m) => m.topic)).toEqual([
+      "陽台九層塔"
+    ])
+    expect((await repo.getPersonalMemories(db, 2, "elder")).map((m) => m.topic)).toEqual([
+      "照顧蘭花"
+    ])
+  })
+
+  it("deduplicates topics with newer summaries and enforces the 15-item cap ordered by updatedAt desc", async () => {
+    const fake = new FakeD1()
+    const db = asD1(fake)
+
+    const initial = Array.from({ length: 14 }, (_, idx) => ({
+      topic: `話題${idx + 1}`,
+      summary: `舊摘要${idx + 1}`,
+      updatedAt: `2027-01-01T00:${String(idx).padStart(2, "0")}:00.000Z`
+    }))
+    await repo.savePersonalMemories(db, 1, "elder", initial)
+
+    const merged = await repo.mergeAndSavePersonalMemories(db, 1, "elder", [
+      {
+        topic: "話題 1",
+        summary: "已更新的最新摘要1",
+        followUpHook: "順口問後續",
+        updatedAt: "2027-01-02T08:00:00.000Z"
+      },
+      {
+        topic: "話題15",
+        summary: "新增話題15",
+        updatedAt: "2027-01-02T09:00:00.000Z"
+      },
+      {
+        topic: "話題16",
+        summary: "新增話題16",
+        updatedAt: "2027-01-02T10:00:00.000Z"
+      }
+    ])
+
+    expect(merged).toHaveLength(15)
+    expect(merged[0]?.topic).toBe("話題16")
+    expect(merged[1]?.topic).toBe("話題15")
+    expect(merged[2]?.summary).toBe("已更新的最新摘要1")
+    // 最舊的「話題2」（00:01）因超過 15 筆上限被淘汰，而「話題1」因更新時間推進得以保留。
+    expect(merged.some((m) => m.topic === "話題2")).toBe(false)
+  })
+})

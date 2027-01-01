@@ -195,6 +195,38 @@ describe("voiceCallRoute", () => {
       "proxied:https://voice-room.internal/ws?mode=call&household=1&callId=c-99"
     )
 
+    // 選填合法 speaker / profile 會正規化為小寫轉交給該家庭房間；不合法或衝突參數直接 400 拒絕。
+    const speakerWs = await voiceCallRoute.request(
+      "/call/ws?mode=call&household=1&token=tablet-secret&speaker=Tester_1",
+      { headers: { Upgrade: "websocket" } },
+      env
+    )
+    expect(speakerWs.status).toBe(200)
+    expect(await speakerWs.text()).toBe(
+      "proxied:https://voice-room.internal/ws?mode=call&household=1&speaker=tester_1"
+    )
+
+    const badSpeakerWs = await voiceCallRoute.request(
+      "/call/ws?mode=call&household=1&token=tablet-secret&speaker=elder:2",
+      { headers: { Upgrade: "websocket" } },
+      env
+    )
+    expect(badSpeakerWs.status).toBe(400)
+
+    const conflictSpeakerWs = await voiceCallRoute.request(
+      "/call/ws?mode=call&household=1&token=tablet-secret&speaker=dad&profile=mom",
+      { headers: { Upgrade: "websocket" } },
+      env
+    )
+    expect(conflictSpeakerWs.status).toBe(400)
+
+    const badSpeakerPage = await voiceCallRoute.request(
+      "/call?token=tablet-secret&speaker=../bad",
+      {},
+      env
+    )
+    expect(badSpeakerPage.status).toBe(400)
+
     const invalidHhWs = await voiceCallRoute.request(
       "/call/ws?household=0&token=tablet-secret",
       { headers: { Upgrade: "websocket" } },
