@@ -723,4 +723,75 @@ describe("handleAdminCommand", () => {
       vi.useRealTimers()
     }
   })
+
+  it("supports booking, auto-rolling to tomorrow, validation, status display, and cancelling one-time voice calls", async () => {
+    const db = asD1(fake)
+    // 固定在台北時間 2027-01-05 14:05
+    vi.setSystemTime(new Date("2027-01-05T06:05:00Z"))
+    try {
+      // 省略日期且今天 14:00 已過，自動順延到明天；支援 HH 簡寫。
+      const rolled = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "預約打電話 14 問候")
+      expect(rolled).toContain("2027-01-06 14:00")
+      expect(rolled).toContain("已自動預約明天")
+      expect(rolled).toContain("備註主題：問候")
+
+      // 狀態會顯示目前待撥打的預約來電。
+      const statusWithBooking = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "狀態")
+      expect(statusWithBooking).toContain("預約來電：2027-01-06 14:00（備註：問候）")
+
+      // 顯式日期 + 全形冒號 + 備註別名「預約來電」。
+      const explicitReply = await handleAdminCommand(
+        baseEnv,
+        db,
+        "line",
+        "SON_LINE",
+        "預約來電 2027-01-08 09：30 早安聊天"
+      )
+      expect(explicitReply).toContain("2027-01-08 09:30")
+      expect(explicitReply).toContain("備註主題：早安聊天")
+
+      // 非 10 分鐘步進、過去時間、無效日曆日期皆回傳清楚提示且不覆寫原本預約。
+      const badStep = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "預約打電話 15:25")
+      expect(badStep).toContain("10 的倍數")
+      const pastExplicit = await handleAdminCommand(
+        baseEnv,
+        db,
+        "line",
+        "SON_LINE",
+        "預約打電話 2027-01-05 14:00"
+      )
+      expect(pastExplicit).toContain("已經過去")
+      const badCalendar = await handleAdminCommand(
+        baseEnv,
+        db,
+        "line",
+        "SON_LINE",
+        "預約打電話 2027-02-30 09:00"
+      )
+      expect(badCalendar).toContain("有效的日曆日期")
+      expect((await repo.getOneTimeVoiceCallSchedule(db, 1))?.slotKey).toBe("2027-01-08T09:30")
+
+      // 取消預約來電（支援別名）。
+      const cancelReply = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "取消預約來電")
+      expect(cancelReply).toContain("已取消預約語音來電")
+      expect(cancelReply).toContain("2027-01-08 09:30")
+      expect(await repo.getOneTimeVoiceCallSchedule(db, 1)).toBeNull()
+
+      const cancelAgain = await handleAdminCommand(
+        baseEnv,
+        db,
+        "line",
+        "SON_LINE",
+        "取消預約打電話"
+      )
+      expect(cancelAgain).toContain("目前沒有待撥打")
+
+      // HELP_TEXT 包含新指令。
+      const helpReply = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "指令")
+      expect(helpReply).toContain("預約打電話")
+      expect(helpReply).toContain("取消預約打電話")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

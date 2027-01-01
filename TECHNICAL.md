@@ -34,6 +34,7 @@ Cloudflare Cron (*/10 * * * *)
               ├─> 08:30 社區據點聚會提醒 / 晨間關心
               ├─> 整點輪替日間關心 (預設家庭 08:30 / 13:00 / 16:00，移除 19:00；Duolingo / 古蘭經·聖經·心經 / 吃飯問候 / 樓下大廳散步文字關心)
               ├─> 20:10 每日固定語音關心來電 (避開 20:00 量血壓與吃飯洗澡，與白天輪替解耦)
+              ├─> 每 10 分鐘檢查一次性預約語音來電 (config 表 `scheduled_voice_call_once:<householdId>`，原子消費避免重複響鈴)
               ├─> 週日 20:00 照護者參與週摘要 (僅統計參與率，不做認知推論)
               └─> 03:10 清理超過 7 天的 chat_turns 短期記憶
 ```
@@ -58,6 +59,16 @@ Cloudflare Cron (*/10 * * * *)
 - **資料層（`src/db/repo.ts`）**：沿用既有 `config` 表儲存 `voice_call_feedback:<householdId>:<YYYY-MM-DD>`，以單一 SQLite `json_set`/`json_object`/`json_extract` UPSERT 原子累加 4 個白名單標籤（`natural`、`interrupting`、`bedtime_push`、`missed_continuity`），並以 `json_valid` + `json_type='object'` 防護損毀資料；查詢使用 B-tree 區間掃描（利用 `:` ASCII 58 大於數字隔離 `1` 與 `10`）。
 - **通知邊界（`src/domain/memberDelivery.ts`、`src/voice/voiceCallRoom.ts`）**：新增 `getCaregiverLineTargets` 回傳 `{ targetIds, isGroupFallback }`；僅在 1 對 1 照護者私訊（非群組保底且非 LINE `C`/`R` 共享聊天室 ID）送出通話結束摘要時附加 `VOICE_CALL_FEEDBACK_QUICK_REPLIES`，未接與告警通知維持原本純 3 參數推送。
 - **指令與權限防護（`src/domain/voiceCallFeedback.ts`、`src/domain/adminCommands.ts`、`src/routes/webhookLine.ts`）**：`webhookLine.ts` 補傳 `role` 給 `handleAdminCommand`；`通話回饋` 必須在 admin 守衛之前攔截，允許照護者或管理員在 1 對 1 私訊記錄／查詢，對未授權角色與群組／多人聊天室一律回禮貌提示（絕不回 `null`），防止指令文字誤流入長輩對話或家人信箱；`最近7天`／`最近30天` 僅在有回饋紀錄時附加純標籤統計列。
+
+---
+
+## 2027-01-01 — 雲端一次性預約語音來電（零 D1 Schema Migration）
+
+### 設計決策與排除方案
+
+- **免 Migration 的單戶預約鍵（`src/db/repo.ts`）**：沿用 `config` 表主鍵 `scheduled_voice_call_once:<householdId>`，JSON 內容為 `{ slotKey, reason, createdAt }`；`slotKey` 嚴格限制為合法台北日曆日期與 10 分鐘步進（`YYYY-MM-DDTHH:MM`）。列舉到期預約採 B-tree 範圍 `[scheduled_voice_call_once:, scheduled_voice_call_once;)` 避開 `LIKE` 萬用字元誤配，遇到損毀 JSON 靜默略過以免單戶異常阻斷全站排程。
+- **原子消費與改期防護（`consumeOneTimeVoiceCallSchedule`、`src/scheduled/dailyVoiceCall.ts`）**：Queue 訊息攜帶預約當下的 `slotKey`，執行時先以 `DELETE FROM config WHERE key = ? AND value = ?` 條件刪除並搭配 `runWithClaimedSlot("one_time_voice_call", ...)`，確保併發重試最多撥打一次且不誤刪管理員剛改期的新預約；明確的一次性預約不受 `enableDailyVoiceCall` 開關限制，開場白依台北時段切換（早上不出現晚餐／量血壓字眼，嚴守單一溫和問句與防催睡規則），失敗只記錄並告警而不拋錯重試。
+- **排程入口與管理指令（`src/index.ts`、`src/domain/adminCommands.ts`）**：`runScheduled` 在每 `minute % 10 === 0` 且於所有既有 `early return` 之前檢查到期預約並過濾暫停家庭，完全不干擾既有 `08:30`／`20:10` 排程；管理員支援 `預約打電話 [YYYY-MM-DD] HH:MM [備註]`（別名 `預約來電`，支援 `HH` 簡寫、省略日期自動順延明天）、`取消預約打電話`（別名 `取消預約來電`），並於 `狀態` 回報待撥打預約。
 
 ---
 

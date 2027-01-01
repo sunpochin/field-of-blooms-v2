@@ -840,3 +840,107 @@ describe("voice call feedback stats", () => {
     })
   })
 })
+
+describe("one-time scheduled voice call repository helpers", () => {
+  it("validates 10-minute step slotKeys and real calendar dates", () => {
+    expect(repo.isValidOneTimeVoiceCallSlotKey("2027-01-05T09:00")).toBe(true)
+    expect(repo.isValidOneTimeVoiceCallSlotKey("2027-01-05T23:50")).toBe(true)
+    expect(repo.isValidOneTimeVoiceCallSlotKey("2028-02-29T10:10")).toBe(true)
+
+    expect(repo.isValidOneTimeVoiceCallSlotKey("2027-01-05T09:05")).toBe(false)
+    expect(repo.isValidOneTimeVoiceCallSlotKey("2027-01-05T24:00")).toBe(false)
+    expect(repo.isValidOneTimeVoiceCallSlotKey("2027-02-30T09:00")).toBe(false)
+    expect(repo.isValidOneTimeVoiceCallSlotKey("2027-02-29T09:00")).toBe(false)
+    expect(repo.isValidOneTimeVoiceCallSlotKey("2027-04-31T10:00")).toBe(false)
+    expect(repo.isValidOneTimeVoiceCallSlotKey("not-a-slot")).toBe(false)
+  })
+
+  it("supports set, get, clear, and rejects invalid householdId or slotKey", async () => {
+    const fake = new FakeD1()
+    const db = asD1(fake)
+
+    const saved = await repo.setOneTimeVoiceCallSchedule(db, 1, {
+      slotKey: "2027-01-05T14:30",
+      reason: "  問候午餐\n順便聊散步  ",
+      createdAt: "2027-01-05T01:00:00.000Z"
+    })
+    expect(saved).toEqual({
+      slotKey: "2027-01-05T14:30",
+      reason: "問候午餐 順便聊散步",
+      createdAt: "2027-01-05T01:00:00.000Z"
+    })
+    expect(await repo.getOneTimeVoiceCallSchedule(db, 1)).toEqual(saved)
+    expect(await repo.getOneTimeVoiceCallSchedule(db, 2)).toBeNull()
+
+    await expect(
+      repo.setOneTimeVoiceCallSchedule(db, 1, { slotKey: "2027-02-30T09:00" })
+    ).rejects.toThrow()
+    await expect(
+      repo.setOneTimeVoiceCallSchedule(db, 0, { slotKey: "2027-01-05T14:30" })
+    ).rejects.toThrow()
+
+    expect(await repo.clearOneTimeVoiceCallSchedule(db, 1)).toBe(true)
+    expect(await repo.clearOneTimeVoiceCallSchedule(db, 1)).toBe(false)
+    expect(await repo.getOneTimeVoiceCallSchedule(db, 1)).toBeNull()
+  })
+
+  it("lists only valid due entries via B-tree range scan and ignores corrupted JSON", async () => {
+    const fake = new FakeD1()
+    const db = asD1(fake)
+
+    await repo.setOneTimeVoiceCallSchedule(db, 1, {
+      slotKey: "2027-01-05T14:00",
+      reason: "下午打招呼"
+    })
+    await repo.setOneTimeVoiceCallSchedule(db, 2, {
+      slotKey: "2027-01-05T14:10",
+      reason: "準點到"
+    })
+    await repo.setOneTimeVoiceCallSchedule(db, 3, {
+      slotKey: "2027-01-05T14:20",
+      reason: "尚未到期"
+    })
+    // 損毀 JSON 與異常 key 後綴不得阻斷正常家庭。
+    await repo.setConfig(db, "scheduled_voice_call_once:4", "{bad json")
+    await repo.setConfig(
+      db,
+      "scheduled_voice_call_once:5",
+      JSON.stringify({ slotKey: "2027-02-30T09:00", reason: "壞日期", createdAt: "" })
+    )
+    await repo.setConfig(
+      db,
+      "scheduled_voice_call_once:abc",
+      JSON.stringify({ slotKey: "2027-01-05T14:00", reason: "壞戶號", createdAt: "" })
+    )
+
+    const due = await repo.listDueOneTimeVoiceCalls(db, "2027-01-05T14:10")
+    expect(due.map((item) => ({ householdId: item.householdId, slotKey: item.slotKey }))).toEqual([
+      { householdId: 1, slotKey: "2027-01-05T14:00" },
+      { householdId: 2, slotKey: "2027-01-05T14:10" }
+    ])
+  })
+
+  it("consumes schedule atomically, prevents double consumption, and preserves rescheduled booking", async () => {
+    const fake = new FakeD1()
+    const db = asD1(fake)
+
+    await repo.setOneTimeVoiceCallSchedule(db, 1, {
+      slotKey: "2027-01-05T15:00",
+      reason: "原本預約"
+    })
+
+    // 過期 slotKey 不得誤刪已改期的新預約。
+    expect(await repo.consumeOneTimeVoiceCallSchedule(db, 1, "2027-01-05T14:00")).toBeNull()
+    expect((await repo.getOneTimeVoiceCallSchedule(db, 1))?.slotKey).toBe("2027-01-05T15:00")
+
+    // 併發消費最多只能有一方成功。
+    const [first, second] = await Promise.all([
+      repo.consumeOneTimeVoiceCallSchedule(db, 1, "2027-01-05T15:00"),
+      repo.consumeOneTimeVoiceCallSchedule(db, 1, "2027-01-05T15:00")
+    ])
+    const winners = [first, second].filter((item) => item !== null)
+    expect(winners).toHaveLength(1)
+    expect(winners[0]?.reason).toBe("原本預約")
+    expect(await repo.getOneTimeVoiceCallSchedule(db, 1)).toBeNull()
+  })
+})

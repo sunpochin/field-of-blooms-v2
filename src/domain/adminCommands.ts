@@ -8,7 +8,14 @@ import { sendOpsAlert } from "../ops/alert"
 import { safeLog } from "../privacy/logGuard"
 import { containsBlockedWord, detectElderDistressSignal } from "../privacy/sensitiveFilter"
 import { resendToday } from "./dailyFlow"
-import { daysAgoDateStr, formatTaipeiDateTime, todayDateStr, weekdayLabelTaipei } from "./time"
+import {
+  currentHourTaipei,
+  currentMinuteTaipei,
+  daysAgoDateStr,
+  formatTaipeiDateTime,
+  todayDateStr,
+  weekdayLabelTaipei
+} from "./time"
 import { formatParticipationStatsLine, formatWeeklyDigestMarkdown } from "./participationSummary"
 import { getHouseholdVoiceStatus, triggerHouseholdVoiceRing } from "../voice/voiceCallRoom"
 import { cancelPhotoPromptDraft, parsePhotoCommand, stagePhotoPromptDraft } from "./photoPrompts"
@@ -22,7 +29,14 @@ import {
 } from "./voiceCallFeedback"
 
 const HELP_TEXT =
-  "可用指令：狀態｜設定｜開啟/關閉 <功能>｜避開主題／新增避開／移除避開（請私訊）｜個人記憶 [對象]／清除記憶 [對象]（請私訊）｜通話回饋（請私訊）｜立即出題｜跳過今天｜暫停｜恢復｜綁定此群組｜出題時間 HH｜打電話｜新增照片 [問題]｜取消照片｜最近7天｜最近30天｜週摘要匯出"
+  "可用指令：狀態｜設定｜開啟/關閉 <功能>｜避開主題／新增避開／移除避開（請私訊）｜個人記憶 [對象]／清除記憶 [對象]（請私訊）｜通話回饋（請私訊）｜立即出題｜跳過今天｜暫停｜恢復｜綁定此群組｜出題時間 HH｜打電話｜預約打電話 [YYYY-MM-DD] HH:MM [備註]｜取消預約打電話｜新增照片 [問題]｜取消照片｜最近7天｜最近30天｜週摘要匯出"
+
+const ONE_TIME_CALL_USAGE_HINT =
+  "格式：預約打電話 [YYYY-MM-DD] HH:MM [備註]（分鐘需為 10 的倍數，也可省略分鐘寫 HH，例如：預約打電話 14:30 或 預約打電話 2027-01-05 09:00 問候早餐）"
+const BOOK_ONE_TIME_CALL_PATTERN = /^(?:預約打電話|預約來電)(?:\s+(.*))?$/
+const CANCEL_ONE_TIME_CALL_PATTERN = /^(?:取消預約打電話|取消預約來電)$/
+
+const formatOneTimeCallSlotDisplay = (slotKey: string): string => slotKey.replace("T", " ")
 
 const WISDOM_LABELS: Record<repo.WisdomTradition, string> = {
   quran: "古蘭經",
@@ -371,6 +385,85 @@ const parseHourCommand = (text: string, keyword: string): number | null => {
   return hour >= 0 && hour <= 23 ? hour : null
 }
 
+const handleOneTimeVoiceCallCommand = async (
+  db: D1Database,
+  householdId: number,
+  trimmed: string,
+  now: Date
+): Promise<string | null> => {
+  if (CANCEL_ONE_TIME_CALL_PATTERN.test(trimmed)) {
+    const existing = await repo.getOneTimeVoiceCallSchedule(db, householdId)
+    const cleared = await repo.clearOneTimeVoiceCallSchedule(db, householdId)
+    if (!cleared) {
+      return "目前沒有待撥打的預約語音來電。"
+    }
+    return existing
+      ? `已取消預約語音來電（原訂台北時間 ${formatOneTimeCallSlotDisplay(existing.slotKey)}）。`
+      : "已取消預約語音來電。"
+  }
+
+  const bookMatch = BOOK_ONE_TIME_CALL_PATTERN.exec(trimmed)
+  if (!bookMatch) return null
+  const args = (bookMatch[1] ?? "").trim()
+  if (!args) return ONE_TIME_CALL_USAGE_HINT
+
+  // 支援含日期與省略日期兩種格式，並允許台灣手機鍵盤常見的全形冒號。
+  const explicitMatch = /^(\d{4}-\d{2}-\d{2})\s+(\d{1,2})(?:[:：](\d{1,2}))?(?:\s+(.*))?$/.exec(
+    args
+  )
+  const timeOnlyMatch = explicitMatch
+    ? null
+    : /^(\d{1,2})(?:[:：](\d{1,2}))?(?:\s+(.*))?$/.exec(args)
+  if (!explicitMatch && !timeOnlyMatch) return ONE_TIME_CALL_USAGE_HINT
+
+  const explicitDate = explicitMatch ? explicitMatch[1]! : null
+  const hour = Number(explicitMatch ? explicitMatch[2]! : timeOnlyMatch![1]!)
+  const minuteRaw = explicitMatch ? explicitMatch[3] : timeOnlyMatch![2]
+  const minute = minuteRaw !== undefined ? Number(minuteRaw) : 0
+  const reason = (explicitMatch ? explicitMatch[4] : timeOnlyMatch![3])?.trim() ?? ""
+
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
+    return "小時格式無效，請輸入 00～23 之間的小時。"
+  }
+  if (!Number.isInteger(minute) || minute < 0 || minute > 59) {
+    return "分鐘格式無效，請輸入 00～59 之間的分鐘。"
+  }
+  if (minute % 10 !== 0) {
+    return "排程每 10 分鐘執行一次，請使用 10 的倍數分鐘（00、10、20、30、40、50）。"
+  }
+
+  const todayTaipei = todayDateStr(now)
+  const nowHour = currentHourTaipei(now)
+  const nowMinute = currentMinuteTaipei(now)
+  const nowSlotKey = `${todayTaipei}T${String(nowHour).padStart(2, "0")}:${String(nowMinute).padStart(2, "0")}`
+  const timeStr = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`
+
+  let targetDate = explicitDate ?? todayTaipei
+  let rolledToTomorrow = false
+  if (explicitDate) {
+    if (!repo.isValidOneTimeVoiceCallSlotKey(`${explicitDate}T${timeStr}`)) {
+      return "日期格式無效，請確認 YYYY-MM-DD 是有效的日曆日期。"
+    }
+    if (`${explicitDate}T${timeStr}` <= nowSlotKey) {
+      return `這個時間已經過去囉（目前台北時間 ${formatOneTimeCallSlotDisplay(nowSlotKey)}），請改預約未來的 10 分鐘整點時間。`
+    }
+  } else if (`${targetDate}T${timeStr}` <= nowSlotKey) {
+    // 省略日期且今天該時刻已過或恰好等同當前分鐘時，自動順延到台北時間明天。
+    targetDate = todayDateStr(new Date(now.getTime() + 24 * 60 * 60 * 1000))
+    rolledToTomorrow = true
+  }
+
+  const slotKey = `${targetDate}T${timeStr}`
+  const saved = await repo.setOneTimeVoiceCallSchedule(db, householdId, {
+    slotKey,
+    reason,
+    createdAt: now.toISOString()
+  })
+  const tomorrowHint = rolledToTomorrow ? "（今天的該時段已過，已自動預約明天）" : ""
+  const reasonHint = saved.reason ? `\n備註主題：${saved.reason}` : ""
+  return `已預約語音來電：台北時間 ${formatOneTimeCallSlotDisplay(saved.slotKey)}${tomorrowHint}${reasonHint}`
+}
+
 const formatTabletStatusLine = async (env: Env, householdId: number): Promise<string> => {
   if (!env.VOICE_CALL_ROOM) return "客廳平板：尚未啟用"
   try {
@@ -466,14 +559,20 @@ export const handleAdminCommand = async (
   if (!isAuthorizedAdmin) return null
 
   if (trimmed === "狀態") {
-    const session = await repo.getSessionByDate(db, todayDateStr(), householdId)
-    const paused = await repo.isPaused(db, householdId)
+    const [session, paused, scheduledCall] = await Promise.all([
+      repo.getSessionByDate(db, todayDateStr(), householdId),
+      repo.isPaused(db, householdId),
+      repo.getOneTimeVoiceCallSchedule(db, householdId)
+    ])
     const pausedNote = paused ? "（目前暫停中）" : ""
     const sessionLine = session
       ? `今天狀態：${session.state}${pausedNote}`
       : `今天狀態：尚未出題${pausedNote}`
     const tabletLine = await formatTabletStatusLine(env, householdId)
-    return `${sessionLine}\n${tabletLine}`
+    const scheduledLine = scheduledCall
+      ? `\n預約來電：${formatOneTimeCallSlotDisplay(scheduledCall.slotKey)}${scheduledCall.reason ? `（備註：${scheduledCall.reason}）` : ""}`
+      : ""
+    return `${sessionLine}\n${tabletLine}${scheduledLine}`
   }
 
   if (trimmed === "設定") {
@@ -533,6 +632,9 @@ export const handleAdminCommand = async (
     }
     return stagePhotoPromptDraft(db, householdId, senderId, photoCommand)
   }
+
+  const oneTimeCallReply = await handleOneTimeVoiceCallCommand(db, householdId, trimmed, new Date())
+  if (oneTimeCallReply !== null) return oneTimeCallReply
 
   if (trimmed === "打電話" || trimmed.startsWith("打電話 ")) {
     const topic = trimmed.slice(3).trim()

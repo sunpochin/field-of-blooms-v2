@@ -1566,3 +1566,156 @@ export const listPersonalMemorySubjects = async (
   }
   return subjects
 }
+
+export const ONE_TIME_VOICE_CALL_KEY_PREFIX = "scheduled_voice_call_once:"
+// `;` (ASCII 59) 緊接在 `:` (ASCII 58) 之後，搭配 B-tree 範圍查詢可避開 LIKE 萬用字元誤配。
+const ONE_TIME_VOICE_CALL_KEY_UPPER = "scheduled_voice_call_once;"
+const ONE_TIME_VOICE_CALL_SLOT_REGEX = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):([0-5]0)$/
+const POSITIVE_INT_REGEX = /^[1-9]\d*$/
+export const MAX_ONE_TIME_VOICE_CALL_REASON_LENGTH = 80
+
+export interface OneTimeVoiceCallSchedule {
+  slotKey: string
+  reason: string
+  createdAt: string
+}
+
+export interface DueOneTimeVoiceCall extends OneTimeVoiceCallSchedule {
+  householdId: number
+}
+
+const oneTimeVoiceCallConfigKey = (householdId: number): string =>
+  `${ONE_TIME_VOICE_CALL_KEY_PREFIX}${householdId}`
+
+// 同時驗證 10 分鐘步進與真實日曆日期，避免 2027-02-30T09:00 這類無效日期卡在排程裡。
+export const isValidOneTimeVoiceCallSlotKey = (slotKey: string): boolean => {
+  const match = ONE_TIME_VOICE_CALL_SLOT_REGEX.exec(slotKey)
+  if (!match) return false
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const check = new Date(Date.UTC(year, month - 1, day))
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month - 1 &&
+    check.getUTCDate() === day
+  )
+}
+
+const parseOneTimeVoiceCallRaw = (raw: string | null): OneTimeVoiceCallSchedule | null => {
+  if (!raw) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null
+  const slotKey = Reflect.get(parsed, "slotKey")
+  if (typeof slotKey !== "string" || !isValidOneTimeVoiceCallSlotKey(slotKey)) return null
+  const rawReason = Reflect.get(parsed, "reason")
+  const reason =
+    typeof rawReason === "string"
+      ? cleanSingleLineField(rawReason, MAX_ONE_TIME_VOICE_CALL_REASON_LENGTH)
+      : ""
+  const rawCreatedAt = Reflect.get(parsed, "createdAt")
+  const createdAt = typeof rawCreatedAt === "string" ? rawCreatedAt : ""
+  return { slotKey, reason, createdAt }
+}
+
+export const getOneTimeVoiceCallSchedule = async (
+  db: D1Database,
+  householdId: number
+): Promise<OneTimeVoiceCallSchedule | null> => {
+  if (!isValidHouseholdId(householdId)) return null
+  const raw = await getConfig(db, oneTimeVoiceCallConfigKey(householdId))
+  return parseOneTimeVoiceCallRaw(raw)
+}
+
+export const setOneTimeVoiceCallSchedule = async (
+  db: D1Database,
+  householdId: number,
+  schedule: { slotKey: string; reason?: string; createdAt?: string }
+): Promise<OneTimeVoiceCallSchedule> => {
+  if (!isValidHouseholdId(householdId)) {
+    throw new Error(`Invalid householdId for one-time voice call: ${householdId}`)
+  }
+  if (!isValidOneTimeVoiceCallSlotKey(schedule.slotKey)) {
+    throw new Error(`Invalid slotKey for one-time voice call: ${schedule.slotKey}`)
+  }
+  const entry: OneTimeVoiceCallSchedule = {
+    slotKey: schedule.slotKey,
+    reason: cleanSingleLineField(schedule.reason ?? "", MAX_ONE_TIME_VOICE_CALL_REASON_LENGTH),
+    createdAt: schedule.createdAt ?? new Date().toISOString()
+  }
+  await setConfig(db, oneTimeVoiceCallConfigKey(householdId), JSON.stringify(entry))
+  return entry
+}
+
+export const clearOneTimeVoiceCallSchedule = async (
+  db: D1Database,
+  householdId: number
+): Promise<boolean> => {
+  if (!isValidHouseholdId(householdId)) {
+    throw new Error(`Invalid householdId for one-time voice call: ${householdId}`)
+  }
+  const res = await db
+    .prepare("DELETE FROM config WHERE key = ?")
+    .bind(oneTimeVoiceCallConfigKey(householdId))
+    .run()
+  return (res.meta?.changes ?? 0) > 0
+}
+
+// 讀取後連同原始 JSON value 條件刪除，確保併發 Queue 重試最多只有一方消費成功，且不誤刪剛改期的新預約。
+export const consumeOneTimeVoiceCallSchedule = async (
+  db: D1Database,
+  householdId: number,
+  expectedSlotKey?: string
+): Promise<OneTimeVoiceCallSchedule | null> => {
+  if (!isValidHouseholdId(householdId)) return null
+  if (expectedSlotKey !== undefined && !isValidOneTimeVoiceCallSlotKey(expectedSlotKey)) {
+    return null
+  }
+  const key = oneTimeVoiceCallConfigKey(householdId)
+  const raw = await getConfig(db, key)
+  const parsed = parseOneTimeVoiceCallRaw(raw)
+  if (!parsed || raw === null) return null
+  if (expectedSlotKey !== undefined && parsed.slotKey !== expectedSlotKey) return null
+  const res = await db
+    .prepare("DELETE FROM config WHERE key = ? AND value = ?")
+    .bind(key, raw)
+    .run()
+  return (res.meta?.changes ?? 0) > 0 ? parsed : null
+}
+
+// 以 B-tree 範圍掃描到期的一次性預約來電，遇到損毀 JSON 直接略過，避免單戶壞資料阻斷全站排程。
+export const listDueOneTimeVoiceCalls = async (
+  db: D1Database,
+  currentSlotKey: string
+): Promise<DueOneTimeVoiceCall[]> => {
+  if (!isValidOneTimeVoiceCallSlotKey(currentSlotKey)) return []
+  const rows =
+    (
+      await db
+        .prepare("SELECT key, value FROM config WHERE key >= ? AND key < ? ORDER BY key ASC")
+        .bind(ONE_TIME_VOICE_CALL_KEY_PREFIX, ONE_TIME_VOICE_CALL_KEY_UPPER)
+        .all<{ key: string; value: string }>()
+    ).results ?? []
+
+  const due: DueOneTimeVoiceCall[] = []
+  for (const row of rows) {
+    if (!row.key.startsWith(ONE_TIME_VOICE_CALL_KEY_PREFIX)) continue
+    const suffix = row.key.slice(ONE_TIME_VOICE_CALL_KEY_PREFIX.length)
+    if (!POSITIVE_INT_REGEX.test(suffix)) continue
+    const householdId = Number(suffix)
+    if (!Number.isSafeInteger(householdId) || !isValidHouseholdId(householdId)) continue
+    const parsed = parseOneTimeVoiceCallRaw(row.value)
+    if (!parsed) continue
+    // YYYY-MM-DDTHH:MM 固定零填補寬度，字典序比較即等同台北時間先後。
+    if (parsed.slotKey <= currentSlotKey) {
+      due.push({ householdId, ...parsed })
+    }
+  }
+  due.sort((a, b) => a.slotKey.localeCompare(b.slotKey) || a.householdId - b.householdId)
+  return due
+}
