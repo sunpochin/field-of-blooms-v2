@@ -221,6 +221,7 @@ describe("handleAdminCommand", () => {
     expect(reply).toContain("經文：古蘭經、聖經、經典")
     expect(reply).toContain("吃飯關心：開啟")
     expect(reply).toContain("散步關心：開啟")
+    expect(reply).toContain("晚間來電：開啟（每日 20:10）")
     expect(reply).toContain("據點提醒：開啟（週三、週四）")
     expect(reply).toContain("看護設定：開啟（阿芳）")
     expect(reply).toContain("避開主題：股市（共 1/20 項）")
@@ -238,6 +239,14 @@ describe("handleAdminCommand", () => {
     expect(await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "關閉 看護設定")).toBe(
       "已關閉「看護設定」"
     )
+    expect(await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "關閉 晚間來電")).toBe(
+      "已關閉「晚間來電」"
+    )
+    expect((await repo.getHouseholdSettings(asD1(fake), 1)).enableDailyVoiceCall).toBe(false)
+    expect(await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "開啟 晚間來電")).toBe(
+      "已開啟「晚間來電」"
+    )
+    expect((await repo.getHouseholdSettings(asD1(fake), 1)).enableDailyVoiceCall).toBe(true)
     expect(
       await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "關閉 佛經")
     ).toContain("目前經文：古蘭經、聖經")

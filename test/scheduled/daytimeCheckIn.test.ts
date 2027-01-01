@@ -39,15 +39,11 @@ const mockWeatherContext = {
 vi.mock("../../src/domain/weatherContext", () => ({
   buildSeasonalOpenerContext: vi.fn().mockResolvedValue(mockWeatherContext)
 }))
-vi.mock("../../src/ops/alert", () => ({
-  sendOpsAlert: vi.fn().mockResolvedValue(undefined)
-}))
 
 const { sendDaytimeCheckIn } = await import("../../src/scheduled/daytimeCheckIn")
 const dailyFlow = await import("../../src/domain/dailyFlow")
 const chat = await import("../../src/domain/chat")
 const weatherContext = await import("../../src/domain/weatherContext")
-const opsAlert = await import("../../src/ops/alert")
 
 const asD1 = (fake: FakeD1) => fake as unknown as D1Database
 const baseEnv = { GEMINI_API_KEY: "key" } as Env
@@ -246,16 +242,11 @@ describe("sendDaytimeCheckIn", () => {
     expect(await repo.getLastSentSlot(asD1(fake), "daytime_checkin", 2)).toBeNull()
   })
 
-  it("rings VOICE_CALL_ROOM best-effort after sending a walk check-in and alerts on failure", async () => {
+  it("does not ring VOICE_CALL_ROOM after sending a walk check-in now that calls moved to 20:10", async () => {
     const fake = new FakeD1()
     await repo.setLineGroupId(asD1(fake), "GROUP_1")
     await repo.setLastDaytimeReminder(asD1(fake), "meal", 1)
-    const ringFetch = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("DO unreachable"))
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ delivered: 0, callId: "c-miss" }), { status: 200 })
-      )
+    const ringFetch = vi.fn()
     const envWithDo = {
       ...baseEnv,
       VOICE_CALL_ROOM: {
@@ -268,24 +259,8 @@ describe("sendDaytimeCheckIn", () => {
       sendDaytimeCheckIn(envWithDo, asD1(fake), 1, 16, "2026-07-06T16:00")
     ).resolves.toBeUndefined()
     expect(dailyFlow.pushToMom).toHaveBeenCalledOnce()
-    expect(ringFetch).toHaveBeenCalledOnce()
-    expect(opsAlert.sendOpsAlert).toHaveBeenCalledWith(
-      expect.stringContaining("大廳散步來電響鈴觸發失敗"),
-      envWithDo,
-      1
-    )
+    expect(ringFetch).not.toHaveBeenCalled()
     expect(await repo.getLastDaytimeReminder(asD1(fake), 1)).toBe("walk")
-
-    // 若響鈴回應 delivered: 0 也應發出 Fail-Loudly 告警
-    await repo.setLastDaytimeReminder(asD1(fake), "meal", 1)
-    await expect(
-      sendDaytimeCheckIn(envWithDo, asD1(fake), 1, 16, "2026-07-07T16:00")
-    ).resolves.toBeUndefined()
-    expect(opsAlert.sendOpsAlert).toHaveBeenCalledWith(
-      expect.stringContaining("大廳散步來電響鈴未送達"),
-      envWithDo,
-      1
-    )
   })
 
   it("passes seasonal opener to duolingo/meal/walk and skips weather lookup for wisdom", async () => {
@@ -307,22 +282,18 @@ describe("sendDaytimeCheckIn", () => {
     expect(weatherContext.buildSeasonalOpenerContext).toHaveBeenCalledTimes(1)
 
     // meal
-    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 19)
+    await sendDaytimeCheckIn(baseEnv, asD1(fake), 1, 13)
     expect(weatherContext.buildSeasonalOpenerContext).toHaveBeenCalledTimes(2)
     expect(chat.generateMealCheckIn).toHaveBeenLastCalledWith(
       baseEnv,
       asD1(fake),
-      19,
+      13,
       1,
       mockWeatherContext
     )
 
-    // walk（同時把純氛圍開場提示帶進語音響鈴 greetingPrompt）
-    const ringFetch = vi
-      .fn()
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ delivered: 1, callId: "walk-c1" }), { status: 200 })
-      )
+    // walk（純文字關心，不再觸發語音響鈴）
+    const ringFetch = vi.fn()
     const envWithDo = {
       ...baseEnv,
       VOICE_CALL_ROOM: {
@@ -338,9 +309,7 @@ describe("sendDaytimeCheckIn", () => {
       1,
       mockWeatherContext
     )
-    const ringInit = ringFetch.mock.calls[0]![1]
-    expect(String(ringInit?.body)).toContain("冬至")
-    expect(String(ringInit?.body)).toContain("不可用來催促或提醒做事")
+    expect(ringFetch).not.toHaveBeenCalled()
   })
 
   it("still sends daytime check-in normally if weather lookup unexpectedly throws", async () => {

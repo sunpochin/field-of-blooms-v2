@@ -19,6 +19,9 @@ vi.mock("../src/scheduled/daytimeCheckIn", async (importOriginal) => {
     sendDaytimeCheckIn: vi.fn().mockResolvedValue(undefined)
   }
 })
+vi.mock("../src/scheduled/dailyVoiceCall", () => ({
+  sendDailyVoiceCall: vi.fn().mockResolvedValue(undefined)
+}))
 vi.mock("../src/ops/alert", () => ({ sendOpsAlert: vi.fn().mockResolvedValue(undefined) }))
 
 const workerModule = await import("../src/index")
@@ -26,6 +29,7 @@ const { runScheduled } = workerModule
 const digestModule = await import("../src/scheduled/weeklyDigest")
 const reheGatheringModule = await import("../src/scheduled/reheGathering")
 const daytimeCheckInModule = await import("../src/scheduled/daytimeCheckIn")
+const dailyVoiceCallModule = await import("../src/scheduled/dailyVoiceCall")
 const opsAlert = await import("../src/ops/alert")
 
 const asD1 = (fake: FakeD1) => fake as unknown as D1Database
@@ -88,7 +92,7 @@ describe("runScheduled — 每 10 分鐘一次的 dispatcher 只負責 Queue fan
     ])
   })
 
-  it("enqueues daytime check-in at 13:00, 16:00, 19:00 and stays quiet at 10:00 and 22:00", async () => {
+  it("enqueues daytime check-in at 13:00 and 16:00, and stays quiet at 10:00, 19:00, and 22:00", async () => {
     fake.addHousehold({ id: 1 })
     vi.setSystemTime(new Date("2026-07-06T02:00:00Z")) // 台北 10:00（已移至 8:30）
     await runScheduled(env)
@@ -102,13 +106,54 @@ describe("runScheduled — 每 10 分鐘一次的 dispatcher 只負責 Queue fan
     ])
 
     queue.sent.length = 0
+    vi.setSystemTime(new Date("2026-07-06T08:00:00Z")) // 台北 16:00
+    await runScheduled(env)
+    expect(queue.sent).toEqual([
+      { action: "sendDaytimeCheckIn", householdId: 1, hour: 16, slotKey: "2026-07-06T16:00" }
+    ])
+
+    queue.sent.length = 0
+    vi.setSystemTime(new Date("2026-07-06T11:00:00Z")) // 台北 19:00（預設家庭已移除，避免撞到 20:00 量血壓與 20:10 來電）
+    await runScheduled(env)
+    expect(queue.sent).toEqual([])
+
+    queue.sent.length = 0
     vi.setSystemTime(new Date("2026-07-06T14:00:00Z")) // 台北 22:00，夜間不推送
     await runScheduled(env)
     expect(queue.sent).toEqual([])
   })
 
+  it("enqueues daily voice call only at Taipei 20:10 for opted-in active households", async () => {
+    fake.addHousehold({ id: 1 }) // 預設 enableDailyVoiceCall = true
+    fake.addHousehold({ id: 2 }) // 第 2 戶預設 enableDailyVoiceCall = false
+    fake.addHousehold({
+      id: 3,
+      settings_json: JSON.stringify({ enableDailyVoiceCall: true })
+    })
+    fake.addHousehold({
+      id: 4,
+      paused: 1,
+      settings_json: JSON.stringify({ enableDailyVoiceCall: true })
+    })
+
+    vi.setSystemTime(new Date("2026-07-06T12:10:00Z")) // 台北 20:10
+    await runScheduled(env)
+    expect(queue.sent).toEqual([
+      { action: "sendDailyVoiceCall", householdId: 1, slotKey: "2026-07-06T20:10" },
+      { action: "sendDailyVoiceCall", householdId: 3, slotKey: "2026-07-06T20:10" }
+    ])
+
+    // 週日 20:00 只派送週摘要，不重複混入 20:10 來電
+    queue.sent.length = 0
+    vi.setSystemTime(new Date("2026-07-05T12:00:00Z")) // 台北 週日 20:00
+    await runScheduled(env)
+    expect(
+      queue.sent.every((msg) => (msg as { action: string }).action === "sendWeeklyDigest")
+    ).toBe(true)
+  })
+
   it("fans out morning gathering and daytime check-ins across households using per-household settings", async () => {
-    fake.addHousehold({ id: 1 }) // 預設：週三/週四 8:30 聚會；8/13/16/19 白天關心
+    fake.addHousehold({ id: 1 }) // 預設：週三/週四 8:30 聚會；8/13/16 白天關心；20:10 晚間來電
     fake.addHousehold({
       id: 2,
       settings_json: JSON.stringify({
@@ -197,6 +242,15 @@ describe("queue consumer", () => {
         },
         ack: vi.fn(),
         retry: vi.fn()
+      },
+      {
+        body: {
+          action: "sendDailyVoiceCall",
+          householdId: 1,
+          slotKey: "2026-07-08T20:10"
+        },
+        ack: vi.fn(),
+        retry: vi.fn()
       }
     ]
     await workerModule.default.queue(
@@ -216,6 +270,12 @@ describe("queue consumer", () => {
       7,
       13,
       "2026-07-08T13:00"
+    )
+    expect(dailyVoiceCallModule.sendDailyVoiceCall).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      1,
+      "2026-07-08T20:10"
     )
     expect(messages.every((m) => m.ack.mock.calls.length === 1)).toBe(true)
   })

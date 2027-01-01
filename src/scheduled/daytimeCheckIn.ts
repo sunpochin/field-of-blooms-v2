@@ -1,10 +1,9 @@
 // 檔案用途：排程在白天時段輪替發送 Duolingo 學英文關心、跨宗教經典解釋、問候長輩與看護吃什麼，以及樓下大廳散步與具體作息關心。
 // 所在層：src/scheduled；由 Queue consumer 觸發，透過 LINE 送達家庭群組。
-// 主要關聯：src/domain/chat.ts、src/domain/dailyFlow.ts (pushToMom)、src/db/repo.ts、src/voice/voiceCallRoom.ts 與 src/ops/alert.ts。
+// 主要關聯：src/domain/chat.ts、src/domain/dailyFlow.ts (pushToMom)、src/db/repo.ts 與 src/domain/weatherContext.ts。
 
 import type { Env } from "../config/env"
 import * as repo from "../db/repo"
-import { sendOpsAlert } from "../ops/alert"
 import {
   generateDuolingoCheckIn,
   generateQuranReply,
@@ -20,12 +19,11 @@ import { pushToMom } from "../domain/dailyFlow"
 import { currentHourTaipei } from "../domain/time"
 import { buildSeasonalOpenerContext, type SeasonalOpenerContext } from "../domain/weatherContext"
 import { safeLog } from "../privacy/logGuard"
-import { triggerHouseholdVoiceRing } from "../voice/voiceCallRoom"
 
 export type DaytimeReminderType = "duolingo" | "wisdom" | "meal" | "walk"
 export type WisdomTradition = repo.WisdomTradition
 
-// 4 種日間關心恰好對齊預設家庭每天 4 個時段（8, 13, 16, 19），確保每天都有一次樓下大廳散步與具體是非題關心。
+// 4 種日間文字關心輪替於白天時段（預設家庭 08:30、13:00、16:00）；語音來電已拆至獨立 20:10 固定排程，避免時間漂移。
 export const DAYTIME_REMINDER_TYPES: readonly DaytimeReminderType[] = [
   "duolingo",
   "wisdom",
@@ -162,46 +160,16 @@ export const sendDaytimeCheckIn = async (
   )
 
   if (!ran || !state.sent) return
-  const { message, detail, reminderType, tradition, weather } = state.sent
+  const { message, detail, tradition } = state.sent
 
   // 已成功送到 LINE 後才寫入輪替游標與記憶；寫庫偶發失敗只記 log，不重送避免洗版。
   try {
-    await repo.setLastDaytimeReminder(db, reminderType, householdId)
+    await repo.setLastDaytimeReminder(db, state.sent.reminderType, householdId)
     if (tradition) await repo.setLastWisdomTradition(db, tradition, householdId)
     await repo.addChatTurn(db, "bot", message, householdId)
   } catch {
     safeLog({ type: "daytime_checkin_post_write_failed", detail })
   }
 
-  if (reminderType === "walk" && env.VOICE_CALL_ROOM) {
-    const weatherGreetingHint = weather?.promptContext
-      ? `今天的台灣天氣與節氣氛圍（僅作為輕鬆溫暖的陪伴開場話題，不可用來催促或提醒做事）：${weather.openerPrefix}`
-      : ""
-    // 大廳散步關心推播後順便喚醒客廳平板響鈴；未送達或異常時發送告警，但絕不影響已送出的 LINE 推播。
-    try {
-      const ringResult = await triggerHouseholdVoiceRing(env, householdId, {
-        reason: "每日大廳散步與關心來電",
-        greetingPrompt: `請以小花田的身分用溫暖親切的口語打招呼，提醒她不管天氣如何都可以穿好外套去樓下大廳走 10～15 分鐘再決定要不要出社區大門，並只問一個具體的是非題關心今天膝蓋或昨晚睡眠。${weatherGreetingHint}`
-      })
-      if (!ringResult) {
-        safeLog({ type: "walk_voice_ring_failed", detail: String(householdId) })
-        await sendOpsAlert(
-          "大廳散步來電響鈴回應異常，未能喚醒客廳平板或 Android 手機",
-          env,
-          householdId
-        )
-      } else if (ringResult.delivered === 0) {
-        safeLog({ type: "walk_voice_ring_undelivered", detail: String(householdId) })
-        await sendOpsAlert(
-          "大廳散步來電響鈴未送達（目前沒有在線待機的客廳平板或已註冊的 Android 手機）",
-          env,
-          householdId
-        )
-      }
-    } catch {
-      safeLog({ type: "walk_voice_ring_failed", detail: String(householdId) })
-      await sendOpsAlert("大廳散步來電響鈴觸發失敗，請檢查語音通話房間狀態", env, householdId)
-    }
-  }
   safeLog({ type: "daytime_checkin_sent", detail })
 }

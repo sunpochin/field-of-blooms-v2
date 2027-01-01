@@ -26,6 +26,7 @@ type BooleanFlagKey =
   | "enableDuolingo"
   | "enableMealCheckIn"
   | "enableWalkCheckIn"
+  | "enableDailyVoiceCall"
   | "enableGatheringReminder"
 
 type ToggleTarget =
@@ -98,11 +99,12 @@ const formatSettingsSummary = (
     `  - 經文：${formatWisdomList(s.enabledWisdomTraditions)}`,
     `  - 吃飯關心：${onOff(s.enableMealCheckIn)}`,
     `  - 散步關心：${onOff(s.enableWalkCheckIn)}`,
+    `・晚間來電：${s.enableDailyVoiceCall ? "開啟（每日 20:10）" : "關閉"}`,
     `・據點提醒：${gatheringStatus}`,
     `・看護設定：${caregiverStatus}`,
     `・避開主題：${topicsStatus}`,
     "",
-    "切換指令：開啟/關閉 <功能>（經文、古蘭經、聖經、經典、Duolingo、據點提醒、吃飯關心、散步關心、日間關心、看護設定）",
+    "切換指令：開啟/關閉 <功能>（經文、古蘭經、聖經、經典、Duolingo、據點提醒、吃飯關心、散步關心、晚間來電、日間關心、看護設定）",
     isGroup
       ? "避開管理：請改用 1 對 1 私訊小花田設定避開主題"
       : "避開管理：避開主題｜新增避開 <主題>｜移除避開 <主題>（建議私訊設定）"
@@ -122,6 +124,8 @@ const resolveToggleTarget = (rawLabel: string): ToggleTarget | null => {
       return { kind: "flag", key: "enableMealCheckIn", label: "吃飯關心" }
     case "散步關心":
       return { kind: "flag", key: "enableWalkCheckIn", label: "散步關心" }
+    case "晚間來電":
+      return { kind: "flag", key: "enableDailyVoiceCall", label: "晚間來電" }
     case "看護設定":
     case "看護":
       return { kind: "flag", key: "hasCaregiver", label: "看護設定" }
