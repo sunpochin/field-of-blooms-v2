@@ -131,14 +131,14 @@ export class PipelineCallSession {
 
   private utteranceChunks: Uint8Array[] = []
   private utteranceBytes = 0
-  // 獨立累計真正超過音量門檻的語音位元組數，排除 1.2s 靜音尾音避免單次雜訊誤觸 STT。
+  // 獨立累計真正超過音量門檻的語音位元組數，排除 2s 斷句靜音尾音避免單次雜訊誤觸 STT。
   private utteranceSpeechBytes = 0
   private lastSpeechFrameAt: number | null = null
   private consecutiveSpeechFrames = 0
   private silenceTimer: ReturnType<typeof setTimeout> | null = null
   private maxTimer: ReturnType<typeof setTimeout>
   private idleTimer: ReturnType<typeof setTimeout>
-  // 與 1.2s 斷句用 silenceTimer 區隔：連續無人說話（僅背景靜音音框保活 idleTimer）達上限即自動掛斷。
+  // 與單句斷句用 silenceTimer（預設 2s）區隔：連續無人說話（僅背景靜音音框保活 idleTimer）達上限即自動掛斷。
   private callSilenceTimer: ReturnType<typeof setTimeout>
 
   private latestUtteranceGen = 0

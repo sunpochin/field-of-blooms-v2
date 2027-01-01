@@ -19,8 +19,8 @@ export const DEFAULT_PIPELINE_TTS_VOICE_GEMINI = "Leda"
 
 export const PIPELINE_INPUT_SAMPLE_RATE = 16_000
 export const PIPELINE_OUTPUT_SAMPLE_RATE = 24_000
-// 長輩說話停頓較長，採用 1.2 秒靜音閾值避免思考換氣時被搶話切斷。
-export const DEFAULT_PIPELINE_UTTERANCE_SILENCE_MS = 1_200
+// 對齊 Live 模式的 2 秒靜音等待門檻，確保長輩說話思考或換氣時不被過早斷句搶話。
+export const DEFAULT_PIPELINE_UTTERANCE_SILENCE_MS = 2_000
 export const DEFAULT_PIPELINE_MAX_UTTERANCE_MS = 20_000
 // 至少 0.5 秒（16kHz mono 16-bit）才送 STT，避開麥克風底噪與按鍵雜音。
 export const DEFAULT_PIPELINE_MIN_UTTERANCE_BYTES = 16_000

@@ -24,7 +24,8 @@ import {
   DEFAULT_VOICE_CALL_IDLE_TIMEOUT_MS,
   DEFAULT_VOICE_CALL_MAX_DURATION_MS,
   DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS,
-  parseGeminiLiveServerMessage
+  parseGeminiLiveServerMessage,
+  resolveVoiceCallTurnSilenceMs
 } from "./liveProtocol"
 import {
   hasRequiredPipelineConfig,
@@ -124,6 +125,7 @@ interface ActiveCallSession {
   turnCount: number
   maxDurationMs: number
   silenceTimeoutMs: number
+  turnSilenceMs: number
   maxTimer: ReturnType<typeof setTimeout>
   idleTimer: ReturnType<typeof setTimeout>
   silenceTimer: ReturnType<typeof setTimeout>
@@ -910,6 +912,7 @@ export class VoiceCallRoom implements DurableObject {
       this.env.VOICE_CALL_SILENCE_TIMEOUT_MS,
       DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS
     )
+    const turnSilenceMs = resolveVoiceCallTurnSilenceMs(this.env.VOICE_CALL_TURN_SILENCE_MS)
 
     const session: ActiveCallSession = {
       callId,
@@ -942,6 +945,7 @@ export class VoiceCallRoom implements DurableObject {
       opsAlerted: false,
       maxDurationMs,
       silenceTimeoutMs,
+      turnSilenceMs,
       maxTimer: setTimeout(() => {
         void this.endCall(session, "max_duration_reached")
       }, maxDurationMs),
@@ -967,7 +971,8 @@ export class VoiceCallRoom implements DurableObject {
       const setupPayload = buildGeminiLiveSetupMessage({
         model: this.env.GEMINI_LIVE_MODEL?.trim() || DEFAULT_GEMINI_LIVE_MODEL,
         voiceName: this.env.GEMINI_TTS_VOICE?.trim() || DEFAULT_TTS_VOICE,
-        systemInstruction
+        systemInstruction,
+        turnSilenceMs
       })
       if (!safeSendJson(geminiWs, setupPayload)) {
         void this.endCall(session, "gemini_setup_failed")
@@ -1181,7 +1186,8 @@ export class VoiceCallRoom implements DurableObject {
         model: this.env.GEMINI_LIVE_MODEL?.trim() || DEFAULT_GEMINI_LIVE_MODEL,
         voiceName: this.env.GEMINI_TTS_VOICE?.trim() || DEFAULT_TTS_VOICE,
         systemInstruction: session.systemInstruction,
-        resumptionHandle: handle
+        resumptionHandle: handle,
+        turnSilenceMs: session.turnSilenceMs
       })
       if (!safeSendJson(nextWs, payload)) {
         failReconnect("setup_send_failed")
@@ -1467,6 +1473,7 @@ export class VoiceCallRoom implements DurableObject {
       this.env.VOICE_CALL_SILENCE_TIMEOUT_MS,
       DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS
     )
+    const turnSilenceMs = resolveVoiceCallTurnSilenceMs(this.env.VOICE_CALL_TURN_SILENCE_MS)
     const providers =
       this.pipelineClientOverride ?? createPipelineProviderClient(this.env, pipelineConfig)
 
@@ -1484,6 +1491,7 @@ export class VoiceCallRoom implements DurableObject {
       maxDurationMs,
       idleTimeoutMs: DEFAULT_VOICE_CALL_IDLE_TIMEOUT_MS,
       silenceTimeoutMs,
+      silenceMs: turnSilenceMs,
       now: this.now,
       persistTurn: async (role, content) => {
         await repo.addChatTurn(this.env.DB, role, content, householdId)

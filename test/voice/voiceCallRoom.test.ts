@@ -229,12 +229,19 @@ describe("VoiceCallRoom Durable Object", () => {
     const tabletWs = pairs[0]!.server
     const geminiWs = upstreamSockets[0]!
 
-    // 1. Gemini 收到 setup（含 Leda 與系統提示詞）
+    // 1. Gemini 收到 setup（含 Leda、系統提示詞與 2 秒靜音斷句 VAD 設定）
     const setupMsg = geminiWs.parsedSent()[0] as {
       setup: {
         model: string
         generationConfig: {
           speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: string } } }
+        }
+        realtimeInputConfig: {
+          automaticActivityDetection: {
+            disabled: boolean
+            endOfSpeechSensitivity: string
+            silenceDurationMs: number
+          }
         }
       }
     }
@@ -242,6 +249,13 @@ describe("VoiceCallRoom Durable Object", () => {
     expect(
       setupMsg.setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName
     ).toBe("Leda")
+    expect(setupMsg.setup.realtimeInputConfig).toEqual({
+      automaticActivityDetection: {
+        disabled: false,
+        endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+        silenceDurationMs: 2_000
+      }
+    })
 
     // 2. Gemini 回覆 setupComplete（以二進位 ArrayBuffer 模擬真實 Live API 幀）
     const encoder = new TextEncoder()
@@ -1930,6 +1944,119 @@ describe("VoiceCallRoom Durable Object", () => {
         .mocked(lineClient.pushText)
         .mock.calls.find(([, text]) => text.includes("小花田語音通話已結束"))
       expect(maxPush?.[1]).toContain("已達單次最長 3 分鐘上限")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("propagates custom VOICE_CALL_TURN_SILENCE_MS across Live initial/reconnect setup and Pipeline VAD", async () => {
+    vi.useFakeTimers()
+    try {
+      vi.clearAllMocks()
+      const { room } = makeRoom({ VOICE_CALL_TURN_SILENCE_MS: "2400" })
+      const res = await room.fetch(
+        new Request("https://voice-room.internal/ws?mode=call&household=1", {
+          headers: { Upgrade: "websocket" }
+        })
+      )
+      expect(res.status).toBe(101)
+      const firstWs = upstreamSockets[0]!
+      firstWs.emit("open")
+      const initialSetup: unknown = JSON.parse(firstWs.sent[0] ?? "{}")
+      expect(initialSetup).toMatchObject({
+        setup: {
+          realtimeInputConfig: {
+            automaticActivityDetection: {
+              disabled: false,
+              endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+              silenceDurationMs: 2_400
+            }
+          }
+        }
+      })
+
+      // 模擬收到續接 handle 後收到 GoAway，驗證重連握手亦保留相同 2.4 秒靜音設定。
+      firstWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+      firstWs.emit("message", {
+        data: JSON.stringify({
+          sessionResumptionUpdate: { resumable: true, newHandle: "H-SILENCE" },
+          goAway: { timeLeft: "30s" }
+        })
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(upstreamSockets).toHaveLength(2)
+      const resumeWs = upstreamSockets[1]!
+      resumeWs.emit("open")
+      const resumeSetup: unknown = JSON.parse(resumeWs.sent[0] ?? "{}")
+      expect(resumeSetup).toMatchObject({
+        setup: {
+          sessionResumption: { handle: "H-SILENCE" },
+          realtimeInputConfig: {
+            automaticActivityDetection: {
+              disabled: false,
+              endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+              silenceDurationMs: 2_400
+            }
+          }
+        }
+      })
+      pairs[0]!.server.emit("close")
+      await Promise.resolve()
+
+      // 驗證 Pipeline 模式同樣套用 VOICE_CALL_TURN_SILENCE_MS（在 2399ms 時尚未斷句送 STT，滿 2400ms 才送出，排除退回 2000ms 預設的假陽性）。
+      vi.clearAllMocks()
+      const transcribeSpy = vi
+        .fn()
+        .mockResolvedValue({ transcript: "吃飽了", latencyMs: 10, provider: "gemini" })
+      const fakePipelineClient = {
+        transcribe: transcribeSpy,
+        streamReply: vi.fn().mockImplementation(async (_sys, _hist, _user, onDelta) => {
+          onDelta("太好了。")
+          return { fullText: "太好了。", ttftMs: 10, latencyMs: 20, model: "m" }
+        }),
+        streamTts: vi.fn().mockImplementation(async (_text, callbacks) => {
+          callbacks.onPcmChunk(new Uint8Array([1, 2]))
+          return { totalBytes: 2, ttfbMs: 10, latencyMs: 20, provider: "azure" }
+        })
+      }
+      const { room: pipeRoom } = makeRoom(
+        {
+          VOICE_CALL_ENGINE: "pipeline",
+          GEMINI_API_KEY: "gem-key",
+          AZURE_SPEECH_KEY: "az-key",
+          AZURE_SPEECH_REGION: "eastasia",
+          VOICE_CALL_TURN_SILENCE_MS: "2400"
+        },
+        undefined,
+        new Map<string, unknown>(),
+        fakePipelineClient
+      )
+      await pipeRoom.fetch(
+        new Request("https://voice-room.internal/ws?mode=call&household=1", {
+          headers: { Upgrade: "websocket" }
+        })
+      )
+      const pipeClientWs = pairs.at(-1)!.server
+
+      // 送入超過 0.5 秒（>= 16,000 bytes）的高音量 PCM16 語音框後停止說話
+      const loudFrame = new Uint8Array(20_000)
+      for (let i = 0; i < loudFrame.length; i += 2) {
+        loudFrame[i] = 0x00
+        loudFrame[i + 1] = 0x20
+      }
+      let binary = ""
+      for (const b of loudFrame) binary += String.fromCharCode(b)
+      pipeClientWs.emit("message", {
+        data: JSON.stringify({ type: "audio", data: btoa(binary) })
+      })
+
+      await vi.advanceTimersByTimeAsync(2_399)
+      expect(transcribeSpy).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(1)
+      expect(transcribeSpy).toHaveBeenCalledTimes(1)
+      pipeClientWs.emit("close")
     } finally {
       vi.useRealTimers()
     }

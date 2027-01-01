@@ -15,6 +15,8 @@ GEMINI_TTS_VOICE = "Leda"
 GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-latest"
 # 語音通話引擎："live"（預設，Gemini Live）或 "pipeline"（低延遲串流 STT → LLM → TTS；Phase 0 驗收前請維持 live）
 VOICE_CALL_ENGINE = "live"
+# 長輩說完話後靜音等待幾毫秒再接話（預設 2000 = 2 秒，避免換氣停頓時被搶話）
+# VOICE_CALL_TURN_SILENCE_MS = "2000"
 # 非 Live 管線可選公開參數（啟用 pipeline 模式時生效）
 # PIPELINE_LLM_MODEL = "gemini-2.5-flash-lite"
 # PIPELINE_STT_PROVIDER = "deepgram"

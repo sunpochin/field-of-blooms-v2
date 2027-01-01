@@ -43,6 +43,8 @@ export interface Env {
   VOICE_CALL_MAX_DURATION_MS?: string
   // 連續無人說話自動掛斷毫秒數（預設 150000 = 2 分 30 秒，僅依真實語音活動重置）
   VOICE_CALL_SILENCE_TIMEOUT_MS?: string
+  // 單句說完後等待幾毫秒靜音才接話（預設 2000 = 2 秒，範圍鎖在 500～5000ms，同時套用於 Live 與 Pipeline 模式）
+  VOICE_CALL_TURN_SILENCE_MS?: string
   // 語音通話引擎切換："live"（預設，Gemini Multimodal Live）或 "pipeline"（低延遲串流 STT → LLM → TTS）。
   // 在 Phase 0 台國語盲測、TTS 音色核准與實測 P50/P95 延遲達標前，預設必須維持 "live"。
   VOICE_CALL_ENGINE?: string

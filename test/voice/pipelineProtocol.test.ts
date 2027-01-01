@@ -8,6 +8,7 @@ import {
   computePcm16Rms,
   concatBytes,
   createEvenBytePcmChunker,
+  DEFAULT_PIPELINE_UTTERANCE_SILENCE_MS,
   escapeXmlText,
   extractDeepgramTranscript,
   generateAckTonePcm24k,
@@ -21,6 +22,10 @@ import {
 } from "../../src/voice/pipelineProtocol"
 
 describe("resolveVoiceCallEngine", () => {
+  it("aligns default pipeline utterance silence wait to 2 seconds", () => {
+    expect(DEFAULT_PIPELINE_UTTERANCE_SILENCE_MS).toBe(2_000)
+  })
+
   it("defaults safely to live for undefined, blank, live, or unknown values", () => {
     expect(resolveVoiceCallEngine(undefined)).toBe("live")
     expect(resolveVoiceCallEngine("")).toBe("live")

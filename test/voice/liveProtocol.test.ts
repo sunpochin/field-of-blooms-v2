@@ -12,16 +12,34 @@ import {
   DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
   DEFAULT_VOICE_CALL_MAX_DURATION_MS,
   DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS,
+  DEFAULT_VOICE_CALL_TURN_SILENCE_MS,
+  MAX_VOICE_CALL_TURN_SILENCE_MS,
+  MIN_VOICE_CALL_TURN_SILENCE_MS,
   decodeWsPayloadText,
   deriveHouseholdVoiceToken,
   parseGeminiLiveServerMessage,
+  resolveVoiceCallTurnSilenceMs,
   verifyVoiceCallToken
 } from "../../src/voice/liveProtocol"
 
 describe("Gemini Live protocol builders & decoders", () => {
-  it("defaults max call duration to 20 minutes and true silence timeout to 2.5 minutes", () => {
+  it("defaults max call duration to 20 minutes, true silence timeout to 2.5 minutes, and turn silence to 2 seconds", () => {
     expect(DEFAULT_VOICE_CALL_MAX_DURATION_MS).toBe(1_200_000)
     expect(DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS).toBe(150_000)
+    expect(DEFAULT_VOICE_CALL_TURN_SILENCE_MS).toBe(2_000)
+  })
+
+  it("resolves and clamps turn silence duration safely between 500ms and 5000ms", () => {
+    expect(resolveVoiceCallTurnSilenceMs(undefined)).toBe(2_000)
+    expect(resolveVoiceCallTurnSilenceMs(null)).toBe(2_000)
+    expect(resolveVoiceCallTurnSilenceMs("")).toBe(2_000)
+    expect(resolveVoiceCallTurnSilenceMs("   ")).toBe(2_000)
+    expect(resolveVoiceCallTurnSilenceMs("not-a-number")).toBe(2_000)
+    expect(resolveVoiceCallTurnSilenceMs(0)).toBe(2_000)
+    expect(resolveVoiceCallTurnSilenceMs("-500")).toBe(2_000)
+    expect(resolveVoiceCallTurnSilenceMs("2500")).toBe(2_500)
+    expect(resolveVoiceCallTurnSilenceMs(100)).toBe(MIN_VOICE_CALL_TURN_SILENCE_MS)
+    expect(resolveVoiceCallTurnSilenceMs("99999")).toBe(MAX_VOICE_CALL_TURN_SILENCE_MS)
   })
 
   it("builds Live WebSocket URL with encoded API key", () => {
@@ -41,6 +59,13 @@ describe("Gemini Live protocol builders & decoders", () => {
       "Leda"
     )
     expect(msg.setup.systemInstruction.parts[0]?.text).toBe("你是小花田")
+    expect(msg.setup.realtimeInputConfig).toEqual({
+      automaticActivityDetection: {
+        disabled: false,
+        endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+        silenceDurationMs: 2_000
+      }
+    })
     expect(msg.setup.contextWindowCompression).toEqual({
       triggerTokens: DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
       slidingWindow: { targetTokens: DEFAULT_CONTEXT_COMPRESSION_TARGET_TOKENS }
@@ -53,9 +78,17 @@ describe("Gemini Live protocol builders & decoders", () => {
       model: "gemini-2.5-flash-native-audio-latest",
       voiceName: "Leda",
       systemInstruction: "你是小花田",
-      resumptionHandle: "resume-handle-abc"
+      resumptionHandle: "resume-handle-abc",
+      turnSilenceMs: 2_600
     })
     expect(resumed.setup.sessionResumption).toEqual({ handle: "resume-handle-abc" })
+    expect(resumed.setup.realtimeInputConfig).toEqual({
+      automaticActivityDetection: {
+        disabled: false,
+        endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+        silenceDurationMs: 2_600
+      }
+    })
   })
 
   it("builds client greeting and 16kHz PCM realtimeInput messages", () => {

@@ -11,6 +11,23 @@ export const DEFAULT_VOICE_CALL_IDLE_TIMEOUT_MS = 60_000
 // 對話層靜音逾時：網頁／App 開著麥克風時就算安靜也會持續送背景音訊封包，
 // 因此改以實際語音轉錄與對話活動計時，連續 2 分 30 秒無人說話即自動掛斷。
 export const DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS = 150_000
+// 長輩說話中途常有換氣與思考停頓，預設等待 2 秒靜音再判定說完，避免模型過早搶話造成雙方疊音；
+// 上下限鎖在 0.5～5 秒，防止環境變數誤設成 0（無限搶話）或過大（看似斷線）。
+export const DEFAULT_VOICE_CALL_TURN_SILENCE_MS = 2_000
+export const MIN_VOICE_CALL_TURN_SILENCE_MS = 500
+export const MAX_VOICE_CALL_TURN_SILENCE_MS = 5_000
+
+export const resolveVoiceCallTurnSilenceMs = (raw?: string | number | null): number => {
+  if (raw === undefined || raw === null) return DEFAULT_VOICE_CALL_TURN_SILENCE_MS
+  const trimmed = typeof raw === "string" ? raw.trim() : raw
+  if (trimmed === "") return DEFAULT_VOICE_CALL_TURN_SILENCE_MS
+  const parsed = typeof trimmed === "number" ? trimmed : Number(trimmed)
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_VOICE_CALL_TURN_SILENCE_MS
+  return Math.min(
+    MAX_VOICE_CALL_TURN_SILENCE_MS,
+    Math.max(MIN_VOICE_CALL_TURN_SILENCE_MS, Math.round(parsed))
+  )
+}
 // 滑動視窗壓縮門檻：留足最近對話脈絡，同時避免反覆壓縮造成回覆延遲抖動。
 export const DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS = 64_000
 export const DEFAULT_CONTEXT_COMPRESSION_TARGET_TOKENS = 32_000
@@ -25,6 +42,7 @@ export const buildGeminiLiveSetupMessage = (options: {
   voiceName: string
   systemInstruction: string
   resumptionHandle?: string
+  turnSilenceMs?: number
 }) => ({
   setup: {
     model: options.model.startsWith("models/") ? options.model : `models/${options.model}`,
@@ -40,6 +58,14 @@ export const buildGeminiLiveSetupMessage = (options: {
     },
     systemInstruction: {
       parts: [{ text: options.systemInstruction }]
+    },
+    // 調低伺服器端結束語音靈敏度並強制等待 2 秒靜音才結束回合，避免長輩講話換氣時被模型搶話打斷。
+    realtimeInputConfig: {
+      automaticActivityDetection: {
+        disabled: false,
+        endOfSpeechSensitivity: "END_SENSITIVITY_LOW" as const,
+        silenceDurationMs: resolveVoiceCallTurnSilenceMs(options.turnSilenceMs)
+      }
     },
     // 啟用滑動視窗壓縮與連線續接，讓單通對話可穩定跨過 10 分鐘單線壽命與 15 分鐘純語音上限。
     contextWindowCompression: {
