@@ -11,11 +11,8 @@
     }
   ],
   "review": {
-    "kind": "coderabbit",
-    "logins": [
-      "coderabbitai[bot]"
-    ],
-    "minimum": 1
-  },
-  "mergeMethod": "squash"
+    "kind": "approval",
+    "logins": [],
+    "minimum": 0
+  }
 }

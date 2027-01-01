@@ -22,8 +22,8 @@
     "db:migrate:remote": "wrangler d1 migrations apply field-of-blooms --remote",
     "pr:status": "reviewlatch status --repo sunpochin/field-of-blooms-v2 --config reviewlatch.json",
     "pr:threads": "reviewlatch threads --repo sunpochin/field-of-blooms-v2 --config reviewlatch.json",
-    "pr:merge": "reviewlatch merge --repo sunpochin/field-of-blooms-v2 --config reviewlatch.json",
-    "agy:review-post": "reviewlatch review-post --repo sunpochin/field-of-blooms-v2"
+    "pr:gate": "reviewlatch gate --repo sunpochin/field-of-blooms-v2 --config reviewlatch.json",
+    "pr:audit": "reviewlatch audit-history --repo sunpochin/field-of-blooms-v2 --config reviewlatch.json"
   },
   "dependencies": {
     "hono": "^4.6.14"
