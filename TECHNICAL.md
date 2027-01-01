@@ -34,6 +34,7 @@ Cloudflare Cron (*/10 * * * *)
               ├─> 08:30 社區據點聚會提醒 / 晨間關心
               ├─> 整點輪替日間關心 (預設家庭 08:30 / 13:00 / 16:00，移除 19:00；Duolingo / 古蘭經·聖經·心經 / 吃飯問候 / 樓下大廳散步文字關心)
               ├─> 20:10 每日固定語音關心來電 (避開 20:00 量血壓與吃飯洗澡，與白天輪替解耦)
+              ├─> 每 10 分鐘檢查一次性預約語音來電 (config 表 `scheduled_voice_call_once:<householdId>`，原子消費避免重複響鈴)
               ├─> 週日 20:00 照護者參與週摘要 (僅統計參與率，不做認知推論)
               └─> 03:10 清理超過 7 天的 chat_turns 短期記憶
 ```
@@ -51,6 +52,14 @@ Cloudflare Cron (*/10 * * * *)
 | **即時雙向語音通話（取代 20.4s 串行 Spike）** | 以 Cloudflare Durable Object（`VoiceCallRoom`）結合 WebSocket Hibernation 待機與 Gemini Multimodal Live API（`BidiGenerateContent`）雙向即時串流，搭配客廳平板 PWA 與 Android 原生來電接聽（零境外來電 7 秒防詐警示與通話費），將原本三段串行（STT→LLM→TTS）實測 **P50=20.4s / P95=23.7s** 瓶頸重構為原生雙向低延遲通話；以 `realtimeInputConfig.automaticActivityDetection`（`END_SENSITIVITY_LOW`＋預設 `2000ms` 靜音斷句，可由 `VOICE_CALL_TURN_SILENCE_MS` 調整）避免長輩換氣停頓被搶話，並設 20 分鐘硬上限＋2 分 30 秒真實靜音偵測＋60 秒傳輸逾時，搭配 `contextWindowCompression` 與 `sessionResumption`／`GoAway` 無縫續接跨越 Gemini 單線 ~10 分鐘與純語音 ~15 分鐘限制。 | 維持三段串行 HTTP 語音；未設定 `automaticActivityDetection` 任由伺服器高靈敏度預設過早截斷搶話；或直接接 Twilio 外撥（受台灣電信境外來電 7 秒防詐語音警示干擾且無互動對話）。 |
 | **Open-Source Hygiene** | `wrangler.toml` 與 `.dev.vars` 列入 `.gitignore`；個人化稱呼與據點透過 `CAREGIVER_NAME`、`GATHERING_PLACE_NAME`、`ELDER_PROFILE_HINT` 注入；公開測試與 Eval 一律使用去識別化合成資料。 | 將舊私有儲存庫直接轉公開（歷史 commit 含真實 ID 與家庭細節）。 |
 | **輕量 PR 審查與合併閘門 (`reviewlatch.json`)** | 根目錄僅放無註解純政策檔 `reviewlatch.json`（單人維護者＋AI 模式：鎖定 `baseBranches: ["main"]`、`releaseBranches: []`、GitHub Actions `test` `appId: 15368`、`review: { kind: "approval", logins: [], minimum: 0 }`，移除已廢止的 `mergeMethod` 欄位），並由 `package.json` 的 `pr:status`、`pr:threads`、`pr:gate`、`pr:audit` 直接呼叫 `$PATH` 上嚴格唯讀的 `reviewlatch` CLI。`eval` 因有 `paths:` 過濾不列入 `requiredChecks`，以免非 prompt PR 卡死。`reviewlatch status` 回傳 exit `0`（無未解討論、無 `CHANGES_REQUESTED`、CI 全綠、無 downstream dependents）且經授權後，再執行官方 `gh pr merge <N> --squash --delete-branch --match-head-commit <40-char SHA>`。 | 複製整包 `vendor/reviewlatch` 原始碼進專案；在公開 `package.json` 硬編本機個人家目錄絕對路徑；或保留 `reviewlatch` v1 唯讀版已移除的 `kind: "coderabbit"` / `mergeMethod` / `reviewlatch merge` 命令導致 `policy.keys` 失敗。 |
+
+## 2027-01-01 — 雲端一次性預約語音來電（零 D1 Schema Migration）
+
+### 設計決策與排除方案
+
+- **免 Migration 的單戶預約鍵（`src/db/repo.ts`）**：沿用 `config` 表主鍵 `scheduled_voice_call_once:<householdId>`，JSON 內容為 `{ slotKey, reason, createdAt }`；`slotKey` 嚴格限制為合法台北日曆日期與 10 分鐘步進（`YYYY-MM-DDTHH:MM`）。列舉到期預約採 B-tree 範圍 `[scheduled_voice_call_once:, scheduled_voice_call_once;)` 避開 `LIKE` 萬用字元誤配，遇到損毀 JSON 靜默略過以免單戶異常阻斷全站排程。
+- **原子消費與改期防護（`consumeOneTimeVoiceCallSchedule`、`src/scheduled/dailyVoiceCall.ts`）**：Queue 訊息攜帶預約當下的 `slotKey`，執行時先以 `DELETE FROM config WHERE key = ? AND value = ?` 條件刪除並搭配 `runWithClaimedSlot("one_time_voice_call", ...)`，確保併發重試最多撥打一次且不誤刪管理員剛改期的新預約；明確的一次性預約不受 `enableDailyVoiceCall` 開關限制，開場白依台北時段切換（早上不出現晚餐／量血壓字眼，嚴守單一溫和問句與防催睡規則），失敗只記錄並告警而不拋錯重試。
+- **排程入口與管理指令（`src/index.ts`、`src/domain/adminCommands.ts`）**：`runScheduled` 在每 `minute % 10 === 0` 且於所有既有 `early return` 之前檢查到期預約並過濾暫停家庭，完全不干擾既有 `08:30`／`20:10` 排程；管理員支援 `預約打電話 [YYYY-MM-DD] HH:MM [備註]`（別名 `預約來電`，支援 `HH` 簡寫、省略日期自動順延明天）、`取消預約打電話`（別名 `取消預約來電`），並於 `狀態` 回報待撥打預約。
 
 ## 2027-01-01 — 按使用者隔離的個人對話記憶與跨次來電話題延續（零 D1 Schema Migration）
 

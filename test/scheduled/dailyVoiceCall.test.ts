@@ -10,7 +10,7 @@ import type { Env } from "../../src/config/env"
 const mockWeatherContext = {
   solarTerm: {
     name: "冬至",
-    season: "冬",
+    season: "冬" as const,
     isExactDay: true,
     daysSince: 0,
     daysUntilNext: 14,
@@ -30,7 +30,8 @@ vi.mock("../../src/ops/alert", () => ({
   sendOpsAlert: vi.fn().mockResolvedValue(undefined)
 }))
 
-const { sendDailyVoiceCall } = await import("../../src/scheduled/dailyVoiceCall")
+const { sendDailyVoiceCall, sendOneTimeVoiceCall, buildOneTimeVoiceCallGreetingPrompt } =
+  await import("../../src/scheduled/dailyVoiceCall")
 const weatherContext = await import("../../src/domain/weatherContext")
 const opsAlert = await import("../../src/ops/alert")
 
@@ -132,6 +133,119 @@ describe("sendDailyVoiceCall", () => {
     ).resolves.toBeUndefined()
     expect(opsAlert.sendOpsAlert).toHaveBeenCalledWith(
       expect.stringContaining("每日 20:10 關心來電響鈴未送達"),
+      env,
+      1
+    )
+  })
+})
+
+describe("sendOneTimeVoiceCall", () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it("adapts greeting prompt by Taipei time of day without morning blood-pressure or bedtime push", () => {
+    const morning = buildOneTimeVoiceCallGreetingPrompt(9, mockWeatherContext, "問候早餐")
+    expect(morning).toContain("早上")
+    expect(morning).toContain("問候早餐")
+    expect(morning).not.toContain("血壓")
+    expect(morning).not.toContain("晚餐")
+    expect(morning).toContain("不要主動提去睡覺或早點休息")
+    expect(morning).toContain("只問一個")
+
+    const afternoon = buildOneTimeVoiceCallGreetingPrompt(14, null)
+    expect(afternoon).toContain("午後")
+    expect(afternoon).not.toContain("血壓")
+    expect(afternoon).toContain("不要主動提去睡覺或早點休息")
+
+    const evening = buildOneTimeVoiceCallGreetingPrompt(19, null, "聊聊晚餐")
+    expect(evening).toContain("晚飯後")
+    expect(evening).toContain("聊聊晚餐")
+    expect(evening).toContain("不要主動提去睡覺或早點休息")
+  })
+
+  it("rings even when enableDailyVoiceCall is false and consumes schedule once", async () => {
+    const fake = new FakeD1()
+    // 第 2 戶預設 enableDailyVoiceCall = false，但明確的一次性預約仍要撥打。
+    fake.addHousehold({ id: 2 })
+    const db = asD1(fake)
+    await repo.setOneTimeVoiceCallSchedule(db, 2, {
+      slotKey: "2027-01-05T09:30",
+      reason: "早安問候"
+    })
+    const ringFetch = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(JSON.stringify({ delivered: 1, callId: "once-1" }), { status: 200 })
+      )
+    const env = makeEnvWithDo(ringFetch)
+
+    await sendOneTimeVoiceCall(env, db, 2, "2027-01-05T09:30")
+    await sendOneTimeVoiceCall(env, db, 2, "2027-01-05T09:30")
+
+    expect(ringFetch).toHaveBeenCalledOnce()
+    const body = String(ringFetch.mock.calls[0]![1]?.body)
+    expect(body).toContain("早安問候")
+    expect(body).toContain("早上")
+    expect(body).not.toContain("血壓")
+    expect(await repo.getOneTimeVoiceCallSchedule(db, 2)).toBeNull()
+    expect(opsAlert.sendOpsAlert).not.toHaveBeenCalled()
+  })
+
+  it("skips stale slotKey without consuming rescheduled booking and skips paused household", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 1 })
+    fake.addHousehold({ id: 2, paused: 1 })
+    const db = asD1(fake)
+    await repo.setOneTimeVoiceCallSchedule(db, 1, {
+      slotKey: "2027-01-05T15:00",
+      reason: "改期後"
+    })
+    await repo.setOneTimeVoiceCallSchedule(db, 2, {
+      slotKey: "2027-01-05T14:00",
+      reason: "暫停戶"
+    })
+    const ringFetch = vi.fn()
+    const env = makeEnvWithDo(ringFetch)
+
+    await sendOneTimeVoiceCall(env, db, 1, "2027-01-05T14:00")
+    await sendOneTimeVoiceCall(env, db, 2, "2027-01-05T14:00")
+
+    expect(ringFetch).not.toHaveBeenCalled()
+    expect((await repo.getOneTimeVoiceCallSchedule(db, 1))?.slotKey).toBe("2027-01-05T15:00")
+    expect((await repo.getOneTimeVoiceCallSchedule(db, 2))?.slotKey).toBe("2027-01-05T14:00")
+  })
+
+  it("alerts ops without throwing on undelivered or failed one-time ring", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 1 })
+    const db = asD1(fake)
+    await repo.setOneTimeVoiceCallSchedule(db, 1, {
+      slotKey: "2027-01-05T14:00",
+      reason: "測試未送達"
+    })
+    const ringFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ delivered: 0, callId: "once-miss" }), { status: 200 })
+      )
+      .mockRejectedValueOnce(new Error("DO down"))
+    const env = makeEnvWithDo(ringFetch)
+
+    await expect(sendOneTimeVoiceCall(env, db, 1, "2027-01-05T14:00")).resolves.toBeUndefined()
+    expect(opsAlert.sendOpsAlert).toHaveBeenCalledWith(
+      expect.stringContaining("一次性預約語音來電響鈴未送達"),
+      env,
+      1
+    )
+
+    await repo.setOneTimeVoiceCallSchedule(db, 1, {
+      slotKey: "2027-01-05T14:10",
+      reason: "測試失敗"
+    })
+    await expect(sendOneTimeVoiceCall(env, db, 1, "2027-01-05T14:10")).resolves.toBeUndefined()
+    expect(opsAlert.sendOpsAlert).toHaveBeenCalledWith(
+      expect.stringContaining("一次性預約語音來電響鈴觸發失敗"),
       env,
       1
     )

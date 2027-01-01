@@ -12,7 +12,7 @@ export { VoiceCallRoom } from "./voice/voiceCallRoom"
 import { sendWeeklyDigest } from "./scheduled/weeklyDigest"
 import { sendReheGatheringReminder } from "./scheduled/reheGathering"
 import { hasEnabledDaytimeCheckIn, sendDaytimeCheckIn } from "./scheduled/daytimeCheckIn"
-import { sendDailyVoiceCall } from "./scheduled/dailyVoiceCall"
+import { sendDailyVoiceCall, sendOneTimeVoiceCall } from "./scheduled/dailyVoiceCall"
 import {
   currentHourTaipei,
   currentMinuteTaipei,
@@ -21,6 +21,7 @@ import {
 } from "./domain/time"
 import {
   listActiveHouseholdSettings,
+  listDueOneTimeVoiceCalls,
   purgeOldChatTurns,
   DEFAULT_HOUSEHOLD_ID,
   type ActiveHouseholdSettings
@@ -84,6 +85,34 @@ export const runScheduled = async (env: Env, scheduledDate: Date = new Date()): 
   const minute = currentMinuteTaipei(scheduledDate)
   const slotKey = `${todayDateStr(scheduledDate)}T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`
 
+  let cachedActiveHouseholds: ActiveHouseholdSettings[] | null = null
+  const loadActiveHouseholds = async (): Promise<ActiveHouseholdSettings[]> => {
+    if (!cachedActiveHouseholds) {
+      cachedActiveHouseholds = await listActiveHouseholdSettings(env.DB)
+    }
+    return cachedActiveHouseholds
+  }
+
+  // 在任何既有 early return 之前先檢查到期的一次性預約來電，避免被非整點／晨間／晚間來電分支吃掉。
+  if (minute % 10 === 0) {
+    const dueCalls = await listDueOneTimeVoiceCalls(env.DB, slotKey)
+    if (dueCalls.length > 0) {
+      const activeIds = new Set((await loadActiveHouseholds()).map((h) => h.householdId))
+      const runnableCalls = dueCalls.filter((call) => activeIds.has(call.householdId))
+      await enqueueTasks(
+        env,
+        runnableCalls.map((call) => ({
+          action: "sendOneTimeVoiceCall",
+          householdId: call.householdId,
+          slotKey: call.slotKey
+        }))
+      )
+      if (runnableCalls.length > 0) {
+        safeLog({ type: "sendOneTimeVoiceCall_enqueued", detail: String(runnableCalls.length) })
+      }
+    }
+  }
+
   if (hour === CHAT_TURN_PURGE_HOUR && minute === CHAT_TURN_PURGE_MINUTE) {
     await enqueueTasks(env, [{ action: "purgeOldChatTurns" }])
     return
@@ -95,7 +124,7 @@ export const runScheduled = async (env: Env, scheduledDate: Date = new Date()): 
   if (!isMorningSlot && !isDailyVoiceCallSlot && minute !== 0) return
 
   // 一次批次載入所有未暫停家庭與設定，避免同一輪 cron 重複查 D1。
-  const activeHouseholds: ActiveHouseholdSettings[] = await listActiveHouseholdSettings(env.DB)
+  const activeHouseholds = await loadActiveHouseholds()
 
   if (isDailyVoiceCallSlot) {
     const callIds = activeHouseholds
@@ -171,6 +200,8 @@ export default {
           )
         } else if (message.body.action === "sendDailyVoiceCall") {
           await sendDailyVoiceCall(env, env.DB, message.body.householdId, message.body.slotKey)
+        } else if (message.body.action === "sendOneTimeVoiceCall") {
+          await sendOneTimeVoiceCall(env, env.DB, message.body.householdId, message.body.slotKey)
         } else if (message.body.action === "purgeOldChatTurns") {
           await purgeOldChatTurns(env.DB)
         } else {
