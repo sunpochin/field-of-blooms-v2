@@ -16,6 +16,8 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+import kotlin.math.tanh
 
 class VoiceAudioEngine(
     private val onCapturedChunk: (ByteArray) -> Unit,
@@ -105,6 +107,8 @@ class VoiceAudioEngine(
             .setBufferSizeInBytes(trackBufferSize)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
+        // 明確拉滿 AudioTrack 軌道音量，避免系統或裝置初始化套用非 1.0 增益。
+        runCatching { track.setVolume(AudioTrack.getMaxVolume()) }
         audioTrack = track
 
         recorder.startRecording()
@@ -200,13 +204,55 @@ class VoiceAudioEngine(
                 break
             }
             if (chunk != null && running.get()) {
+                // 在鎖外進行軟限幅增益處理，減少持有 playbackLock 的時間且避免浪費 CPU 處理已被 barge-in 清除的片段。
+                val boostedBytes = boostPlaybackPcm16(chunk.bytes)
                 synchronized(playbackLock) {
                     // 寫入前在鎖內再次比對世代號，避免 flushPlayback() 前已出隊的舊句片段在清音後重新播放。
                     if (running.get() && chunk.generation == playbackGeneration.get()) {
-                        track.write(chunk.bytes, 0, chunk.bytes.size)
+                        track.write(boostedBytes, 0, boostedBytes.size)
                     }
                 }
             }
+        }
+    }
+
+    companion object {
+        // 針對長輩擴音通話做 +6 dB（2.0 倍）線性放大，並在 0.75 以上平滑軟限幅至 0.98，兼顧響度與零削頂爆音以利硬體回音消除。
+        const val PLAYBACK_BOOST_GAIN = 2.0
+        private const val SOFT_KNEE_THRESHOLD = 0.75
+        private const val SOFT_KNEE_HEADROOM = 0.23
+        private const val PCM16_SCALE = 32_768.0
+        private const val PCM16_SAFE_MAX = 32_767.0
+
+        fun boostPlaybackPcm16(
+            pcmBytes: ByteArray,
+            gain: Double = PLAYBACK_BOOST_GAIN
+        ): ByteArray {
+            if (pcmBytes.isEmpty() || gain == 1.0) return pcmBytes
+            val out = pcmBytes.copyOf()
+            val alignedLen = out.size - (out.size % 2)
+            var i = 0
+            while (i < alignedLen) {
+                val lo = out[i].toInt() and 0xFF
+                val hi = out[i + 1].toInt()
+                val rawSample = (hi shl 8) or lo
+                val scaled = (rawSample / PCM16_SCALE) * gain
+                val mag = abs(scaled)
+                val limited = if (mag <= SOFT_KNEE_THRESHOLD) {
+                    scaled
+                } else {
+                    val compressed = SOFT_KNEE_THRESHOLD +
+                        SOFT_KNEE_HEADROOM * tanh((mag - SOFT_KNEE_THRESHOLD) / SOFT_KNEE_HEADROOM)
+                    if (scaled >= 0.0) compressed else -compressed
+                }
+                val pcmOut = (limited * PCM16_SCALE)
+                    .toInt()
+                    .coerceIn(-PCM16_SAFE_MAX.toInt(), PCM16_SAFE_MAX.toInt())
+                out[i] = (pcmOut and 0xFF).toByte()
+                out[i + 1] = ((pcmOut shr 8) and 0xFF).toByte()
+                i += 2
+            }
+            return out
         }
     }
 }

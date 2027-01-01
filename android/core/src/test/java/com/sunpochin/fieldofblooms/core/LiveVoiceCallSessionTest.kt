@@ -88,4 +88,30 @@ class LiveVoiceCallSessionTest {
         assertEquals(1, socket.disconnectCalls)
         assertEquals(VoiceCallState.Failed("audio_record_failed_-3"), session.state.value)
     }
+
+    @Test
+    fun terminalStateIsPublishedOnlyAfterAudioEngineStopCompletes() {
+        val socket = FakeSocketClient()
+        val stopCompleted = AtomicInteger(0)
+        var stateDuringStop: VoiceCallState? = null
+        lateinit var session: LiveVoiceCallSession
+        val observingEngine = object : CallAudioEngine {
+            override fun setMuted(isMuted: Boolean) = Unit
+            override fun start() = Unit
+            override fun enqueuePlayback(pcm24kBytes: ByteArray) = Unit
+            override fun flushPlayback() = Unit
+            override fun stop() {
+                stateDuringStop = session.state.value
+                stopCompleted.incrementAndGet()
+            }
+        }
+        session = LiveVoiceCallSession(socketClient = socket, audioEngineFactory = { _, _ -> observingEngine })
+        session.startCall("https://bloom.example.workers.dev", 1, "token", "call-4")
+        socket.listener?.onEvent(VoiceCallServerEvent.CallConnected("call-4", 180))
+        socket.listener?.onEvent(VoiceCallServerEvent.CallEnded("max_duration_reached"))
+
+        assertEquals(1, stopCompleted.get())
+        assertTrue("stop() 執行當下尚未廣播終態", stateDuringStop is VoiceCallState.Connected)
+        assertEquals(VoiceCallState.Ended("max_duration_reached"), session.state.value)
+    }
 }

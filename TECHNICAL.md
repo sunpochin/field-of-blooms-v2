@@ -507,14 +507,17 @@ Upgraded the `/call` living-room tablet PWA to support iPadOS "Add to Home Scree
 
 1. **語音核心模組（`android/core/`）**：
    - 複用既有 `wss://<worker>/call/ws?mode=call` 協議，零重複開發 Gemini Live 橋接。
-   - `AudioRecord` 採 `VOICE_COMMUNICATION` + 16kHz mono PCM16，自動啟用裝置硬體 `AcousticEchoCanceler` 與 `NoiseSuppressor`；`AudioTrack` 播 24kHz mono PCM16，收到 `interrupted` 立即清空佇列與硬體緩衝（Barge-in）。
+   - `AudioRecord` 採 `VOICE_COMMUNICATION` + 16kHz mono PCM16，自動啟用裝置硬體 `AcousticEchoCanceler` 與 `NoiseSuppressor`；`AudioTrack` 播 24kHz mono PCM16（`setVolume(getMaxVolume())` 並經 `boostPlaybackPcm16` 做 **+6 dB／2.0× 線性放大與 0.75 以上 `tanh` 軟限幅**），收到 `interrupted` 立即清空佇列與硬體緩衝（Barge-in）。
    - OkHttp WebSocket 每 20 秒送 `ping` 心跳，結束先送 `hangup` 確保伺服器寫回 D1 記憶與統計，絕不印出 `token` 或音訊／轉錄內容。
 2. **全螢幕來電 App（`android/app/`）**：
+   - `AndroidManifest.xml` 宣告 `MODIFY_AUDIO_SETTINGS`，並透過 `CallAudioRouter` 在通話啟動時請求暫時音訊焦點、切入 `MODE_IN_COMMUNICATION`、以 `setCommunicationDevice(TYPE_BUILTIN_SPEAKER)`（API < 31 退回 `isSpeakerphoneOn`）導向免持擴音雙喇叭後才讀寫並拉滿 `STREAM_VOICE_CALL` 最大音量；於 `VoiceCallState.Connected` 再次鎖定避免 One UI 重設，掛斷後依「還原喇叭音量 → 解除擴音 → 還原 mode → 歸還焦點」順序收尾。
    - `BloomFirebaseMessagingService` 接收高優先 data-only FCM 訊息後啟動 Foreground Service（`phoneCall|microphone`），搭配 `setFullScreenIntent` 與 `showWhenLocked` / `turnScreenOn` 喚醒高對比超大接聽／掛斷畫面。
    - 以純 `AudioTrack` 合成 `440+480Hz` 雙音傳統連續電話鈴聲（最長 90 秒自動停鈴）；憑證透過 `EncryptedSharedPreferences`（Android Keystore AES256-GCM）儲存並禁用備份（`allowBackup="false"`）。
    - `build.gradle.kts` 僅在偵測到 `google-services.json` 時條件套用 Google Services plugin，讓尚未建置 Firebase 憑證時也能編譯、測試本地全螢幕響鈴與主動撥打。
    - 家人設定的 `VOICE_CALL_TOKEN` 欄位關閉鍵盤自動更正，並在欄位下方提供「顯示／隱藏密碼、貼上、清空」三個純文字按鈕（取代預設僅遮罩且難選取／難刪空的體驗；不額外引入 `material-icons-extended`，且在收起設定或註冊成功後自動重新遮罩避免殘留明文）。
 3. **排除方案**：
+   - 僅依賴 `USAGE_VOICE_COMMUNICATION` 預設路由（Android 預設導向聽筒，實測 Galaxy A55 `dumpsys audio` 確認為 `type:earpiece`，長輩幾乎聽不見）。
+   - 對 PCM 直接硬削頂放大或盲開額外 DSP 疊加（易破音且會破壞硬體 `AcousticEchoCanceler` 參考訊號）。
    - 僅依賴 iOS TestFlight 作為主要電話機（需每 90 天續簽／發佈，改將備用 Android 機設為專用電話更省心；既有 iOS Issues `#27`–`#31` 保留備查）。
    - 直接外撥傳統 PSTN 電話（海外 Twilio 觸發台灣強制 7 秒防詐語音且有通話費）。
 4. **設定手冊**：詳見 [`docs/ANDROID_A55_SETUP.md`](docs/ANDROID_A55_SETUP.md)（Firebase 憑證、One UI 省電設定與實機驗收清單）。
