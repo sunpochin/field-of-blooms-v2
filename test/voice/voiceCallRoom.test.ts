@@ -2004,7 +2004,7 @@ describe("VoiceCallRoom Durable Object", () => {
       pairs[0]!.server.emit("close")
       await Promise.resolve()
 
-      // 驗證 Pipeline 模式同樣套用 VOICE_CALL_TURN_SILENCE_MS（在 1.5s 時尚未斷句送 STT，滿 2.4s 才送出）。
+      // 驗證 Pipeline 模式同樣套用 VOICE_CALL_TURN_SILENCE_MS（在 2399ms 時尚未斷句送 STT，滿 2400ms 才送出，排除退回 2000ms 預設的假陽性）。
       vi.clearAllMocks()
       const transcribeSpy = vi
         .fn()
@@ -2051,10 +2051,10 @@ describe("VoiceCallRoom Durable Object", () => {
         data: JSON.stringify({ type: "audio", data: btoa(binary) })
       })
 
-      await vi.advanceTimersByTimeAsync(1_500)
+      await vi.advanceTimersByTimeAsync(2_399)
       expect(transcribeSpy).not.toHaveBeenCalled()
 
-      await vi.advanceTimersByTimeAsync(1_000)
+      await vi.advanceTimersByTimeAsync(1)
       expect(transcribeSpy).toHaveBeenCalledTimes(1)
       pipeClientWs.emit("close")
     } finally {
