@@ -64,8 +64,11 @@ describe("sendDailyVoiceCall", () => {
 
     expect(ringFetch).toHaveBeenCalledOnce()
     const body = String(ringFetch.mock.calls[0]![1]?.body)
-    expect(body).toContain("每日 20:10 晚安關心來電")
+    expect(body).toContain("每日 20:10 晚間聊天來電")
     expect(body).toContain("剛量完血壓")
+    expect(body).toContain("不要主動提去睡覺或早點休息")
+    expect(body).not.toContain("晚安")
+    expect(body).not.toContain("昨晚睡得好不好")
     expect(body).toContain("冬至")
     expect(body).toContain("不可用來催促或提醒做事")
     expect(opsAlert.sendOpsAlert).not.toHaveBeenCalled()

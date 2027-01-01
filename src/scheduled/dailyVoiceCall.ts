@@ -25,8 +25,8 @@ export const buildDailyVoiceCallGreetingPrompt = (
   const weatherGreetingHint = weather?.promptContext
     ? `今天的台灣天氣與節氣氛圍（僅作為輕鬆溫暖的陪伴開場話題，不可用來催促或提醒做事）：${weather.openerPrefix}`
     : ""
-  // 20:10 恰好是長輩 20:00 量完血壓後的空檔；語氣維持輕鬆陪伴，不說教、不做醫療判讀。
-  return `請以小花田的身分用溫暖親切、放慢語速的台灣口語打招呼，像晚上剛量完血壓後的輕鬆關心電話一樣問她今天過得怎麼樣，只問一個具體又好回答的是非題（例如今天有沒有到樓下走走或昨晚睡得好不好），不要催促也不要做任何醫療判斷或建議。${weatherGreetingHint}`
+  // 20:10 恰好是長輩 20:00 量完血壓後的閒聊時光；刻意避開「晚安／睡覺」字眼，防止模型在開場後一路催長輩去休息而打斷聊天興致。
+  return `請以小花田的身分用溫暖親切、放慢語速的台灣口語打招呼，像晚上吃飽飯、剛量完血壓後的輕鬆家常聊天電話一樣，帶一個好接話的日常切入點（例如晚餐吃了什麼好菜、剛剛電視在演什麼或今天家裡有什麼小趣事），只問一個具體又好聊開的問題邀請她多分享，不要主動提去睡覺或早點休息，也不要催促做事或做任何醫療判斷與建議。${weatherGreetingHint}`
 }
 
 // 固定時段來電採獨立 slot 去重且 fail-loudly 告警（響鈴失敗不重拋，避免 Queue 重試造成連環響鈴擾民）。
@@ -52,7 +52,7 @@ export const sendDailyVoiceCall = async (
 
     try {
       const ringResult = await triggerHouseholdVoiceRing(env, householdId, {
-        reason: "每日 20:10 晚安關心來電",
+        reason: "每日 20:10 晚間聊天來電",
         greetingPrompt
       })
       if (!ringResult) {
