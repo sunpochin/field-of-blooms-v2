@@ -8,6 +8,10 @@ import {
   buildGeminiLiveClientGreeting,
   buildGeminiLiveSetupMessage,
   buildGeminiLiveUrl,
+  DEFAULT_CONTEXT_COMPRESSION_TARGET_TOKENS,
+  DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
+  DEFAULT_VOICE_CALL_MAX_DURATION_MS,
+  DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS,
   decodeWsPayloadText,
   deriveHouseholdVoiceToken,
   parseGeminiLiveServerMessage,
@@ -15,12 +19,17 @@ import {
 } from "../../src/voice/liveProtocol"
 
 describe("Gemini Live protocol builders & decoders", () => {
+  it("defaults max call duration to 20 minutes and true silence timeout to 2.5 minutes", () => {
+    expect(DEFAULT_VOICE_CALL_MAX_DURATION_MS).toBe(1_200_000)
+    expect(DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS).toBe(150_000)
+  })
+
   it("builds Live WebSocket URL with encoded API key", () => {
     const url = buildGeminiLiveUrl("key+123/abc")
     expect(url).toContain("BidiGenerateContent?key=key%2B123%2Fabc")
   })
 
-  it("builds setup message with models/ prefix, Leda voice, and dual audio transcriptions", () => {
+  it("builds setup message with models/ prefix, Leda voice, dual transcriptions, compression, and session resumption", () => {
     const msg = buildGeminiLiveSetupMessage({
       model: "gemini-2.5-flash-native-audio-latest",
       voiceName: "Leda",
@@ -32,8 +41,21 @@ describe("Gemini Live protocol builders & decoders", () => {
       "Leda"
     )
     expect(msg.setup.systemInstruction.parts[0]?.text).toBe("你是小花田")
+    expect(msg.setup.contextWindowCompression).toEqual({
+      triggerTokens: DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
+      slidingWindow: { targetTokens: DEFAULT_CONTEXT_COMPRESSION_TARGET_TOKENS }
+    })
+    expect(msg.setup.sessionResumption).toEqual({})
     expect(msg.setup.inputAudioTranscription).toEqual({})
     expect(msg.setup.outputAudioTranscription).toEqual({})
+
+    const resumed = buildGeminiLiveSetupMessage({
+      model: "gemini-2.5-flash-native-audio-latest",
+      voiceName: "Leda",
+      systemInstruction: "你是小花田",
+      resumptionHandle: "resume-handle-abc"
+    })
+    expect(resumed.setup.sessionResumption).toEqual({ handle: "resume-handle-abc" })
   })
 
   it("builds client greeting and 16kHz PCM realtimeInput messages", () => {
@@ -89,7 +111,39 @@ describe("Gemini Live protocol builders & decoders", () => {
       interrupted: true,
       turnComplete: true,
       inputTranscript: "我膝蓋有點緊",
-      outputTranscript: "那我們今天就先在樓下大廳走走喔"
+      outputTranscript: "那我們今天就先在樓下大廳走走喔",
+      hasGoAway: false,
+      goAwayTimeLeft: undefined,
+      sessionResumptionUpdate: undefined
+    })
+
+    const lifecycle = parseGeminiLiveServerMessage(
+      JSON.stringify({
+        goAway: { timeLeft: "45s" },
+        sessionResumptionUpdate: { newHandle: "h_123", resumable: true }
+      })
+    )
+    expect(lifecycle).toEqual({
+      kind: "event",
+      setupComplete: false,
+      audioChunks: [],
+      interrupted: false,
+      turnComplete: false,
+      inputTranscript: undefined,
+      outputTranscript: undefined,
+      hasGoAway: true,
+      goAwayTimeLeft: "45s",
+      sessionResumptionUpdate: { newHandle: "h_123", resumable: true }
+    })
+
+    const blankHandle = parseGeminiLiveServerMessage(
+      JSON.stringify({
+        sessionResumptionUpdate: { newHandle: "   ", resumable: false }
+      })
+    )
+    expect(blankHandle).toMatchObject({
+      kind: "event",
+      sessionResumptionUpdate: { newHandle: undefined, resumable: false }
     })
   })
 })

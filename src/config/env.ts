@@ -39,8 +39,10 @@ export interface Env {
 
   // 客廳平板語音通話頁與 WebSocket 的密碼驗證（未設定時強制 fail-closed 拒收連線）
   VOICE_CALL_TOKEN?: string
-  // 單通即時語音通話最長毫秒數硬上限（預設 180000 = 3 分鐘，防止出站 WebSocket 長駐計費）
+  // 單通即時語音通話最長毫秒數硬上限（預設 1200000 = 20 分鐘；搭配滑動視窗壓縮與斷線續接）
   VOICE_CALL_MAX_DURATION_MS?: string
+  // 連續無人說話自動掛斷毫秒數（預設 150000 = 2 分 30 秒，僅依真實語音活動重置）
+  VOICE_CALL_SILENCE_TIMEOUT_MS?: string
 
   // Android FCM HTTP v1 高優先來電推播憑證（皆為 secret，未齊備時安全跳過推播）
   FCM_PROJECT_ID?: string
