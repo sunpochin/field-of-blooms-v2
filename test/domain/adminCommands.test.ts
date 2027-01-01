@@ -534,5 +534,95 @@ describe("handleAdminCommand", () => {
 
     const helpReply = await handleAdminCommand(baseEnv, asD1(fake), "line", "SON_LINE", "指令")
     expect(helpReply).toContain("新增照片")
+    expect(helpReply).toContain("個人記憶")
+  })
+
+  it("個人記憶 / 清除記憶 enforce 1-on-1 DM privacy, per-subject & per-household isolation, and avoidTopics filtering", async () => {
+    const db = asD1(fake)
+    fake.addHousehold({ id: 2 })
+
+    await repo.savePersonalMemories(db, 1, "elder", [
+      {
+        topic: "陽台九層塔",
+        summary: "週末想摘來煎蛋",
+        updatedAt: "2027-01-01T10:00:00.000Z"
+      },
+      {
+        topic: "股票投資",
+        summary: "之前聊過股票",
+        updatedAt: "2027-01-01T09:00:00.000Z"
+      }
+    ])
+    await repo.savePersonalMemories(db, 1, "tester-1", [
+      {
+        topic: "週末爬象山",
+        summary: "下山買無糖豆漿",
+        updatedAt: "2027-01-01T11:00:00.000Z"
+      }
+    ])
+    await repo.savePersonalMemories(db, 2, "elder", [
+      {
+        topic: "第2戶蘭花",
+        summary: "陽台蝴蝶蘭開花了",
+        updatedAt: "2027-01-01T12:00:00.000Z"
+      }
+    ])
+    await repo.addHouseholdAvoidTopic(db, 1, "股票")
+
+    // 群組與多人聊天室一律攔截，不洩漏任何個人記憶文字。
+    for (const sharedOpts of [{ lineGroupId: "G1" }, { lineRoomId: "R1" }]) {
+      const groupReply = await handleAdminCommand(
+        baseEnv,
+        db,
+        "line",
+        "SON_LINE",
+        "個人記憶",
+        sharedOpts
+      )
+      expect(groupReply).toContain("1 對 1 私訊")
+      expect(groupReply).not.toContain("陽台九層塔")
+    }
+
+    // 一般包含「個人記憶」字首的日常句子不可被誤攔截為指令。
+    expect(await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "個人記憶力很好")).toBeNull()
+
+    // 1 對 1 私聊預設查看 elder，自動過濾避開主題「股票」，並提示同戶其他記憶對象 tester-1（不洩漏第 2 戶）。
+    const elderReply = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "個人記憶")
+    expect(elderReply).toContain("【陽台九層塔】週末想摘來煎蛋")
+    expect(elderReply).not.toContain("股票")
+    expect(elderReply).not.toContain("第2戶蘭花")
+    expect(elderReply).toContain("tester-1")
+
+    const testerReply = await handleAdminCommand(
+      baseEnv,
+      db,
+      "line",
+      "SON_LINE",
+      "個人記憶 tester-1"
+    )
+    expect(testerReply).toContain("【週末爬象山】下山買無糖豆漿")
+    expect(testerReply).not.toContain("陽台九層塔")
+
+    const invalidReply = await handleAdminCommand(
+      baseEnv,
+      db,
+      "line",
+      "SON_LINE",
+      "個人記憶 elder:2"
+    )
+    expect(invalidReply).toContain("格式不正確")
+
+    // 清除 tester-1 不影響同戶 elder 或第 2 戶。
+    const clearTester = await handleAdminCommand(
+      baseEnv,
+      db,
+      "line",
+      "SON_LINE",
+      "清除記憶 tester-1"
+    )
+    expect(clearTester).toContain("已清除「tester-1」")
+    expect(await repo.getPersonalMemories(db, 1, "tester-1")).toEqual([])
+    expect(await repo.getPersonalMemories(db, 1, "elder")).toHaveLength(2)
+    expect(await repo.getPersonalMemories(db, 2, "elder")).toHaveLength(1)
   })
 })

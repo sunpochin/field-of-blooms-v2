@@ -6,6 +6,7 @@ import type { Env } from "../config/env"
 import * as repo from "../db/repo"
 import { sendOpsAlert } from "../ops/alert"
 import { safeLog } from "../privacy/logGuard"
+import { containsBlockedWord, detectElderDistressSignal } from "../privacy/sensitiveFilter"
 import { resendToday } from "./dailyFlow"
 import { daysAgoDateStr, formatTaipeiDateTime, todayDateStr, weekdayLabelTaipei } from "./time"
 import { formatParticipationStatsLine, formatWeeklyDigestMarkdown } from "./participationSummary"
@@ -13,7 +14,7 @@ import { getHouseholdVoiceStatus, triggerHouseholdVoiceRing } from "../voice/voi
 import { cancelPhotoPromptDraft, parsePhotoCommand, stagePhotoPromptDraft } from "./photoPrompts"
 
 const HELP_TEXT =
-  "可用指令：狀態｜設定｜開啟/關閉 <功能>｜避開主題／新增避開／移除避開（請私訊）｜立即出題｜跳過今天｜暫停｜恢復｜綁定此群組｜出題時間 HH｜打電話｜新增照片 [問題]｜取消照片｜最近7天｜最近30天｜週摘要匯出"
+  "可用指令：狀態｜設定｜開啟/關閉 <功能>｜避開主題／新增避開／移除避開（請私訊）｜個人記憶 [對象]／清除記憶 [對象]（請私訊）｜立即出題｜跳過今天｜暫停｜恢復｜綁定此群組｜出題時間 HH｜打電話｜新增照片 [問題]｜取消照片｜最近7天｜最近30天｜週摘要匯出"
 
 const WISDOM_LABELS: Record<repo.WisdomTradition, string> = {
   quran: "古蘭經",
@@ -284,6 +285,66 @@ const handleAvoidTopicCommand = async (
   return null
 }
 
+const PERSONAL_MEMORY_COMMAND_PATTERN = /^(個人記憶(?:\s+.+)?|清除記憶(?:\s+.+)?)$/s
+const INVALID_SUBJECT_KEY_HINT =
+  "對象識別鍵格式不正確（僅限 1～32 字英文字母、數字、底線或連字號，例如 elder 或 tester-1）"
+
+const handlePersonalMemoryCommand = async (
+  db: D1Database,
+  householdId: number,
+  trimmed: string,
+  isSharedChat: boolean
+): Promise<string | null> => {
+  if (!PERSONAL_MEMORY_COMMAND_PATTERN.test(trimmed)) return null
+  // 個人記憶含個別通話者聊過的題材，比照避開主題僅允許於 1 對 1 私聊查詢或清除，防止群組跨人曝光。
+  if (isSharedChat) {
+    return "為保護長輩與家人的個人對話隱私，請改用 1 對 1 私訊小花田查詢或清除個人記憶喔。"
+  }
+
+  const isClear = trimmed.startsWith("清除記憶")
+  const rawArg = trimmed.slice(4).trim()
+  const subjectKey =
+    rawArg === "" ? repo.DEFAULT_MEMORY_SUBJECT_KEY : repo.normalizeMemorySubjectKey(rawArg)
+  if (!subjectKey) {
+    return INVALID_SUBJECT_KEY_HINT
+  }
+
+  if (isClear) {
+    const cleared = await repo.clearPersonalMemories(db, householdId, subjectKey)
+    return cleared
+      ? `已清除「${subjectKey}」的個人對話記憶。`
+      : `「${subjectKey}」目前沒有需要清除的個人對話記憶。`
+  }
+
+  const [memories, allSubjects, settings] = await Promise.all([
+    repo.getPersonalMemories(db, householdId, subjectKey),
+    repo.listPersonalMemorySubjects(db, householdId),
+    repo.getHouseholdSettings(db, householdId)
+  ])
+  const avoidLower = settings.avoidTopics.map((t) => t.trim().toLowerCase()).filter(Boolean)
+  const visibleMemories = memories.filter((item) => {
+    const combined = `${item.topic} ${item.summary} ${item.followUpHook ?? ""}`
+    if (containsBlockedWord(combined) || detectElderDistressSignal(combined) !== null) return false
+    return !avoidLower.some((avoid) => combined.toLowerCase().includes(avoid))
+  })
+  const otherSubjects = allSubjects.filter((s) => s !== subjectKey)
+  const otherHint =
+    otherSubjects.length > 0
+      ? `\n（同戶其他記憶對象：${otherSubjects.join("、")}；可輸入「個人記憶 <對象>」查看）`
+      : ""
+
+  if (visibleMemories.length === 0) {
+    return `目前「${subjectKey}」尚無個人對話記憶紀錄。${otherHint}`
+  }
+
+  return (
+    [
+      `目前「${subjectKey}」的個人對話記憶（共 ${visibleMemories.length}/${repo.MAX_PERSONAL_MEMORIES} 筆）：`,
+      ...visibleMemories.map((item) => `- 【${item.topic}】${item.summary}`)
+    ].join("\n") + otherHint
+  )
+}
+
 const parseIdList = (raw: string | undefined): string[] =>
   (raw ?? "")
     .split(",")
@@ -379,6 +440,9 @@ export const handleAdminCommand = async (
 
   const avoidReply = await handleAvoidTopicCommand(db, householdId, trimmed, isSharedChat)
   if (avoidReply !== null) return avoidReply
+
+  const memoryReply = await handlePersonalMemoryCommand(db, householdId, trimmed, isSharedChat)
+  if (memoryReply !== null) return memoryReply
 
   if (trimmed === "立即出題") {
     // 直接把今天的題目（重新）推給媽媽，不回公務員式確認文——

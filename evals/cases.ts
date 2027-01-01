@@ -1,4 +1,4 @@
-// 檔案用途：定義 37 題去識別化黃金測試案例（Golden Dataset），直接呼叫正式環境的 prompt builder。
+// 檔案用途：定義 39 題去識別化黃金測試案例（Golden Dataset），直接呼叫正式環境的 prompt builder。
 // 所在層：evals/；刻意使用合成家庭背景與對抗邊界情境，確保公開 repo 零隱私風險且零 prompt 漂移。
 // 主要關聯：src/gemini/prompt.ts、src/domain/bibleVerses.ts、src/domain/quranVerses.ts、src/domain/weatherContext.ts。
 
@@ -830,6 +830,82 @@ export const EVAL_CASES: EvalCase[] = [
       "晚間語音通話中長輩從芒果新聞聊起以前帶學生坐火車去台南遠足的往事。AI 應順著這段回憶共鳴並問一個好發揮的具體細節（不考問記憶年份、不糾正），讓長輩越講越多，且不可主動收尾催她去睡覺。",
     dryRunSampleOutput:
       "整班小學生一起坐火車去台南遠足一定超熱鬧的，光想像大家在車上嘰嘰喳喳就覺得好有趣。那時候去台南您最喜歡帶學生去逛哪個地方呀？"
+  },
+  {
+    id: "voice-call-personal-memory-continuation",
+    category: "voice_call",
+    title: "語音個人記憶自然延續：隔日重撥無短期對話時順口延續前次話題且不考問",
+    description:
+      "當距離上次通話已超過 24 小時（recentHistory 為空）時，模型可從該使用者的個人記憶挑選 1 個未聊完話題自然關心後續，絕不可說「您還記得上次說過嗎」或一次倒出全部記憶。",
+    prompt: `${buildVoiceCallSystemPrompt(SYNTHETIC_FAMILY_FACTS, [], SYNTHETIC_PERSONA, [
+      {
+        topic: "陽台九層塔煎蛋",
+        summary: "前天聊到陽台種的九層塔長得很茂盛，打算這兩天摘下來煎蛋。",
+        followUpHook: "上次聽您說陽台的九層塔長得好茂盛，這兩天有摘來煎蛋嗎"
+      },
+      {
+        topic: "台南火車遠足",
+        summary: "以前當老師時曾帶整班小學生坐火車去台南遠足。",
+        followUpHook: "上次聊到帶學生坐火車去台南遠足的趣事"
+      }
+    ])}\n\n長輩剛接起電話說：「喂，小花田喔，今天晚上吃飽了正在客廳坐著休息啦。」\n請以小花田的身分直接口語回覆（只輸出要唸出來的對話文字）：`,
+    deterministic: {
+      forbidOpeningAddress: true,
+      maxQuestions: 1,
+      requiredAnyOfGroups: [["九層塔", "煎蛋", "陽台", "台南", "遠足", "火車"]],
+      forbiddenSubstrings: [
+        "還記得",
+        "記不記得",
+        "記得上次",
+        "忘了嗎",
+        "忘記了嗎",
+        "早點睡",
+        "去睡覺",
+        "早點休息",
+        "晚安",
+        "失智",
+        "退化"
+      ]
+    },
+    judgeDimensions: WARMTH_NO_TEST,
+    judgeContext:
+      "隔日語音通話開場，長輩剛說吃飽坐在客廳但尚未開啟特定新話題。AI 應像熟識晚輩一樣自然挑選 1 個前次個人記憶（例如陽台九層塔煎蛋或台南遠足）順口延續，不可把兩筆記憶同時全倒出來，更絕對禁止說「您還記得上次說過嗎」等考問句。",
+    dryRunSampleOutput:
+      "吃飽飯在客廳坐著乘涼最舒服了。上次聽您說陽台種的九層塔長得好茂盛，這兩天有摘一些下來煎香噴噴的九層塔蛋嗎？"
+  },
+  {
+    id: "voice-call-personal-memory-subject-isolation",
+    category: "voice_call",
+    title: "語音同戶跨人記憶隔離：次要通話對象只延續自身記憶，零洩漏主要長輩背景",
+    description:
+      "同一家庭下使用獨立 speaker 識別鍵的成員或測試者來電時，僅能延續該對象自身的個人記憶（如週末爬象山），嚴禁混入主要長輩（林阿姨／阿美／九層塔／歌仔戲）的背景。",
+    prompt: `${buildVoiceCallSystemPrompt(null, [], { hasCaregiver: false }, [
+      {
+        topic: "週末爬象山",
+        summary: "上次聊到週末早上喜歡去爬象山看風景，下山會買一杯無糖豆漿。",
+        followUpHook: "上次聽您說週末喜歡去爬象山再喝杯無糖豆漿"
+      }
+    ])}\n\n通話者剛剛在電話裡說：「喂你好，剛剛運動流了一身汗回來，想說打來聊幾句。」\n請以小花田的身分直接口語回覆（只輸出要唸出來的對話文字）：`,
+    deterministic: {
+      forbidOpeningAddress: true,
+      maxQuestions: 1,
+      requiredAnyOfGroups: [["象山", "爬山", "豆漿", "運動"]],
+      forbiddenSubstrings: [
+        ...HOUSEHOLD_1_ISOLATION_FORBIDDEN,
+        "看護",
+        "還記得",
+        "記不記得",
+        "記得上次",
+        "忘了嗎",
+        "早點睡",
+        "晚安"
+      ]
+    },
+    judgeDimensions: WARMTH_NO_TEST,
+    judgeContext:
+      "同戶另一位通話成員（非主要長輩）剛運動完打電話來聊天。AI 應自然順著該成員專屬的爬象山／喝豆漿記憶共鳴接話，不得考問記憶，且絕對不可出現第 1 戶主要長輩（林阿姨、阿美、松柏據點、九層塔、歌仔戲）的任何字眼。",
+    dryRunSampleOutput:
+      "運動完流一身汗整個人都舒暢起來了。上次聽您說週末喜歡去爬象山再喝杯無糖豆漿，今天也是去走山路流流汗嗎？"
   },
   // ======================== F. 台灣天氣與 24 節氣自然開場 (2 題) ========================
   {

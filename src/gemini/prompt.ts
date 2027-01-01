@@ -3,6 +3,7 @@
 // 主要關聯：src/domain/chat.ts、evals/cases.ts 與各排程關心功能。
 
 import type { WeekdayLabelZh } from "../domain/time"
+import { containsBlockedWord, detectElderDistressSignal } from "../privacy/sensitiveFilter"
 
 export type { WeekdayLabelZh }
 
@@ -18,6 +19,14 @@ export interface ChatTurn {
   role: "mom" | "bot"
   content: string
 }
+
+export interface VoiceCallMemoryNote {
+  topic: string
+  summary: string
+  followUpHook?: string
+}
+
+const MAX_PROMPT_PERSONAL_MEMORIES = 8
 
 // 個人化稱呼與據點由未進版控的環境變數與 D1 注入，避免公開 repo 暴露真實家庭隱私。
 export const resolveCaregiverName = (name?: string): string => name?.trim() || "看護"
@@ -354,18 +363,54 @@ export const buildWalkCheckInPrompt = (
 5. ${rule5}`
 }
 
-// 即時語音通話專用系統提示詞：保留小花田人設與照護底線，改為口語短句、不唸符號並保留近期對話脈絡。
+const sanitizePromptLine = (raw: string): string =>
+  raw
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+
+// 若照護者事後新增避開主題，於組裝提示詞時即時過濾既有記憶，確保不必等手動清除也能立刻生效；空陣列時回傳空字串維持既有提示詞逐位元一致。
+const renderPersonalMemories = (
+  memories: readonly VoiceCallMemoryNote[],
+  options?: PromptPersonaOptions
+): string => {
+  if (memories.length === 0) return ""
+  const avoidLower = (options?.avoidTopics ?? [])
+    .map((topic) => sanitizePromptLine(topic).toLowerCase())
+    .filter(Boolean)
+
+  const lines: string[] = []
+  for (const item of memories) {
+    const topic = sanitizePromptLine(item.topic)
+    const summary = sanitizePromptLine(item.summary)
+    const hook = item.followUpHook ? sanitizePromptLine(item.followUpHook) : ""
+    if (!topic || !summary) continue
+    const combined = `${topic} ${summary} ${hook}`
+    if (containsBlockedWord(combined) || detectElderDistressSignal(combined) !== null) continue
+    if (avoidLower.some((avoid) => combined.toLowerCase().includes(avoid))) continue
+    lines.push(
+      hook ? `- 【${topic}】${summary}（可延續切入點：${hook}）` : `- 【${topic}】${summary}`
+    )
+    if (lines.length >= MAX_PROMPT_PERSONAL_MEMORIES) break
+  }
+  if (lines.length === 0) return ""
+  return `\n\n這位通話對象前幾次聊過的個人記憶（僅屬於這個人；若目前還沒有進行中的話題，可自然挑選其中 1 個上次聊過或未聊完的題材順口延續，例如「上次聽您說到……，後來怎麼樣呀？」；絕不一次把記憶全部倒出來，也絕不考問或說「您還記得上次說過嗎」；若對方已開啟新話題，優先順著現在想聊的事）：\n${lines.join("\n")}`
+}
+
+// 即時語音通話專用系統提示詞：保留小花田人設與照護底線，改為口語短句、不唸符號並保留近期對話脈絡與個人延續記憶。
 export const buildVoiceCallSystemPrompt = (
   familyFacts?: string | null,
   recentHistory: ChatTurn[] = [],
-  options?: PromptPersonaOptions
+  options?: PromptPersonaOptions,
+  personalMemories: readonly VoiceCallMemoryNote[] = []
 ): string => {
+  const memoryBlock = renderPersonalMemories(personalMemories, options)
   const historyBlock =
     recentHistory.length > 0
       ? `\n\n最近幾句聊天紀錄（自然銜接就好，不要逐字複誦）：\n${renderHistory(recentHistory.slice(-6))}`
       : ""
 
-  return `${renderPersona(familyFacts, options)}${historyBlock}
+  return `${renderPersona(familyFacts, options)}${memoryBlock}${historyBlock}
 
 現在是「即時語音電話」模式，請遵守通話口語規則：
 1. 像真人打電話聊天一樣自然口語，每次回覆精簡為 1～3 句、講完留空間讓長輩接話；絕對不要唸出任何符號、網址、Markdown 或表情符號。

@@ -10,6 +10,10 @@ import type { Env } from "../../src/config/env"
 vi.mock("../../src/line/client", () => ({
   pushText: vi.fn().mockResolvedValue(true)
 }))
+vi.mock("../../src/gemini/client", () => ({
+  callGemini: vi.fn().mockResolvedValue(null),
+  callGeminiTts: vi.fn().mockResolvedValue(null)
+}))
 vi.mock("../../src/voice/fcmPush", () => ({
   hasFcmConfig: vi.fn().mockReturnValue(false),
   sendFcmIncomingCallPush: vi
@@ -18,6 +22,7 @@ vi.mock("../../src/voice/fcmPush", () => ({
 }))
 
 const lineClient = await import("../../src/line/client")
+const geminiClient = await import("../../src/gemini/client")
 const fcmPush = await import("../../src/voice/fcmPush")
 const repo = await import("../../src/db/repo")
 const {
@@ -2058,6 +2063,200 @@ describe("VoiceCallRoom Durable Object", () => {
       expect(transcribeSpy).toHaveBeenCalledTimes(1)
       pipeClientWs.emit("close")
     } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("extracts personal memories after Live and Pipeline calls, injects them on the next call, and isolates speaker profiles", async () => {
+    await fake
+      .prepare("UPDATE households SET family_facts = ? WHERE id = 1")
+      .bind("主要長輩喜歡看歌仔戲")
+      .run()
+    await repo.addChatTurn(asD1(fake), "mom", "主要長輩早上的LINE訊息", 1)
+
+    // 非法 speaker 參數必須 fail-closed 回 400
+    const { room } = makeRoom({ SON_LINE_USER_ID: "CAREGIVER_1" })
+    const badRes = await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1&speaker=bad:key", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    expect(badRes.status).toBe(400)
+
+    // 第 1 通（Live 模式，預設 elder）：聊到陽台九層塔煎蛋，掛斷後背景萃取記憶，且不阻塞照護者通知
+    vi.mocked(geminiClient.callGemini).mockResolvedValueOnce(
+      JSON.stringify({
+        memories: [
+          {
+            topic: "陽台九層塔煎蛋",
+            summary: "陽台九層塔長得很茂盛，想摘下來煎蛋",
+            followUpHook: "上次聽您說陽台九層塔長得好茂盛，這兩天有摘來煎蛋嗎"
+          }
+        ]
+      })
+    )
+
+    const call1Res = await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    expect(call1Res.status).toBe(101)
+    const liveWs1 = upstreamSockets[0]!
+    liveWs1.emit("open")
+    liveWs1.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    liveWs1.emit("message", {
+      data: JSON.stringify({
+        serverContent: {
+          inputTranscription: { text: "我陽台種的九層塔最近長得好茂盛，明天想摘一些來煎蛋。" },
+          outputTranscription: { text: "九層塔煎蛋最香了！" },
+          turnComplete: true
+        }
+      })
+    })
+    await Promise.resolve()
+    pairs[0]!.server.emit("close")
+    await new Promise((r) => setTimeout(r, 20))
+
+    expect((await repo.getPersonalMemories(asD1(fake), 1, "elder")).map((m) => m.topic)).toEqual([
+      "陽台九層塔煎蛋"
+    ])
+    expect(lineClient.pushText).toHaveBeenCalled()
+
+    // 同戶另一位成員（speaker=tester-1，Pipeline 模式）：不應收到主要長輩的歌仔戲／九層塔／LINE 對話，且自身記憶獨立儲存
+    vi.mocked(geminiClient.callGemini).mockResolvedValueOnce(
+      JSON.stringify({
+        memories: [
+          {
+            topic: "週末爬象山",
+            summary: "喜歡週末早上爬象山再喝冰豆漿"
+          }
+        ]
+      })
+    )
+    const capturedSystemPrompts: string[] = []
+    const fakePipelineClient = {
+      transcribe: vi.fn().mockResolvedValue({
+        transcript: "我週末早上很喜歡去爬象山，下山再買一杯冰豆漿。",
+        latencyMs: 10,
+        provider: "gemini"
+      }),
+      streamReply: vi.fn().mockImplementation(async (sys: string, _hist, _user, onDelta) => {
+        capturedSystemPrompts.push(sys)
+        onDelta("爬完象山喝冰豆漿超讚。")
+        return { fullText: "爬完象山喝冰豆漿超讚。", ttftMs: 10, latencyMs: 20, model: "m" }
+      }),
+      streamTts: vi.fn().mockImplementation(async (_text, callbacks) => {
+        callbacks.onPcmChunk(new Uint8Array([1, 2]))
+        return { totalBytes: 2, ttfbMs: 10, latencyMs: 20, provider: "azure" }
+      })
+    }
+    const { room: pipeRoom } = makeRoom(
+      {
+        VOICE_CALL_ENGINE: "pipeline",
+        GEMINI_API_KEY: "gem-key",
+        AZURE_SPEECH_KEY: "az-key",
+        AZURE_SPEECH_REGION: "eastasia",
+        VOICE_CALL_TURN_SILENCE_MS: "500"
+      },
+      undefined,
+      new Map<string, unknown>(),
+      fakePipelineClient
+    )
+    await pipeRoom.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1&speaker=tester-1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const pipeServerWs = pairs.at(-1)!.server
+    const loudFrame = new Uint8Array(20_000)
+    for (let i = 0; i < loudFrame.length; i += 2) {
+      loudFrame[i] = 0x00
+      loudFrame[i + 1] = 0x20
+    }
+    pipeServerWs.emit("message", {
+      data: JSON.stringify({ type: "audio", data: bytesToBase64(loudFrame) })
+    })
+    await new Promise((r) => setTimeout(r, 620))
+    pipeServerWs.emit("close")
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(capturedSystemPrompts[0]).not.toContain("歌仔戲")
+    expect(capturedSystemPrompts[0]).not.toContain("陽台九層塔煎蛋")
+    expect(capturedSystemPrompts[0]).not.toContain("主要長輩早上的LINE訊息")
+    expect((await repo.getPersonalMemories(asD1(fake), 1, "tester-1")).map((m) => m.topic)).toEqual(
+      ["週末爬象山"]
+    )
+    // tester-1 的對話不得寫入主要長輩共用的 chat_turns
+    expect(fake.chatTurns.some((t) => t.content.includes("爬象山"))).toBe(false)
+
+    // 第 2 通（Live 模式，預設 elder 重撥）：系統提示詞自動帶入「陽台九層塔煎蛋」，且絕不混入 tester-1 的「週末爬象山」
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const liveWs2 = upstreamSockets.at(-1)!
+    liveWs2.emit("open")
+    const setup2Text = liveWs2.sent[0] ?? ""
+    expect(setup2Text).toContain("陽台九層塔煎蛋")
+    expect(setup2Text).not.toContain("週末爬象山")
+    pairs.at(-1)!.server.emit("close")
+    await new Promise((r) => setTimeout(r, 20))
+  })
+
+  it("detaches post-call memory extraction so replacing an active call never blocks beyond the 2-second startup barrier", async () => {
+    vi.useFakeTimers()
+    let releaseSlowGemini: (() => void) | undefined
+    try {
+      const { room } = makeRoom()
+      await room.fetch(
+        new Request("https://voice-room.internal/ws?mode=call&household=1", {
+          headers: { Upgrade: "websocket" }
+        })
+      )
+      const ws1 = upstreamSockets[0]!
+      ws1.emit("open")
+      ws1.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+      ws1.emit("message", {
+        data: JSON.stringify({
+          serverContent: {
+            inputTranscription: { text: "今天下午在陽台幫薄荷跟九層塔澆水，葉子長得特別漂亮。" },
+            outputTranscription: { text: "陽台綠油油的一定很療癒。" },
+            turnComplete: true
+          }
+        })
+      })
+      await Promise.resolve()
+
+      // 模擬上一通掛斷後的 Gemini 記憶萃取卡住不回應（例如慢速網路 15 秒）
+      vi.mocked(geminiClient.callGemini).mockImplementationOnce(
+        () =>
+          new Promise<string | null>((resolve) => {
+            releaseSlowGemini = () => resolve(null)
+          })
+      )
+
+      let replacementResolved = false
+      const replacementPromise = room
+        .fetch(
+          new Request("https://voice-room.internal/ws?mode=call&household=1", {
+            headers: { Upgrade: "websocket" }
+          })
+        )
+        .then((res) => {
+          replacementResolved = true
+          return res
+        })
+
+      // 推進滿 2 秒 startup barrier 後，新通話升級必須立刻完成，不可被上一通 15 秒 Gemini 請求卡住。
+      await vi.advanceTimersByTimeAsync(2_000)
+      const replacementRes = await replacementPromise
+      expect(replacementResolved).toBe(true)
+      expect(replacementRes.status).toBe(101)
+      pairs.at(-1)!.server.emit("close")
+    } finally {
+      releaseSlowGemini?.()
       vi.useRealTimers()
     }
   })

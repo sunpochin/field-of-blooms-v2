@@ -1114,3 +1114,314 @@ export const markPushDevicePushed = async (
     .bind(householdId, ...deviceTokens)
     .run()
 }
+
+export const DEFAULT_MEMORY_SUBJECT_KEY = "elder"
+export const MAX_PERSONAL_MEMORIES = 15
+export const MAX_PERSONAL_MEMORY_TOPIC_LENGTH = 32
+export const MAX_PERSONAL_MEMORY_SUMMARY_LENGTH = 120
+export const MAX_PERSONAL_MEMORY_HOOK_LENGTH = 80
+const MEMORY_SUBJECT_KEY_REGEX = /^[a-z0-9][a-z0-9_-]{0,31}$/
+const MAX_MEMORY_CAS_ATTEMPTS = 4
+
+export interface PersonalMemoryItem {
+  topic: string
+  summary: string
+  followUpHook?: string
+  updatedAt: string
+}
+
+const isValidHouseholdId = (householdId: number): boolean =>
+  Number.isInteger(householdId) && householdId >= 1
+
+// 嚴格白名單驗證個人記憶對象識別鍵，防止以 `:`、萬用字元或路徑字元跨戶／跨人污染 config 主鍵。
+export const normalizeMemorySubjectKey = (raw: unknown): string | null => {
+  if (typeof raw !== "string") return null
+  const normalized = raw.trim().toLowerCase()
+  return MEMORY_SUBJECT_KEY_REGEX.test(normalized) ? normalized : null
+}
+
+// 未提供或空白時退回預設長輩識別鍵 "elder"；一旦有值但格式不合法則回傳 null 讓路由 fail-closed 拒絕。
+export const resolveMemorySubjectKey = (raw: unknown): string | null => {
+  if (raw === undefined || raw === null) return DEFAULT_MEMORY_SUBJECT_KEY
+  if (typeof raw === "string" && raw.trim() === "") return DEFAULT_MEMORY_SUBJECT_KEY
+  return normalizeMemorySubjectKey(raw)
+}
+
+const personalMemoriesKeyPrefix = (householdId: number): string =>
+  `personal_memories:${householdId}:`
+
+const personalMemoriesConfigKey = (householdId: number, subjectKey: string): string =>
+  `${personalMemoriesKeyPrefix(householdId)}${subjectKey}`
+
+const personalMemoriesClearGenKey = (householdId: number, subjectKey: string): string =>
+  `personal_memories_clear_gen:${householdId}:${subjectKey}`
+
+// 單調遞增的清除世代號：防止管理員下達「清除記憶」時，上一通尚在等待 Gemini 回應的背景萃取把剛清掉的舊對話重新寫回。
+export const getPersonalMemoryClearGeneration = async (
+  db: D1Database,
+  householdId: number,
+  subjectKey = DEFAULT_MEMORY_SUBJECT_KEY
+): Promise<number> => {
+  if (!isValidHouseholdId(householdId)) return 0
+  const normalizedSubject = normalizeMemorySubjectKey(subjectKey)
+  if (!normalizedSubject) return 0
+  const raw = await getConfig(db, personalMemoriesClearGenKey(householdId, normalizedSubject))
+  if (!raw) return 0
+  const parsed = Number(raw)
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0
+}
+
+const cleanSingleLineField = (raw: string, maxChars: number): string => {
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+  if (!cleaned) return ""
+  const chars = [...cleaned]
+  return chars.length > maxChars ? chars.slice(0, maxChars).join("").trim() : cleaned
+}
+
+const normalizeMemoryTopicKey = (topic: string): string =>
+  topic.trim().toLowerCase().replace(/\s+/g, "")
+
+const parseStoredMemoryEntry = (entry: unknown): PersonalMemoryItem | null => {
+  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return null
+  const rawTopic = Reflect.get(entry, "topic")
+  const rawSummary = Reflect.get(entry, "summary")
+  const rawHook = Reflect.get(entry, "followUpHook")
+  const rawUpdatedAt = Reflect.get(entry, "updatedAt")
+  if (typeof rawTopic !== "string" || typeof rawSummary !== "string") return null
+
+  const topic = cleanSingleLineField(rawTopic, MAX_PERSONAL_MEMORY_TOPIC_LENGTH)
+  const summary = cleanSingleLineField(rawSummary, MAX_PERSONAL_MEMORY_SUMMARY_LENGTH)
+  if (!topic || !summary) return null
+
+  const followUpHook =
+    typeof rawHook === "string"
+      ? cleanSingleLineField(rawHook, MAX_PERSONAL_MEMORY_HOOK_LENGTH)
+      : ""
+  const updatedAt =
+    typeof rawUpdatedAt === "string" && rawUpdatedAt.trim()
+      ? cleanSingleLineField(rawUpdatedAt, 40)
+      : "1970-01-01T00:00:00.000Z"
+
+  return followUpHook ? { topic, summary, followUpHook, updatedAt } : { topic, summary, updatedAt }
+}
+
+const parsePersonalMemoriesRaw = (raw: string | null): PersonalMemoryItem[] => {
+  if (!raw?.trim()) return []
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const items: PersonalMemoryItem[] = []
+    for (const entry of parsed) {
+      const valid = parseStoredMemoryEntry(entry)
+      if (valid) items.push(valid)
+    }
+    return items
+  } catch {
+    return []
+  }
+}
+
+// 依正規化主題去重（新話題覆蓋舊同主題摘要）並按 updatedAt 由新到舊保留上限，避免長期累積撐爆通話提示詞。
+export const mergePersonalMemories = (
+  existing: readonly PersonalMemoryItem[],
+  incoming: readonly PersonalMemoryItem[],
+  maxItems = MAX_PERSONAL_MEMORIES
+): PersonalMemoryItem[] => {
+  const cap = Math.max(1, Math.min(MAX_PERSONAL_MEMORIES, Math.trunc(maxItems)))
+  const byTopic = new Map<string, { item: PersonalMemoryItem; order: number }>()
+  let order = 0
+
+  const upsert = (candidate: PersonalMemoryItem, isIncoming: boolean) => {
+    const valid = parseStoredMemoryEntry(candidate)
+    if (!valid) return
+    const key = normalizeMemoryTopicKey(valid.topic)
+    if (!key) return
+    const prev = byTopic.get(key)
+    if (!prev || isIncoming || valid.updatedAt >= prev.item.updatedAt) {
+      byTopic.set(key, { item: valid, order: ++order })
+    }
+  }
+
+  for (const item of existing) upsert(item, false)
+  for (const item of incoming) upsert(item, true)
+
+  return [...byTopic.values()]
+    .sort((a, b) => {
+      if (a.item.updatedAt !== b.item.updatedAt) {
+        return b.item.updatedAt.localeCompare(a.item.updatedAt)
+      }
+      return b.order - a.order
+    })
+    .slice(0, cap)
+    .map((entry) => entry.item)
+}
+
+export const getPersonalMemories = async (
+  db: D1Database,
+  householdId: number,
+  subjectKey = DEFAULT_MEMORY_SUBJECT_KEY
+): Promise<PersonalMemoryItem[]> => {
+  if (!isValidHouseholdId(householdId)) return []
+  const normalizedSubject = normalizeMemorySubjectKey(subjectKey)
+  if (!normalizedSubject) return []
+  const raw = await getConfig(db, personalMemoriesConfigKey(householdId, normalizedSubject))
+  return mergePersonalMemories([], parsePersonalMemoriesRaw(raw), MAX_PERSONAL_MEMORIES)
+}
+
+export const savePersonalMemories = async (
+  db: D1Database,
+  householdId: number,
+  subjectKey: string,
+  items: readonly PersonalMemoryItem[]
+): Promise<PersonalMemoryItem[]> => {
+  if (!isValidHouseholdId(householdId)) {
+    throw new Error(`Invalid householdId for personal memories: ${householdId}`)
+  }
+  const normalizedSubject = normalizeMemorySubjectKey(subjectKey)
+  if (!normalizedSubject) {
+    throw new Error(`Invalid subjectKey for personal memories: ${String(subjectKey)}`)
+  }
+  const key = personalMemoriesConfigKey(householdId, normalizedSubject)
+  const merged = mergePersonalMemories([], items, MAX_PERSONAL_MEMORIES)
+  if (merged.length === 0) {
+    await db.prepare("DELETE FROM config WHERE key = ?").bind(key).run()
+    return []
+  }
+  await setConfig(db, key, JSON.stringify(merged))
+  return merged
+}
+
+// 以 CAS 迴圈讀取並合併新抽取的個人記憶，並可選綁定 expectedClearGeneration 於同一條 SQL 原子比對，
+// 確保背景萃取進行中若管理員執行過「清除記憶」，舊通話萃取結果絕不會復活已清除資料。
+export const mergeAndSavePersonalMemories = async (
+  db: D1Database,
+  householdId: number,
+  subjectKey: string,
+  incoming: readonly PersonalMemoryItem[],
+  options: { expectedClearGeneration?: number } = {}
+): Promise<PersonalMemoryItem[]> => {
+  if (!isValidHouseholdId(householdId)) {
+    throw new Error(`Invalid householdId for personal memories: ${householdId}`)
+  }
+  const normalizedSubject = normalizeMemorySubjectKey(subjectKey)
+  if (!normalizedSubject) {
+    throw new Error(`Invalid subjectKey for personal memories: ${String(subjectKey)}`)
+  }
+  if (incoming.length === 0) {
+    return getPersonalMemories(db, householdId, normalizedSubject)
+  }
+
+  const key = personalMemoriesConfigKey(householdId, normalizedSubject)
+  const clearGenKey = personalMemoriesClearGenKey(householdId, normalizedSubject)
+  const expectedGen = options.expectedClearGeneration
+
+  for (let attempt = 0; attempt < MAX_MEMORY_CAS_ATTEMPTS; attempt++) {
+    if (expectedGen !== undefined) {
+      const currentGen = await getPersonalMemoryClearGeneration(db, householdId, normalizedSubject)
+      if (currentGen !== expectedGen) return []
+    }
+    const currentRaw = await getConfig(db, key)
+    const currentItems = parsePersonalMemoriesRaw(currentRaw)
+    const merged = mergePersonalMemories(currentItems, incoming, MAX_PERSONAL_MEMORIES)
+    if (merged.length === 0) return []
+    const serialized = JSON.stringify(merged)
+    const res =
+      expectedGen !== undefined
+        ? currentRaw === null
+          ? await db
+              .prepare(
+                `INSERT INTO config (key, value)
+                 SELECT ?, ?
+                 WHERE NOT EXISTS (SELECT 1 FROM config WHERE key = ?)
+                   AND COALESCE((SELECT CAST(value AS INTEGER) FROM config WHERE key = ?), 0) = ?`
+              )
+              .bind(key, serialized, key, clearGenKey, expectedGen)
+              .run()
+          : await db
+              .prepare(
+                `UPDATE config SET value = ?
+                 WHERE key = ? AND value = ?
+                   AND COALESCE((SELECT CAST(value AS INTEGER) FROM config WHERE key = ?), 0) = ?`
+              )
+              .bind(serialized, key, currentRaw, clearGenKey, expectedGen)
+              .run()
+        : currentRaw === null
+          ? await db
+              .prepare("INSERT OR IGNORE INTO config (key, value) VALUES (?, ?)")
+              .bind(key, serialized)
+              .run()
+          : await db
+              .prepare("UPDATE config SET value = ? WHERE key = ? AND value = ?")
+              .bind(serialized, key, currentRaw)
+              .run()
+    if ((res.meta?.changes ?? 0) > 0) return merged
+  }
+
+  if (expectedGen !== undefined) {
+    const finalGen = await getPersonalMemoryClearGeneration(db, householdId, normalizedSubject)
+    if (finalGen !== expectedGen) return []
+  }
+  const fallbackExisting = await getPersonalMemories(db, householdId, normalizedSubject)
+  return savePersonalMemories(
+    db,
+    householdId,
+    normalizedSubject,
+    mergePersonalMemories(fallbackExisting, incoming, MAX_PERSONAL_MEMORIES)
+  )
+}
+
+export const clearPersonalMemories = async (
+  db: D1Database,
+  householdId: number,
+  subjectKey = DEFAULT_MEMORY_SUBJECT_KEY
+): Promise<boolean> => {
+  if (!isValidHouseholdId(householdId)) {
+    throw new Error(`Invalid householdId for personal memories: ${householdId}`)
+  }
+  const normalizedSubject = normalizeMemorySubjectKey(subjectKey)
+  if (!normalizedSubject) {
+    throw new Error(`Invalid subjectKey for personal memories: ${String(subjectKey)}`)
+  }
+  const clearGenKey = personalMemoriesClearGenKey(householdId, normalizedSubject)
+  const memKey = personalMemoriesConfigKey(householdId, normalizedSubject)
+  // 同一交易內遞增清除世代號並刪除記憶列：即使當下尚無已落盤記憶（首通仍在背景萃取中），也能使飛行中的舊萃取失效。
+  const results = await db.batch([
+    db
+      .prepare(
+        `INSERT INTO config (key, value) VALUES (?, '1')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(CAST(config.value AS INTEGER), 0) + 1 AS TEXT)`
+      )
+      .bind(clearGenKey),
+    db.prepare("DELETE FROM config WHERE key = ?").bind(memKey)
+  ])
+  return (results[1]?.meta?.changes ?? 0) > 0
+}
+
+// 用 B-tree 範圍 `[personal_memories:<id>:, personal_memories:<id>;)` 取代 LIKE，
+// 因 `;` (ASCII 59) 緊接在 `:` (ASCII 58) 之後且大於數字 `0`-`9`，絕不誤撈 household 10+ 或受 `_` 萬用字元干擾。
+export const listPersonalMemorySubjects = async (
+  db: D1Database,
+  householdId: number
+): Promise<string[]> => {
+  if (!isValidHouseholdId(householdId)) return []
+  const prefix = personalMemoriesKeyPrefix(householdId)
+  const upperExclusive = `personal_memories:${householdId};`
+  const rows =
+    (
+      await db
+        .prepare("SELECT key FROM config WHERE key >= ? AND key < ? ORDER BY key ASC")
+        .bind(prefix, upperExclusive)
+        .all<{ key: string }>()
+    ).results ?? []
+
+  const subjects: string[] = []
+  for (const row of rows) {
+    if (!row.key.startsWith(prefix)) continue
+    const subject = normalizeMemorySubjectKey(row.key.slice(prefix.length))
+    if (subject) subjects.push(subject)
+  }
+  return subjects
+}

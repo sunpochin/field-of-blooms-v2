@@ -60,6 +60,21 @@ const extractVoiceToken = (c: Context<{ Bindings: Env }>): string | undefined =>
   return c.req.query("token")
 }
 
+// 解析並驗證選填的通話個人記憶識別鍵（支援 speaker 或 profile；兩者同時帶但衝突或格式不合法時一律回 null 讓路由 fail-closed）。
+const resolveQuerySubjectKey = (c: Context<{ Bindings: Env }>): string | null => {
+  const rawSpeaker = c.req.query("speaker")
+  const rawProfile = c.req.query("profile")
+  const hasSpeaker = rawSpeaker !== undefined && rawSpeaker.trim() !== ""
+  const hasProfile = rawProfile !== undefined && rawProfile.trim() !== ""
+  if (hasSpeaker && hasProfile) {
+    const normSpeaker = repo.normalizeMemorySubjectKey(rawSpeaker)
+    const normProfile = repo.normalizeMemorySubjectKey(rawProfile)
+    if (!normSpeaker || !normProfile || normSpeaker !== normProfile) return null
+    return normSpeaker
+  }
+  return repo.resolveMemorySubjectKey(hasSpeaker ? rawSpeaker : rawProfile)
+}
+
 const parsePlatform = (raw: unknown): repo.PushDevicePlatform | null => {
   if (raw === undefined || raw === null || raw === "") return "android_fcm"
   if (raw === "android_fcm" || raw === "ios_apns") return raw
@@ -110,6 +125,10 @@ voiceCallRoute.get("/call", async (c) => {
   if (!c.env.VOICE_CALL_TOKEN?.trim()) {
     return c.text("Voice call is not configured (missing VOICE_CALL_TOKEN)", 503)
   }
+  const subjectKey = resolveQuerySubjectKey(c)
+  if (!subjectKey) {
+    return c.text("Invalid speaker profile key", 400)
+  }
   // iPadOS「加入主畫面」重開 PWA 時會以固定 start_url (/call) 啟動且不帶 ?token=。
   // HTML 外殼只讀 URL 或 localStorage 的密碼，因此此路由只驗證 query token（不接受 Bearer header 以免產生無法連線的頁面）。
   const rawToken = c.req.query("token")
@@ -142,6 +161,10 @@ voiceCallRoute.get("/call/ws", async (c) => {
   if (!valid) {
     return c.text("Unauthorized voice call token", 401)
   }
+  const subjectKey = resolveQuerySubjectKey(c)
+  if (!subjectKey) {
+    return c.text("Invalid speaker profile key", 400)
+  }
 
   const mode = c.req.query("mode") === "call" ? "call" : "standby"
   const callId = c.req.query("callId") ?? ""
@@ -152,6 +175,9 @@ voiceCallRoute.get("/call/ws", async (c) => {
   targetUrl.searchParams.set("mode", mode)
   targetUrl.searchParams.set("household", String(householdId))
   if (callId) targetUrl.searchParams.set("callId", callId)
+  if (subjectKey !== repo.DEFAULT_MEMORY_SUBJECT_KEY) {
+    targetUrl.searchParams.set("speaker", subjectKey)
+  }
 
   return stub.fetch(new Request(targetUrl.toString(), c.req.raw))
 })
