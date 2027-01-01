@@ -59,7 +59,8 @@ Cron ─> 排程 dispatcher ─> Cloudflare Queue ─> 據點提醒／日間關�
 - [`src/gemini/`](../src/gemini/)：Gemini API client、提示詞、型別與敏感內容防護邊界。
 - [`src/openai/`](../src/openai/)：OpenAI client；僅保留供 `evals/` 跨模型評測使用（線上回覆已統一走 Gemini）。
 - [`src/line/`](../src/line/)：LINE signature、事件解析、訊息發送與 Rich Menu。
-- [`src/voice/`](../src/voice/)：語音轉發、TTS 與即時語音通話 Durable Object（`VoiceCallRoom`、`liveProtocol`）。
+- [`src/voice/`](../src/voice/)：語音轉發、TTS（含 `wavFromPcm(sampleRate)` 與分段 `bytesToBase64`）與即時語音通話 Durable Object（`VoiceCallRoom`、`liveProtocol`，以及預設維持 `live` 的雙模非 Live 串流管線 `pipelineProtocol`、`pipelineProviders`、`pipelineSession`）。
+- [`scripts/bench-voice-pipeline.ts`](../scripts/bench-voice-pipeline.ts)：Phase 0 低延遲非 Live 語音管線基準測試（支援離線 `--dry-run` 與實機 STT/LLM/TTS 延遲測量）。
 - [`src/routes/voiceCall.ts`](../src/routes/voiceCall.ts) 與 [`src/routes/voiceCallPage.ts`](../src/routes/voiceCallPage.ts)：客廳平板響鈴 PWA 頁面與 WebSocket 升級路由。
 - [`src/privacy/`](../src/privacy/)：敏感詞過濾與安全 log；任何 log／PII 修改都要連同測試檢查。
 - [`src/ops/alert.ts`](../src/ops/alert.ts)：營運告警；入口或排程錯誤處理修改時一併確認告警是否仍會送達。

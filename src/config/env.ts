@@ -43,6 +43,24 @@ export interface Env {
   VOICE_CALL_MAX_DURATION_MS?: string
   // 連續無人說話自動掛斷毫秒數（預設 150000 = 2 分 30 秒，僅依真實語音活動重置）
   VOICE_CALL_SILENCE_TIMEOUT_MS?: string
+  // 語音通話引擎切換："live"（預設，Gemini Multimodal Live）或 "pipeline"（低延遲串流 STT → LLM → TTS）。
+  // 在 Phase 0 台國語盲測、TTS 音色核准與實測 P50/P95 延遲達標前，預設必須維持 "live"。
+  VOICE_CALL_ENGINE?: string
+  // 非 Live 串流語音管線參數（全數選填；未指定時依可用金鑰自動選擇供應商與安全預設值）
+  PIPELINE_LLM_MODEL?: string
+  PIPELINE_STT_PROVIDER?: string
+  PIPELINE_STT_MODEL?: string
+  PIPELINE_STT_LANGUAGE?: string
+  PIPELINE_TTS_PROVIDER?: string
+  PIPELINE_TTS_VOICE?: string
+  PIPELINE_TTS_MODEL?: string
+  PIPELINE_ACK_TONE_ENABLED?: string
+  // 非 Live 串流語音管線外部供應商憑證（皆為 secret；啟用 pipeline 模式時缺對應金鑰一律 fail-closed）
+  DEEPGRAM_API_KEY?: string
+  AZURE_SPEECH_KEY?: string
+  AZURE_SPEECH_REGION?: string
+  ELEVENLABS_API_KEY?: string
+  ELEVENLABS_VOICE_ID?: string
 
   // Android FCM HTTP v1 高優先來電推播憑證（皆為 secret，未齊備時安全跳過推播）
   FCM_PROJECT_ID?: string

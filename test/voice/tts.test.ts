@@ -9,7 +9,8 @@ vi.mock("../../src/gemini/client", () => ({
   callGeminiTts: vi.fn()
 }))
 
-const { stripForSpeech, wavFromPcm, synthesizeToR2 } = await import("../../src/voice/tts")
+const { stripForSpeech, wavFromPcm, bytesToBase64, base64ToBytes, synthesizeToR2 } =
+  await import("../../src/voice/tts")
 const gemini = await import("../../src/gemini/client")
 
 describe("stripForSpeech — 唸出來會怪的東西要先拿掉", () => {
@@ -64,6 +65,28 @@ describe("wavFromPcm", () => {
     const view = new DataView(wav.buffer)
     expect(view.getUint32(24, true)).toBe(24000) // sample rate
     expect(view.getUint32(40, true)).toBe(48000) // data size
+  })
+
+  it("supports custom sampleRate (e.g. 16000Hz for STT) and rejects invalid sampleRate", () => {
+    const pcm = new Uint8Array(3200)
+    const wav = wavFromPcm(pcm, 16000)
+    const view = new DataView(wav.buffer)
+    expect(view.getUint32(24, true)).toBe(16000)
+    expect(view.getUint32(28, true)).toBe(32000)
+    expect(() => wavFromPcm(pcm, 0)).toThrow(RangeError)
+    expect(() => wavFromPcm(pcm, 16000.5)).toThrow(RangeError)
+  })
+})
+
+describe("bytesToBase64 — 分段編碼避免大型音訊爆堆疊", () => {
+  it("encodes empty, small, and >128KB buffers without stack overflow and round-trips", () => {
+    expect(bytesToBase64(new Uint8Array(0))).toBe("")
+
+    const large = new Uint8Array(150_000)
+    for (let i = 0; i < large.length; i++) large[i] = i % 251
+    const encoded = bytesToBase64(large)
+    const decoded = base64ToBytes(encoded)
+    expect(decoded).toEqual(large)
   })
 })
 

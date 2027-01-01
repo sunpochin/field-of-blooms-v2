@@ -1,0 +1,142 @@
+// 檔案用途：測試非 Live 串流語音管線的純函式（引擎切換、供應商驗證、子句切分、SSE 解析、奇數位元組 PCM16 對齊、應答音與 XML 轉義）。
+// 所在層：test/voice；離線純單元測試，無外部網路依賴。
+// 主要關聯：src/voice/pipelineProtocol.ts。
+
+import { describe, expect, it } from "vitest"
+import {
+  buildAzureSsml,
+  computePcm16Rms,
+  concatBytes,
+  createEvenBytePcmChunker,
+  escapeXmlText,
+  extractDeepgramTranscript,
+  generateAckTonePcm24k,
+  hasRequiredPipelineConfig,
+  parseGeminiSseChunk,
+  percentileMs,
+  resolvePipelineConfig,
+  resolveVoiceCallEngine,
+  splitTextIntoClauses
+} from "../../src/voice/pipelineProtocol"
+
+describe("resolveVoiceCallEngine", () => {
+  it("defaults safely to live for undefined, blank, live, or unknown values", () => {
+    expect(resolveVoiceCallEngine(undefined)).toBe("live")
+    expect(resolveVoiceCallEngine("")).toBe("live")
+    expect(resolveVoiceCallEngine("live")).toBe("live")
+    expect(resolveVoiceCallEngine("unknown")).toBe("live")
+  })
+
+  it("enables pipeline only when explicitly configured", () => {
+    expect(resolveVoiceCallEngine("pipeline")).toBe("pipeline")
+    expect(resolveVoiceCallEngine("  PIPELINE  ")).toBe("pipeline")
+  })
+})
+
+describe("resolvePipelineConfig & hasRequiredPipelineConfig", () => {
+  it("auto-selects deepgram + azure when their keys exist", () => {
+    const env = {
+      GEMINI_API_KEY: "gem",
+      DEEPGRAM_API_KEY: "dg",
+      AZURE_SPEECH_KEY: "az",
+      AZURE_SPEECH_REGION: "eastasia"
+    }
+    const cfg = resolvePipelineConfig(env)
+    expect(cfg.sttProvider).toBe("deepgram")
+    expect(cfg.sttModel).toBe("nova-3")
+    expect(cfg.sttLanguage).toBe("zh-TW")
+    expect(cfg.ttsProvider).toBe("azure")
+    expect(cfg.ttsVoice).toBe("zh-TW-HsiaoChenNeural")
+    expect(cfg.ackToneEnabled).toBe(true)
+    expect(hasRequiredPipelineConfig(env, cfg)).toEqual({ ok: true })
+  })
+
+  it("falls back to gemini STT and elevenlabs TTS when deepgram/azure are absent and reports missing keys", () => {
+    const env = { PIPELINE_ACK_TONE_ENABLED: "false" }
+    const cfg = resolvePipelineConfig(env)
+    expect(cfg.sttProvider).toBe("gemini")
+    expect(cfg.ttsProvider).toBe("elevenlabs")
+    expect(cfg.ackToneEnabled).toBe(false)
+    expect(hasRequiredPipelineConfig(env, cfg)).toEqual({
+      ok: false,
+      missing: ["GEMINI_API_KEY", "ELEVENLABS_API_KEY", "ELEVENLABS_VOICE_ID"]
+    })
+  })
+})
+
+describe("splitTextIntoClauses", () => {
+  it("flushes hard sentence endings immediately and requires >=10 chars for soft commas", () => {
+    const first = splitTextIntoClauses("對，今天天氣很舒服喔，我們去", false)
+    expect(first.clauses).toEqual(["對，今天天氣很舒服喔，"])
+    expect(first.rest).toBe("我們去")
+
+    const second = splitTextIntoClauses("好啊！接下來呢", false)
+    expect(second.clauses).toEqual(["好啊！"])
+    expect(second.rest).toBe("接下來呢")
+
+    const flushed = splitTextIntoClauses("慢慢說", true)
+    expect(flushed.clauses).toEqual(["慢慢說"])
+    expect(flushed.rest).toBe("")
+  })
+})
+
+describe("parseGeminiSseChunk", () => {
+  it("handles split chunks, CRLF, [DONE], malformed lines, and skips thought parts", () => {
+    const part1 =
+      'data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"secret"},{"text":"早安"}]}}]}\r\n' +
+      'data: {"candidates":[{"content":{"parts":[{"text":"您"}]}}'
+    const r1 = parseGeminiSseChunk(part1, false)
+    expect(r1.texts).toEqual(["早安"])
+    expect(r1.rest).toContain('{"text":"您"}')
+
+    const r2 = parseGeminiSseChunk(r1.rest + "]}\r\ndata: not-json\r\ndata: [DONE]\r\n", true)
+    expect(r2.texts).toEqual(["您"])
+    expect(r2.rest).toBe("")
+  })
+})
+
+describe("PCM helpers", () => {
+  it("keeps odd-byte streaming HTTP chunks aligned to even PCM16 sample boundaries", () => {
+    const chunker = createEvenBytePcmChunker()
+    const a = chunker.push(new Uint8Array([1, 2, 3]))
+    const b = chunker.push(new Uint8Array([4, 5]))
+    const c = chunker.push(new Uint8Array([6, 7]))
+    expect([...a]).toEqual([1, 2])
+    expect([...b]).toEqual([3, 4])
+    expect([...c]).toEqual([5, 6])
+    expect(chunker.flush()).toEqual({ droppedTrailingByte: true })
+  })
+
+  it("concatenates bytes, computes PCM16 RMS, and generates soft even-byte ack tone", () => {
+    expect([...concatBytes([new Uint8Array([1, 2]), new Uint8Array([3])])]).toEqual([1, 2, 3])
+    expect(computePcm16Rms(new Uint8Array(0))).toBe(0)
+    const ack = generateAckTonePcm24k(100)
+    expect(ack.length % 2).toBe(0)
+    expect(computePcm16Rms(ack)).toBeGreaterThan(100)
+  })
+})
+
+describe("SSML, Deepgram extraction, and percentiles", () => {
+  it("escapes XML special characters in Azure SSML", () => {
+    expect(escapeXmlText(`<a & "b" 'c'>`)).toBe("&lt;a &amp; &quot;b&quot; &apos;c&apos;&gt;")
+    const ssml = buildAzureSsml("午安 & 慢慢喝水", "zh-TW-HsiaoChenNeural")
+    expect(ssml).toContain('name="zh-TW-HsiaoChenNeural"')
+    expect(ssml).toContain("午安 &amp; 慢慢喝水")
+  })
+
+  it("extracts Deepgram transcripts safely without assertions", () => {
+    expect(extractDeepgramTranscript(null)).toBe("")
+    expect(
+      extractDeepgramTranscript({
+        results: { channels: [{ alternatives: [{ transcript: "  今天想去散步  " }] }] }
+      })
+    ).toBe("今天想去散步")
+  })
+
+  it("computes p50 and p95 latencies", () => {
+    expect(percentileMs([], 50)).toBe(0)
+    const samples = [100, 500, 200, 400, 300]
+    expect(percentileMs(samples, 50)).toBe(300)
+    expect(percentileMs(samples, 95)).toBe(500)
+  })
+})

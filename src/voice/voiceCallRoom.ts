@@ -26,6 +26,13 @@ import {
   DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS,
   parseGeminiLiveServerMessage
 } from "./liveProtocol"
+import {
+  hasRequiredPipelineConfig,
+  resolvePipelineConfig,
+  resolveVoiceCallEngine
+} from "./pipelineProtocol"
+import { createPipelineProviderClient, type PipelineProviderClient } from "./pipelineProviders"
+import { PipelineCallSession, type PipelineCallEndedSummary } from "./pipelineSession"
 
 const DEFAULT_TTS_VOICE = "Leda"
 // 限制單次連續握手最多重試 3 次，且單通累計上限 10 次，避免上游接受 setupComplete 後反覆閃斷造成無限重連迴圈。
@@ -70,6 +77,7 @@ export interface VoiceCallRoomDeps {
   createWebSocketPair?: () => { client: WebSocket; server: WebSocket }
   createWebSocketResponse?: (client: WebSocket) => Response
   now?: () => number
+  pipelineClient?: PipelineProviderClient
 }
 
 interface PendingRing {
@@ -274,6 +282,7 @@ export class VoiceCallRoom implements DurableObject {
   private readonly createWebSocketPair: () => { client: WebSocket; server: WebSocket }
   private readonly createWebSocketResponse: (client: WebSocket) => Response
   private readonly now: () => number
+  private readonly pipelineClientOverride?: PipelineProviderClient
 
   private pendingRing: PendingRing | null = null
   private pendingRingVersion = 0
@@ -282,6 +291,9 @@ export class VoiceCallRoom implements DurableObject {
   private pendingMailboxVoice: PendingMailboxVoice | null = null
   private pendingMailboxVersion = 0
   private activeSession: ActiveCallSession | null = null
+  private activePipelineSession: PipelineCallSession | null = null
+  // 僅追蹤上一通管線的 D1 落盤 barrier（排除緊急推播），讓 /internal/status 立刻解除通話中仍能維持重連歷史順序。
+  private lastPipelinePersistBarrier: Promise<void> | null = null
   // 單調遞增世代編號：確保連點或併發 /ws?mode=call 在 await D1 期間能立刻作廢舊連線，絕不同時開兩條 Gemini WS。
   private activeCallGeneration = 0
 
@@ -301,6 +313,7 @@ export class VoiceCallRoom implements DurableObject {
       deps.createWebSocketResponse ??
       ((client) => new Response(null, { status: 101, webSocket: client }))
     this.now = deps.now ?? (() => Date.now())
+    this.pipelineClientOverride = deps.pipelineClient
 
     // 讓待機心跳 ping/pong 在 Cloudflare 邊緣直接自動回覆，不喚醒休眠中的 Durable Object。
     if (typeof WebSocketRequestResponsePair !== "undefined") {
@@ -651,13 +664,13 @@ export class VoiceCallRoom implements DurableObject {
 
     if (request.method === "GET" && url.pathname === "/internal/status") {
       const standbyCount = this.ctx.getWebSockets("standby").length
-      const inCall = Boolean(this.activeSession)
+      const inCall = Boolean(this.activeSession || this.activePipelineSession)
       const lastHeartbeatAt = await this.loadLastHeartbeatAt()
       const status: VoiceCallRoomStatus = {
         standbyCount,
         online: standbyCount > 0 || inCall,
         inCall,
-        activeCallId: this.activeSession?.callId ?? null,
+        activeCallId: this.activeSession?.callId ?? this.activePipelineSession?.callId ?? null,
         lastHeartbeatAt
       }
       return jsonResponse(status)
@@ -713,7 +726,27 @@ export class VoiceCallRoom implements DurableObject {
         return this.createWebSocketResponse(client)
       }
 
-      if (!this.env.GEMINI_API_KEY) {
+      // 預設維持 "live"；僅在 VOICE_CALL_ENGINE="pipeline" 時改走低延遲串流 STT → LLM → TTS。
+      const engine = resolveVoiceCallEngine(this.env.VOICE_CALL_ENGINE)
+      const pipelineConfig = engine === "pipeline" ? resolvePipelineConfig(this.env) : null
+      if (engine === "pipeline" && pipelineConfig && !this.pipelineClientOverride) {
+        const check = hasRequiredPipelineConfig(this.env, pipelineConfig)
+        if (!check.ok) {
+          safeLog({
+            type: "voice_call_missing_pipeline_config",
+            detail: `household=${householdId},missing=${check.missing.join("|")}`
+          })
+          await sendOpsAlert(
+            `語音通話管線無法啟動：缺少 ${check.missing.join(", ")}`,
+            this.env,
+            householdId
+          )
+          return jsonResponse(
+            { error: "Voice pipeline provider keys are not configured", missing: check.missing },
+            503
+          )
+        }
+      } else if (engine === "live" && !this.env.GEMINI_API_KEY) {
         safeLog({ type: "voice_call_missing_gemini_key", detail: String(householdId) })
         await sendOpsAlert("語音通話無法啟動：未設定 GEMINI_API_KEY", this.env, householdId)
         return jsonResponse({ error: "GEMINI_API_KEY is not configured" }, 503)
@@ -723,6 +756,9 @@ export class VoiceCallRoom implements DurableObject {
       const generation = ++this.activeCallGeneration
       if (this.activeSession) {
         await this.endCall(this.activeSession, "replaced_by_new_call")
+      }
+      if (this.activePipelineSession) {
+        await this.activePipelineSession.end("replaced_by_new_call")
       }
 
       const freshRing = await this.loadFreshPendingRing()
@@ -747,7 +783,18 @@ export class VoiceCallRoom implements DurableObject {
         return this.createWebSocketResponse(client)
       }
       this.broadcastStandby({ type: "call_answered", callId })
-      await this.startLiveCallBridge(server, householdId, callId, greetingPrompt, generation)
+      if (engine === "pipeline" && pipelineConfig) {
+        await this.startPipelineCallBridge(
+          server,
+          householdId,
+          callId,
+          greetingPrompt,
+          generation,
+          pipelineConfig
+        )
+      } else {
+        await this.startLiveCallBridge(server, householdId, callId, greetingPrompt, generation)
+      }
       return this.createWebSocketResponse(client)
     }
 
@@ -1357,6 +1404,163 @@ export class VoiceCallRoom implements DurableObject {
     }
   }
 
+  private async startPipelineCallBridge(
+    clientWs: WebSocket,
+    householdId: number,
+    callId: string,
+    greetingPrompt: string,
+    generation: number,
+    pipelineConfig: ReturnType<typeof resolvePipelineConfig>
+  ): Promise<void> {
+    let clientClosedEarly = false
+    clientWs.addEventListener("close", () => {
+      clientClosedEarly = true
+    })
+
+    let systemInstruction: string
+    let history: ChatTurn[]
+    try {
+      // 若前一通正在背景完成 D1 落盤，先在有限期限內等待其寫完，避免重連漏看上一句回覆或寫入順序顛倒。
+      const barrier = this.lastPipelinePersistBarrier
+      if (barrier) {
+        let timer: ReturnType<typeof setTimeout> | null = null
+        await Promise.race([
+          barrier,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 3_000)
+          })
+        ])
+        if (timer !== null) clearTimeout(timer)
+        if (clientClosedEarly || generation !== this.activeCallGeneration) {
+          safeCloseWs(clientWs, 1000, "superseded_by_new_call")
+          return
+        }
+      }
+      const [personaOptions, familyFacts, recentRows] = await Promise.all([
+        loadHouseholdPersonaOptions(this.env, this.env.DB, householdId),
+        repo.getHouseholdFamilyFacts(this.env.DB, householdId),
+        repo.getRecentChatTurns(this.env.DB, householdId)
+      ])
+      if (clientClosedEarly || generation !== this.activeCallGeneration) {
+        safeCloseWs(clientWs, 1000, "superseded_by_new_call")
+        return
+      }
+      history = recentRows.map((r) => ({ role: r.role, content: r.content }))
+      systemInstruction = buildVoiceCallSystemPrompt(familyFacts, history, personaOptions)
+    } catch {
+      safeLog({ type: "voice_call_pipeline_init_failed" })
+      safeSendJson(clientWs, { type: "call_ended", reason: "init_failed" })
+      safeCloseWs(clientWs, 1011, "init_failed")
+      await sendOpsAlert(
+        "語音通話管線初始化失敗（讀取家庭資料失敗），請檢查資料庫狀態",
+        this.env,
+        householdId
+      )
+      return
+    }
+
+    const maxDurationMs = parsePositiveInt(
+      this.env.VOICE_CALL_MAX_DURATION_MS,
+      DEFAULT_VOICE_CALL_MAX_DURATION_MS
+    )
+    const providers =
+      this.pipelineClientOverride ?? createPipelineProviderClient(this.env, pipelineConfig)
+
+    let session: PipelineCallSession | undefined
+    const alertedStages = new Set<"stt" | "llm" | "tts">()
+    session = new PipelineCallSession({
+      callId,
+      householdId,
+      clientWs,
+      systemInstruction,
+      initialHistory: history,
+      greetingPrompt,
+      config: pipelineConfig,
+      providers,
+      maxDurationMs,
+      idleTimeoutMs: DEFAULT_VOICE_CALL_IDLE_TIMEOUT_MS,
+      now: this.now,
+      persistTurn: async (role, content) => {
+        await repo.addChatTurn(this.env.DB, role, content, householdId)
+      },
+      onDistressSignal: (signal) => this.pushDistressAlert(householdId, signal),
+      onCleanupStart: () => {
+        const persistWait = session ? session.waitForPersistence() : Promise.resolve()
+        const prev = this.lastPipelinePersistBarrier
+        const combined = prev
+          ? Promise.allSettled([prev, persistWait]).then(() => undefined)
+          : persistWait
+        const tracked = combined.finally(() => {
+          if (this.lastPipelinePersistBarrier === tracked) {
+            this.lastPipelinePersistBarrier = null
+          }
+        })
+        this.lastPipelinePersistBarrier = tracked
+        if (this.activePipelineSession === session) this.activePipelineSession = null
+      },
+      onFailure: (stage) => {
+        if (alertedStages.has(stage)) return
+        alertedStages.add(stage)
+        void sendOpsAlert(
+          `語音通話管線 ${stage.toUpperCase()} 失敗（callId=${callId}），請檢查供應商金鑰或額度`,
+          this.env,
+          householdId
+        )
+      },
+      onCallEnded: async (summary) => {
+        if (this.activePipelineSession === session) this.activePipelineSession = null
+        await this.finalizePipelineCall(summary)
+      }
+    })
+    this.activePipelineSession = session
+    session.start()
+  }
+
+  private async pushDistressAlert(householdId: number, signal: string): Promise<boolean> {
+    const targets = await getCaregiverLineTargetIds(this.env.DB, this.env, householdId)
+    const results = await Promise.all(
+      targets.map((id) =>
+        linePush(
+          id,
+          `⚠️ 小花田在即時語音通話中聽到長輩提到「${signal}」，請立刻打電話或請人關心長輩狀況！`,
+          this.env.LINE_CHANNEL_ACCESS_TOKEN
+        )
+      )
+    )
+    return results.some(Boolean)
+  }
+
+  private async finalizePipelineCall(summary: PipelineCallEndedSummary): Promise<void> {
+    try {
+      await repo.recordVoiceCallStats(
+        this.env.DB,
+        summary.householdId,
+        todayDateStr(new Date(summary.startedAt)),
+        {
+          answeredCalls: 1,
+          durationSec: summary.durationSec,
+          turns: summary.turnCount
+        }
+      )
+    } catch {
+      safeLog({ type: "voice_call_stat_persist_failed", detail: String(summary.householdId) })
+    }
+
+    if (
+      summary.reason === "replaced_by_new_call" &&
+      summary.durationSec === 0 &&
+      summary.turnCount === 0
+    ) {
+      return
+    }
+
+    await this.notifyCaregivers(
+      summary.householdId,
+      formatCallEndedCaregiverMessage(summary.durationSec, summary.turnCount, summary.reason),
+      "voice_call_summary_push_failed"
+    )
+  }
+
   private async checkAndAlertDistress(session: ActiveCallSession): Promise<void> {
     if (session.distressAlerted || session.distressAlertPromise) return
     const userText = session.userTranscriptBuf.trim()
@@ -1368,17 +1572,9 @@ export class VoiceCallRoom implements DurableObject {
     const task = (async () => {
       safeLog({ type: "voice_call_distress_detected", detail: signal })
       try {
-        const targets = await getCaregiverLineTargetIds(this.env.DB, this.env, session.householdId)
-        const results = await Promise.all(
-          targets.map((id) =>
-            linePush(
-              id,
-              `⚠️ 小花田在即時語音通話中聽到長輩提到「${signal}」，請立刻打電話或請人關心長輩狀況！`,
-              this.env.LINE_CHANNEL_ACCESS_TOKEN
-            )
-          )
-        )
-        if (results.some(Boolean)) session.distressAlerted = true
+        if (await this.pushDistressAlert(session.householdId, signal)) {
+          session.distressAlerted = true
+        }
       } catch {
         safeLog({ type: "voice_call_distress_alert_failed" })
       } finally {

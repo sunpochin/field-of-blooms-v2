@@ -1,3 +1,7 @@
+# 檔案用途：提供本機開發與評測環境變數範本（僅保留空值，實機 .dev.vars 已列入 .gitignore）。
+# 所在層：repository root；供本機 wrangler dev、evals 與 Phase 0 benchmark 複製填入憑證。
+# 主要關聯：src/config/env.ts、wrangler.toml.example、scripts/bench-voice-pipeline.ts 與 README.md。
+
 # LINE Messaging API（小花田媽媽端＋兒子端共用一個新 OA，不與其他 bot 共用）
 LINE_CHANNEL_SECRET=
 LINE_CHANNEL_ACCESS_TOKEN=
@@ -23,6 +27,22 @@ OPENAI_TEXT_MODEL=
 
 # R2 公開讀取網址，供 LINE 播放語音檔。
 VOICE_PUBLIC_BASE_URL=
+
+# 低延遲非 Live 串流語音管線（選填；VOICE_CALL_ENGINE 預設維持 "live"，Phase 0 基準測試與 pipeline 模式使用）
+VOICE_CALL_ENGINE=live
+PIPELINE_LLM_MODEL=
+PIPELINE_STT_PROVIDER=
+PIPELINE_STT_MODEL=
+PIPELINE_STT_LANGUAGE=
+PIPELINE_TTS_PROVIDER=
+PIPELINE_TTS_VOICE=
+PIPELINE_TTS_MODEL=
+PIPELINE_ACK_TONE_ENABLED=
+DEEPGRAM_API_KEY=
+AZURE_SPEECH_KEY=
+AZURE_SPEECH_REGION=
+ELEVENLABS_API_KEY=
+ELEVENLABS_VOICE_ID=
 
 # 個人化稱呼與據點名稱（未設定時預設為「看護」「社區據點」「退休長輩」）
 CAREGIVER_NAME=
