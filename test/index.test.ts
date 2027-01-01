@@ -267,6 +267,26 @@ describe("runScheduled — 每 10 分鐘一次的 dispatcher 只負責 Queue fan
       { action: "sendDailyVoiceCall", householdId: 1, slotKey: "2026-07-06T20:10" }
     ])
   })
+
+  it("prefers one-time booking over daily voice call for the same household at 20:10", async () => {
+    fake.addHousehold({ id: 1 }) // enableDailyVoiceCall = true
+    fake.addHousehold({
+      id: 4,
+      settings_json: JSON.stringify({ enableDailyVoiceCall: true })
+    })
+    const db = asD1(fake)
+    await repo.setOneTimeVoiceCallSchedule(db, 1, {
+      slotKey: "2026-07-06T20:10",
+      reason: "專屬主題來電"
+    })
+
+    vi.setSystemTime(new Date("2026-07-06T12:10:00Z")) // 台北 20:10
+    await runScheduled(env)
+    expect(queue.sent).toEqual([
+      { action: "sendOneTimeVoiceCall", householdId: 1, slotKey: "2026-07-06T20:10" },
+      { action: "sendDailyVoiceCall", householdId: 4, slotKey: "2026-07-06T20:10" }
+    ])
+  })
 })
 
 describe("queue consumer", () => {

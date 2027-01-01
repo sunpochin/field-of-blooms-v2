@@ -93,12 +93,17 @@ export const runScheduled = async (env: Env, scheduledDate: Date = new Date()): 
     return cachedActiveHouseholds
   }
 
+  // 記錄本輪已派送一次性預約來電的家庭，避免 20:10 同戶重複派送每日固定來電而互相覆寫 pendingRing。
+  const oneTimeVoiceCallHouseholdIds = new Set<number>()
   // 在任何既有 early return 之前先檢查到期的一次性預約來電，避免被非整點／晨間／晚間來電分支吃掉。
   if (minute % 10 === 0) {
     const dueCalls = await listDueOneTimeVoiceCalls(env.DB, slotKey)
     if (dueCalls.length > 0) {
       const activeIds = new Set((await loadActiveHouseholds()).map((h) => h.householdId))
       const runnableCalls = dueCalls.filter((call) => activeIds.has(call.householdId))
+      for (const call of runnableCalls) {
+        oneTimeVoiceCallHouseholdIds.add(call.householdId)
+      }
       await enqueueTasks(
         env,
         runnableCalls.map((call) => ({
@@ -128,7 +133,10 @@ export const runScheduled = async (env: Env, scheduledDate: Date = new Date()): 
 
   if (isDailyVoiceCallSlot) {
     const callIds = activeHouseholds
-      .filter(({ settings }) => settings.enableDailyVoiceCall)
+      .filter(
+        ({ householdId, settings }) =>
+          settings.enableDailyVoiceCall && !oneTimeVoiceCallHouseholdIds.has(householdId)
+      )
       .map((h) => h.householdId)
     await enqueueHouseholdTasks(env, "sendDailyVoiceCall", callIds, slotKey)
     return
