@@ -51,6 +51,25 @@ Cloudflare Cron (*/10 * * * *)
 | **Open-Source Hygiene** | `wrangler.toml` 與 `.dev.vars` 列入 `.gitignore`；個人化稱呼與據點透過 `CAREGIVER_NAME`、`GATHERING_PLACE_NAME`、`ELDER_PROFILE_HINT` 注入；公開測試與 Eval 一律使用去識別化合成資料。 | 將舊私有儲存庫直接轉公開（歷史 commit 含真實 ID 與家庭細節）。 |
 | **輕量 PR 審查與合併閘門 (`reviewlatch.json`)** | 根目錄僅放無註解純政策檔 `reviewlatch.json`（單人維護者＋AI 模式：鎖定 `baseBranches: ["main"]`、`releaseBranches: []`、GitHub Actions `test` `appId: 15368`、`review: { kind: "approval", logins: [], minimum: 0 }`，移除已廢止的 `mergeMethod` 欄位），並由 `package.json` 的 `pr:status`、`pr:threads`、`pr:gate`、`pr:audit` 直接呼叫 `$PATH` 上嚴格唯讀的 `reviewlatch` CLI。`eval` 因有 `paths:` 過濾不列入 `requiredChecks`，以免非 prompt PR 卡死。`reviewlatch status` 回傳 exit `0`（無未解討論、無 `CHANGES_REQUESTED`、CI 全綠、無 downstream dependents）且經授權後，再執行官方 `gh pr merge <N> --squash --delete-branch --match-head-commit <40-char SHA>`。 | 複製整包 `vendor/reviewlatch` 原始碼進專案；在公開 `package.json` 硬編本機個人家目錄絕對路徑；或保留 `reviewlatch` v1 唯讀版已移除的 `kind: "coderabbit"` / `mergeMethod` / `reviewlatch merge` 命令導致 `policy.keys` 失敗。 |
 
+## 2026-12-30 — Phase 0 / Phase 1 低延遲非 Live 串流語音管線（雙模切換，預設維持 `live`）
+
+### 設計決策與排除方案
+
+- **為何建立雙模管線**：重度使用情境（每月 600 分鐘）推估 Gemini Live（未啟用 caching）約 `$41-$88/月`，而串流 STT + Flash-Lite（關閉 thinking）+ 串流 TTS 推估約 `$3.0-$3.7/月`。在維持 `/call/ws?mode=call` 既有協定不變的前提下（Android Galaxy A55 與 `/call` PWA 零改動），新增 `VOICE_CALL_ENGINE` 雙模切換，讓專案可先完成 Phase 0 基準評測再決定是否切換預設。
+- **預設維持 `"live"`（Fail-Safe）**：`resolveVoiceCallEngine` 僅在明確設定 `VOICE_CALL_ENGINE="pipeline"` 時啟用新管線，任何空值或拼字錯誤一律維持 `"live"`；在 Phase 0 台國語盲測、TTS 音色核准與實測 TTFA（目標 P50 ≤ 3s / P95 ≤ 4.5s）過關前絕不切換預設。
+- **新增模組與分工**：
+  - `src/voice/tts.ts`：擴充 `wavFromPcm(pcm, sampleRate = 24000)` 與 8KB 分段 `bytesToBase64`（避開大型 WAV 展開爆堆疊）。
+  - `src/voice/pipelineProtocol.ts`：純函式層（引擎與供應商設定解析、硬句尾／10 字軟逗號子句切分、狀態式 Gemini SSE 解析且略過 `thought` part、`createEvenBytePcmChunker` 奇數位元組 PCM16 對齊、柔和應答提示音 `generateAckTonePcm24k`、SSML XML 轉義與 `percentileMs`）。
+  - `src/voice/pipelineProviders.ts`：Deepgram Nova-3（單語 `zh-TW`；`language=multi` 不含繁中台灣腔）、Gemini STT、Gemini `streamGenerateContent?alt=sse`（`thinkingBudget: 0`）、Azure Speech `raw-24khz-16bit-mono-pcm`（驗證 region 防主機注入）與 ElevenLabs `pcm_24000`；全程零型別斷言並支援注入 `fetch`。
+  - `src/voice/pipelineSession.ts`：管理 VAD（1.2s 靜音斷句）、連兩框插話 `barge-in`、應答提示音（嚴格排除於 `ttfaMs` 遙測之外）、送 TTS 前對「累積全文」重驗 `containsBlockedWord` 與長度上限（命中即中止、清佇列並改唸安全保底句，絕不寫入敏感原文）、紅旗告警單通去重鎖、與不含逐字稿的數值遙測。
+  - `src/voice/voiceCallRoom.ts`：最小化雙模路由與 `/internal/status` 狀態整合，缺少管線必要金鑰時 fail-closed 回 `503` 並告警；重用既有 `pushDistressAlert` 與通話結束照護者私訊格式。
+  - `scripts/bench-voice-pipeline.ts`：重用 `pipelineProtocol` / `pipelineProviders` 的 Phase 0 基準腳本，支援離線 `--dry-run` 與實機 WAV 延遲量測（預設不印逐字稿，`--show-transcript` 才顯示）。
+- **排除方案**：(1) 退回早期三段非串行 HTTP 管線（實測 `P50=20.4s / P95=23.7s`，1/10 timeout）；(2) 直接把 `VOICE_CALL_ENGINE` 預設改為 `"pipeline"`（未經台國語盲測與延遲達標驗證）；(3) 只在單一子句檢查 `containsBlockedWord`（會漏攔跨 delta/子句敏感詞）；(4) 不保留奇數位元組暫存直接轉發串流 PCM16（會錯位爆音）；(5) 併入 PR #44（維持獨立 worktree 與任務隔離）。
+
+### 小朋友版
+
+小花田原本打電話用的是「全能即時翻譯電話」（Gemini Live），雖然反應快，但如果天天聊很久，電話費會有點貴。我們先替小花田多蓋一條「省錢快速接力通道」：先用聽寫小幫手把話聽下來、請寫作快手（Gemini Flash-Lite）邊想邊講第一句、再交給唸故事高手（Azure / ElevenLabs）馬上念出來！為了怕等太久，小花田剛聽完還會先「叮」一聲表示「我有聽到喔」。而且我們設了兩道安全鎖：第一，還沒經過真人口音考試之前，開關先預設走原本的電話，完全不影響現在的使用；第二，AI 邊講話時我們會把整段話連起來檢查，只要冒出不能說的敏感字就立刻煞車換成溫柔保底句，絕對不會唸出去！
+
 ## 2026-12-30 — 線上回覆統一使用 Gemini（保留 OpenAI 僅供 Eval 跨模型評測）
 
 ### 設計決策與排除方案

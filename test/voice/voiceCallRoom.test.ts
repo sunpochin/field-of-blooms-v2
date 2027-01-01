@@ -4,6 +4,7 @@
 
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest"
 import { FakeD1 } from "../testUtils/fakeD1"
+import { bytesToBase64 } from "../../src/voice/tts"
 import type { Env } from "../../src/config/env"
 
 vi.mock("../../src/line/client", () => ({
@@ -126,7 +127,8 @@ describe("VoiceCallRoom Durable Object", () => {
   const makeRoom = (
     envOverrides: Partial<Env> = {},
     nowFn?: () => number,
-    sharedStore = new Map<string, unknown>()
+    sharedStore = new Map<string, unknown>(),
+    pipelineClient?: import("../../src/voice/pipelineProviders").PipelineProviderClient
   ) => {
     const env = {
       DB: asD1(fake),
@@ -141,6 +143,7 @@ describe("VoiceCallRoom Durable Object", () => {
 
     const state = createMockDoState(sharedStore)
     const room = new VoiceCallRoom(state, env, {
+      pipelineClient,
       createUpstreamSocket: () => {
         const ws = new MockWebSocket()
         upstreamSockets.push(ws)
@@ -1614,5 +1617,321 @@ describe("VoiceCallRoom Durable Object", () => {
       .mocked(lineClient.pushText)
       .mock.calls.filter(([, text]) => text.includes("小花田告警"))
     expect(alerts).toHaveLength(1)
+  })
+
+  it("fails closed with 503 when VOICE_CALL_ENGINE=pipeline and provider keys are missing", async () => {
+    const { room } = makeRoom({
+      VOICE_CALL_ENGINE: "pipeline",
+      GEMINI_API_KEY: "gem-key"
+    })
+    const res = await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    expect(res.status).toBe(503)
+    const body: unknown = await res.json()
+    expect(body).toMatchObject({
+      error: "Voice pipeline provider keys are not configured"
+    })
+  })
+
+  it("routes /ws?mode=call through injected pipelineClient when VOICE_CALL_ENGINE=pipeline and updates /internal/status", async () => {
+    const pipelineClient = {
+      transcribe: vi
+        .fn()
+        .mockResolvedValue({ transcript: "", latencyMs: 10, provider: "deepgram" }),
+      streamReply: vi.fn().mockImplementation(async (_sys, _hist, _user, onDelta) => {
+        onDelta("早安呀。")
+        return { fullText: "早安呀。", ttftMs: 40, latencyMs: 60, model: "gemini-2.5-flash-lite" }
+      }),
+      streamTts: vi.fn().mockImplementation(async (_text, callbacks) => {
+        callbacks.onPcmChunk(new Uint8Array([1, 2, 3, 4]))
+        return { totalBytes: 4, ttfbMs: 50, latencyMs: 60, provider: "azure" }
+      })
+    }
+    const { room } = makeRoom(
+      { VOICE_CALL_ENGINE: "pipeline", GEMINI_API_KEY: undefined },
+      undefined,
+      new Map<string, unknown>(),
+      pipelineClient
+    )
+
+    const res = await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1&callId=pipe-1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    expect(res.status).toBe(101)
+    expect(upstreamSockets).toHaveLength(0)
+
+    const statusRes = await room.fetch(new Request("https://voice-room.internal/internal/status"))
+    expect(await statusRes.json()).toMatchObject({ inCall: true, activeCallId: "pipe-1" })
+
+    pairs[0]?.server.emit("message", { data: JSON.stringify({ type: "hangup" }) })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(pairs[0]?.server.parsedSent().some((m) => m.type === "call_ended")).toBe(true)
+  })
+
+  it("clears inCall immediately while awaiting old pipeline D1 persistence barrier before reconnect loads history", async () => {
+    const writes: Array<{ role: string; content: string }> = []
+    let releaseOldBotWrite: (() => void) | undefined
+    const addChatTurnSpy = vi
+      .spyOn(repo, "addChatTurn")
+      .mockImplementation(async (_db, role, content) => {
+        if (content === "早安呀。") {
+          await new Promise<void>((resolve) => {
+            releaseOldBotWrite = resolve
+          })
+        }
+        writes.push({ role, content })
+      })
+    const getRecentSpy = vi.spyOn(repo, "getRecentChatTurns").mockImplementation(async () =>
+      writes.map((w, idx) => ({
+        id: idx + 1,
+        household_id: 1,
+        role: w.role === "bot" ? "bot" : "mom",
+        content: w.content,
+        created_at: "2026-12-31 00:00:00"
+      }))
+    )
+
+    try {
+      const pipelineClient = {
+        transcribe: vi
+          .fn()
+          .mockResolvedValue({ transcript: "", latencyMs: 10, provider: "deepgram" }),
+        streamReply: vi.fn().mockImplementation(async (_sys, _hist, userPrompt, onDelta) => {
+          const text = userPrompt.includes("second") ? "第二次早安。" : "早安呀。"
+          onDelta(text)
+          return { fullText: text, ttftMs: 20, latencyMs: 30, model: "gemini-2.5-flash-lite" }
+        }),
+        streamTts: vi.fn().mockImplementation(async (_text, callbacks) => {
+          callbacks.onPcmChunk(new Uint8Array([1, 2, 3, 4]))
+          return { totalBytes: 4, ttfbMs: 20, latencyMs: 30, provider: "azure" }
+        })
+      }
+      const { room } = makeRoom(
+        { VOICE_CALL_ENGINE: "pipeline", GEMINI_API_KEY: undefined },
+        undefined,
+        new Map<string, unknown>(),
+        pipelineClient
+      )
+
+      const firstRes = await room.fetch(
+        new Request("https://voice-room.internal/ws?mode=call&household=1&callId=pipe-b1", {
+          headers: { Upgrade: "websocket" }
+        })
+      )
+      expect(firstRes.status).toBe(101)
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+
+      // 觸發掛斷後，狀態應立刻解除通話中，但重連仍須等待舊 D1 寫入完成。
+      pairs[0]?.server.emit("message", { data: JSON.stringify({ type: "hangup" }) })
+      await Promise.resolve()
+      const statusDuringPersist = await room.fetch(
+        new Request("https://voice-room.internal/internal/status")
+      )
+      expect(await statusDuringPersist.json()).toMatchObject({ inCall: false })
+
+      const secondPromise = room.fetch(
+        new Request("https://voice-room.internal/ws?mode=call&household=1&callId=pipe-b2", {
+          headers: { Upgrade: "websocket" }
+        })
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+      const callsBeforeRelease = getRecentSpy.mock.calls.length
+
+      releaseOldBotWrite?.()
+      const secondRes = await secondPromise
+      expect(secondRes.status).toBe(101)
+      expect(getRecentSpy.mock.calls.length).toBeGreaterThan(callsBeforeRelease)
+      expect(writes[0]).toEqual({ role: "bot", content: "早安呀。" })
+    } finally {
+      addChatTurnSpy.mockRestore()
+      getRecentSpy.mockRestore()
+    }
+  })
+
+  it("awaits pending STT transcription and its D1 write on reconnect without blocking on distress push", async () => {
+    const writes: Array<{ role: string; content: string }> = []
+    let releaseStt: (() => void) | undefined
+    let releaseLinePush: (() => void) | undefined
+    const addChatTurnSpy = vi
+      .spyOn(repo, "addChatTurn")
+      .mockImplementation(async (_db, role, content) => {
+        writes.push({ role, content })
+      })
+    const getRecentSpy = vi.spyOn(repo, "getRecentChatTurns").mockImplementation(async () =>
+      writes.map((w, idx) => ({
+        id: idx + 1,
+        household_id: 1,
+        role: w.role === "bot" ? "bot" : "mom",
+        content: w.content,
+        created_at: "2026-12-31 00:00:00"
+      }))
+    )
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      await new Promise<void>((resolve) => {
+        releaseLinePush = resolve
+      })
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    try {
+      const pcm = new Int16Array(9000).fill(5000)
+      const speechB64 = bytesToBase64(new Uint8Array(pcm.buffer))
+      const pipelineClient = {
+        transcribe: vi.fn().mockImplementation(async () => {
+          await new Promise<void>((resolve) => {
+            releaseStt = resolve
+          })
+          return { transcript: "我跌倒了快來", latencyMs: 15, provider: "deepgram" }
+        }),
+        streamReply: vi.fn().mockImplementation(async (_sys, _hist, _user, onDelta) => {
+          onDelta("早安呀。")
+          return { fullText: "早安呀。", ttftMs: 20, latencyMs: 30, model: "gemini-2.5-flash-lite" }
+        }),
+        streamTts: vi.fn().mockImplementation(async (_text, callbacks) => {
+          callbacks.onPcmChunk(new Uint8Array([1, 2, 3, 4]))
+          return { totalBytes: 4, ttfbMs: 20, latencyMs: 30, provider: "azure" }
+        })
+      }
+      const { room } = makeRoom(
+        { VOICE_CALL_ENGINE: "pipeline", GEMINI_API_KEY: undefined },
+        undefined,
+        new Map<string, unknown>(),
+        pipelineClient
+      )
+
+      const firstRes = await room.fetch(
+        new Request("https://voice-room.internal/ws?mode=call&household=1&callId=pipe-stt1", {
+          headers: { Upgrade: "websocket" }
+        })
+      )
+      expect(firstRes.status).toBe(101)
+      await Promise.resolve()
+      await Promise.resolve()
+
+      // 送出語音後立即掛斷，讓 STT 仍在進行中即觸發重連。
+      pairs[0]?.server.emit("message", { data: JSON.stringify({ type: "audio", data: speechB64 }) })
+      pairs[0]?.server.emit("message", { data: JSON.stringify({ type: "hangup" }) })
+      await Promise.resolve()
+
+      const secondPromise = room.fetch(
+        new Request("https://voice-room.internal/ws?mode=call&household=1&callId=pipe-stt2", {
+          headers: { Upgrade: "websocket" }
+        })
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+      const recentCallsWhileSttPending = getRecentSpy.mock.calls.length
+
+      // 釋放 STT（但 LINE 推播仍卡住）後，重連應立即完成並已看到上一通的 mom 逐字稿。
+      releaseStt?.()
+      const secondRes = await secondPromise
+      expect(secondRes.status).toBe(101)
+      expect(getRecentSpy.mock.calls.length).toBeGreaterThan(recentCallsWhileSttPending)
+      expect(writes.some((w) => w.role === "mom" && w.content === "我跌倒了快來")).toBe(true)
+      releaseLinePush?.()
+    } finally {
+      releaseLinePush?.()
+      fetchSpy.mockRestore()
+      addChatTurnSpy.mockRestore()
+      getRecentSpy.mockRestore()
+    }
+  })
+
+  it("formats caregiver notification with custom maxDurationMs and silenceTimeoutMs in pipeline mode", async () => {
+    vi.useFakeTimers()
+    try {
+      vi.clearAllMocks()
+      const fakePipelineClient = {
+        transcribe: vi
+          .fn()
+          .mockResolvedValue({ transcript: "", latencyMs: 10, provider: "gemini" }),
+        streamReply: vi.fn().mockImplementation(async (_sys, _hist, _user, onDelta) => {
+          onDelta("晚安。")
+          return { fullText: "晚安。", ttftMs: 10, latencyMs: 20, model: "m" }
+        }),
+        streamTts: vi.fn().mockImplementation(async (_text, callbacks) => {
+          callbacks.onPcmChunk(new Uint8Array([1, 2]))
+          return { totalBytes: 2, ttfbMs: 10, latencyMs: 20, provider: "azure" }
+        })
+      }
+      const { room } = makeRoom(
+        {
+          VOICE_CALL_ENGINE: "pipeline",
+          GEMINI_API_KEY: "gem-key",
+          AZURE_SPEECH_KEY: "az-key",
+          AZURE_SPEECH_REGION: "eastasia",
+          VOICE_CALL_MAX_DURATION_MS: "180000",
+          VOICE_CALL_SILENCE_TIMEOUT_MS: "90000"
+        },
+        undefined,
+        new Map<string, unknown>(),
+        fakePipelineClient
+      )
+      const res = await room.fetch(
+        new Request("https://voice-room.internal/ws?mode=call&household=1", {
+          headers: { Upgrade: "websocket" }
+        })
+      )
+      expect(res.status).toBe(101)
+      const clientWs = pairs[0]!.server
+
+      // 持續送靜音音框保活 idleTimer，90 秒後應觸發自訂 silence_timeout 並於照護者訊息顯示「1 分 30 秒」。
+      const silentB64 = btoa("\0".repeat(640))
+      for (let t = 0; t < 90; t += 30) {
+        clientWs.emit("message", { data: JSON.stringify({ type: "audio", data: silentB64 }) })
+        await vi.advanceTimersByTimeAsync(30_000)
+      }
+      await Promise.resolve()
+      await Promise.resolve()
+
+      const summaryPush = vi
+        .mocked(lineClient.pushText)
+        .mock.calls.find(([, text]) => text.includes("小花田語音通話已結束"))
+      expect(summaryPush?.[1]).toContain("連續 1 分 30 秒無人說話自動結束")
+
+      // 驗證自訂 maxDurationMs（3 分鐘）亦正確傳遞至照護者通知。
+      vi.clearAllMocks()
+      const { room: maxRoom } = makeRoom(
+        {
+          VOICE_CALL_ENGINE: "pipeline",
+          GEMINI_API_KEY: "gem-key",
+          AZURE_SPEECH_KEY: "az-key",
+          AZURE_SPEECH_REGION: "eastasia",
+          VOICE_CALL_MAX_DURATION_MS: "180000",
+          VOICE_CALL_SILENCE_TIMEOUT_MS: "300000"
+        },
+        undefined,
+        new Map<string, unknown>(),
+        fakePipelineClient
+      )
+      await maxRoom.fetch(
+        new Request("https://voice-room.internal/ws?mode=call&household=1", {
+          headers: { Upgrade: "websocket" }
+        })
+      )
+      const maxClientWs = pairs.at(-1)!.server
+      for (let t = 0; t < 180; t += 30) {
+        maxClientWs.emit("message", { data: JSON.stringify({ type: "audio", data: silentB64 }) })
+        await vi.advanceTimersByTimeAsync(30_000)
+      }
+      await Promise.resolve()
+      await Promise.resolve()
+
+      const maxPush = vi
+        .mocked(lineClient.pushText)
+        .mock.calls.find(([, text]) => text.includes("小花田語音通話已結束"))
+      expect(maxPush?.[1]).toContain("已達單次最長 3 分鐘上限")
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

@@ -151,6 +151,8 @@ npm run deploy
 - `ADMIN_LINE_USER_IDS`（可選，逗號分隔）
 - `GEMINI_API_KEY`（可選；缺少時聊天退回罐頭句，即時通話無法建立 Gemini Live 連線）
 - `GEMINI_LIVE_MODEL`（可選，預設 `gemini-2.5-flash-native-audio-latest`）
+- `VOICE_CALL_ENGINE`（可選，`"live"` 預設 / `"pipeline"` 低延遲串流 STT → LLM → TTS；Phase 0 台國語盲測與音色確認前維持 `"live"`，可用 `npm run bench:voice-pipeline -- --dry-run` 離線驗證）
+- `DEEPGRAM_API_KEY` / `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION` / `ELEVENLABS_API_KEY` / `ELEVENLABS_VOICE_ID`（可選，僅 `VOICE_CALL_ENGINE="pipeline"` 使用）
 - `VOICE_CALL_TOKEN`（客廳平板 `/call` 與 `/call/ws` 專屬連線密碼；未設定時強制 fail-closed 回 `503`）
 - `VOICE_CALL_MAX_DURATION_MS`（可選，單通即時通話硬熔斷上限，預設 `1200000` ms = 20 分鐘）
 - `VOICE_CALL_SILENCE_TIMEOUT_MS`（可選，連續無人說話自動掛斷時間，預設 `150000` ms = 2 分 30 秒）

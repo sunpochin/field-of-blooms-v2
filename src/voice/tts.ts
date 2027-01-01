@@ -47,14 +47,29 @@ export const stripForSpeech = (text: string): string =>
     .trim()
     .slice(0, MAX_SPEECH_LENGTH)
 
-const base64ToBytes = (b64: string): Uint8Array => {
+export const base64ToBytes = (b64: string): Uint8Array => {
   const binary = atob(b64)
   const bytes = new Uint8Array(binary.length)
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
   return bytes
 }
 
-export const wavFromPcm = (pcm: Uint8Array): Uint8Array => {
+// 分段 8KB 轉碼，避免對超過 64KB 的 WAV/PCM buffer 使用展開運算子時觸發 Maximum call stack size exceeded。
+const BASE64_CHUNK_BYTES = 8192
+export const bytesToBase64 = (bytes: Uint8Array): string => {
+  if (bytes.length === 0) return ""
+  const chunks: string[] = []
+  for (let i = 0; i < bytes.length; i += BASE64_CHUNK_BYTES) {
+    const end = Math.min(i + BASE64_CHUNK_BYTES, bytes.length)
+    chunks.push(String.fromCharCode(...bytes.subarray(i, end)))
+  }
+  return btoa(chunks.join(""))
+}
+
+export const wavFromPcm = (pcm: Uint8Array, sampleRate: number = SAMPLE_RATE): Uint8Array => {
+  if (!Number.isInteger(sampleRate) || sampleRate <= 0) {
+    throw new RangeError("sampleRate must be a positive integer")
+  }
   const header = new ArrayBuffer(44)
   const view = new DataView(header)
   const writeStr = (offset: number, s: string) => {
@@ -68,8 +83,8 @@ export const wavFromPcm = (pcm: Uint8Array): Uint8Array => {
   view.setUint32(16, 16, true)
   view.setUint16(20, 1, true) // PCM
   view.setUint16(22, 1, true) // mono
-  view.setUint32(24, SAMPLE_RATE, true)
-  view.setUint32(28, SAMPLE_RATE * 2, true)
+  view.setUint32(24, sampleRate, true)
+  view.setUint32(28, sampleRate * 2, true)
   view.setUint16(32, 2, true)
   view.setUint16(34, 16, true)
   writeStr(36, "data")
