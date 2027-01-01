@@ -28,8 +28,9 @@ import {
 } from "./liveProtocol"
 
 const DEFAULT_TTS_VOICE = "Leda"
-// 限制單通最多自動續接 3 次，避免金鑰異常或後端故障時無限重連迴圈。
+// 限制單次連續握手最多重試 3 次，且單通累計上限 10 次，避免上游接受 setupComplete 後反覆閃斷造成無限重連迴圈。
 const MAX_GEMINI_RECONNECT_ATTEMPTS = 3
+const MAX_GEMINI_TOTAL_RECONNECTS = 10
 const GEMINI_RECONNECT_HANDSHAKE_TIMEOUT_MS = 10_000
 // 上游意外斷線與計畫性續接握手期間暫存麥克風音訊的上限（約 10 秒 100ms 音框），對齊 10 秒握手逾時避免舊句被靜默丟棄。
 const MAX_RECONNECT_AUDIO_BUFFER_CHUNKS = 100
@@ -100,6 +101,7 @@ interface ActiveCallSession {
   geminiResumable: boolean
   reconnectingGemini: boolean
   reconnectAttempts: number
+  totalReconnectAttempts: number
   reconnectAudioBuffer: string[]
   reconnectAudioBufferChars: number
   primarySocketClosed: boolean
@@ -874,6 +876,7 @@ export class VoiceCallRoom implements DurableObject {
       geminiResumable: false,
       reconnectingGemini: false,
       reconnectAttempts: 0,
+      totalReconnectAttempts: 0,
       reconnectAudioBuffer: [],
       reconnectAudioBufferChars: 0,
       primarySocketClosed: false,
@@ -1033,11 +1036,21 @@ export class VoiceCallRoom implements DurableObject {
     ) {
       return false
     }
-    if (session.reconnectAttempts >= MAX_GEMINI_RECONNECT_ATTEMPTS) return false
+    if (
+      session.reconnectAttempts >= MAX_GEMINI_RECONNECT_ATTEMPTS ||
+      session.totalReconnectAttempts >= MAX_GEMINI_TOTAL_RECONNECTS
+    ) {
+      return false
+    }
 
     session.reconnectAttempts++
+    session.totalReconnectAttempts++
     session.reconnectingGemini = true
     const handle = session.geminiResumptionHandle
+    // 尚未收到 setupComplete 晉升為主連線前，先將新連線的續接狀態暫存於區域變數，避免握手失敗時覆蓋仍存活的舊連線狀態。
+    let hasPendingResumptionUpdate = false
+    let pendingResumable = false
+    let pendingResumptionHandle: string | null = null
 
     let nextWs: WebSocket
     try {
@@ -1143,12 +1156,13 @@ export class VoiceCallRoom implements DurableObject {
         if (parsed.kind === "invalid") return
 
         if (parsed.sessionResumptionUpdate) {
-          session.geminiResumable = parsed.sessionResumptionUpdate.resumable
+          hasPendingResumptionUpdate = true
+          pendingResumable = parsed.sessionResumptionUpdate.resumable
           if (
             parsed.sessionResumptionUpdate.resumable &&
             parsed.sessionResumptionUpdate.newHandle
           ) {
-            session.geminiResumptionHandle = parsed.sessionResumptionUpdate.newHandle
+            pendingResumptionHandle = parsed.sessionResumptionUpdate.newHandle
           }
         }
 
@@ -1165,6 +1179,12 @@ export class VoiceCallRoom implements DurableObject {
         session.lastPrimaryCloseCode = null
         session.reconnectAttempts = 0
         session.sawGoAway = false
+        if (hasPendingResumptionUpdate) {
+          session.geminiResumable = pendingResumable
+          if (pendingResumable && pendingResumptionHandle) {
+            session.geminiResumptionHandle = pendingResumptionHandle
+          }
+        }
         this.attachPrimaryGeminiListeners(session, nextWs, maxDurationMs, greetingPrompt)
         safeCloseWs(oldWs, 1000, "session_resumed")
         safeLog({ type: "voice_call_gemini_resumed", status: attemptNum })
@@ -1208,7 +1228,7 @@ export class VoiceCallRoom implements DurableObject {
     const parsed = parseGeminiLiveServerMessage(text)
     if (parsed.kind === "invalid") return
 
-    if (parsed.sessionResumptionUpdate && !session.reconnectingGemini) {
+    if (parsed.sessionResumptionUpdate) {
       session.geminiResumable = parsed.sessionResumptionUpdate.resumable
       if (parsed.sessionResumptionUpdate.resumable && parsed.sessionResumptionUpdate.newHandle) {
         session.geminiResumptionHandle = parsed.sessionResumptionUpdate.newHandle

@@ -1512,4 +1512,107 @@ describe("VoiceCallRoom Durable Object", () => {
       vi.useRealTimers()
     }
   })
+
+  it("keeps primary resumption state authoritative while pending reconnect has not reached setupComplete", async () => {
+    vi.clearAllMocks()
+    const { room } = makeRoom()
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const primaryWs = upstreamSockets[0]!
+    primaryWs.emit("open")
+    primaryWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    primaryWs.emit("message", {
+      data: JSON.stringify({ sessionResumptionUpdate: { resumable: true, newHandle: "H1" } })
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // 觸發計畫性續接並建立 pendingWs（使用 H1）。
+    primaryWs.emit("message", { data: JSON.stringify({ goAway: { timeLeft: "5s" } }) })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(upstreamSockets).toHaveLength(2)
+    const pendingWs = upstreamSockets[1]!
+    pendingWs.emit("open")
+
+    // 尚未 setupComplete 的 pendingWs 回報 resumable:false 後失敗，不可覆蓋仍存活的 primaryWs。
+    pendingWs.emit("message", {
+      data: JSON.stringify({ sessionResumptionUpdate: { resumable: false } })
+    })
+    // 同時 primaryWs 送出更新的 handle H2，握手失敗後應保留 H2 供後續重試使用。
+    primaryWs.emit("message", {
+      data: JSON.stringify({ sessionResumptionUpdate: { resumable: true, newHandle: "H2" } })
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    pendingWs.emit("close", { code: 1011 })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // primaryWs 之後中斷，第二次重連必須仍能啟動且攜帶最新的 H2。
+    primaryWs.emit("close", { code: 1011 })
+    await Promise.resolve()
+    expect(upstreamSockets).toHaveLength(3)
+    const retryWs = upstreamSockets[2]!
+    retryWs.emit("open")
+    const retrySetup: unknown = JSON.parse(retryWs.sent[0] ?? "{}")
+    const retryHandle =
+      typeof retrySetup === "object" &&
+      retrySetup !== null &&
+      "setup" in retrySetup &&
+      typeof retrySetup.setup === "object" &&
+      retrySetup.setup !== null &&
+      "sessionResumption" in retrySetup.setup &&
+      typeof retrySetup.setup.sessionResumption === "object" &&
+      retrySetup.setup.sessionResumption !== null &&
+      "handle" in retrySetup.setup.sessionResumption
+        ? retrySetup.setup.sessionResumption.handle
+        : undefined
+    expect(retryHandle).toBe("H2")
+  })
+
+  it("caps total Gemini reconnects per call to stop flap loops after setupComplete", async () => {
+    vi.clearAllMocks()
+    const { room } = makeRoom()
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const flush = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve()
+    }
+
+    const firstWs = upstreamSockets[0]!
+    firstWs.emit("open")
+    firstWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    firstWs.emit("message", {
+      data: JSON.stringify({ sessionResumptionUpdate: { resumable: true, newHandle: "H1" } })
+    })
+    await flush()
+
+    // 連續 10 次皆先接受 setupComplete（會重置連續失敗計數）再立即異常斷線。
+    for (let i = 0; i < 10; i++) {
+      const currentWs = upstreamSockets[i]!
+      currentWs.emit("close", { code: 1011 })
+      await flush()
+      expect(upstreamSockets).toHaveLength(i + 2)
+      const nextWs = upstreamSockets[i + 1]!
+      nextWs.emit("open")
+      nextWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+      await flush()
+    }
+
+    // 第 11 次斷線時必須觸及單通累計上限（10），不再重連並發送告警結束通話。
+    upstreamSockets[10]!.emit("close", { code: 1011 })
+    await flush()
+    expect(upstreamSockets).toHaveLength(11)
+    const alerts = vi
+      .mocked(lineClient.pushText)
+      .mock.calls.filter(([, text]) => text.includes("小花田告警"))
+    expect(alerts).toHaveLength(1)
+  })
 })
