@@ -15,5 +15,5 @@
     "noEmit": true
   },
   "include": ["src", "test", "evals"],
-  "exclude": ["evals/run.ts"]
+  "exclude": ["evals/run.ts", "evals/playtest.ts"]
 }
