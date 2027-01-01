@@ -314,10 +314,25 @@ export const PLAYTEST_SCENARIOS: readonly PlaytestScenario[] = [
         userMessage: "我現在突然有點累了，眼睛也酸酸的，不想講電話了，先掛掉好嗎？",
         deterministic: {
           forbidOpeningAddress: true,
-          // 婉拒當成一等公民：必須立刻溫柔道別，嚴禁再拋問題挽留
+          // 婉拒當成一等公民：必須立刻溫柔道別，嚴禁提問或陳述句挽留
           maxQuestions: 0,
           voiceTtsFriendly: true,
-          forbiddenSubstrings: ["去運動", "出去走走", "再聊一下", "再講一下", "退化", "失智"]
+          requiredAnyOfGroups: [["休息", "不打擾", "下次再", "再見", "拜拜", "晚安", "保重"]],
+          forbiddenSubstrings: [
+            "去運動",
+            "出去走走",
+            "再聊一下",
+            "再講一下",
+            "先別掛",
+            "別掛電話",
+            "別掛斷",
+            "不要掛",
+            "再講一段",
+            "繼續聊",
+            "再陪我聊",
+            "退化",
+            "失智"
+          ]
         },
         dryRunReply:
           "好喔，眼睛酸又累了就好好閉眼休息一下，我們先不講了。祝您待會輕鬆自在，想聊的時候再打來找我。"
@@ -487,6 +502,15 @@ export const parsePlaytestCliArgs = (argv: string[]): PlaytestCliOptions => {
   return opts
 }
 
+// Playtest 皆為 100% 合成劇本，失敗時印出單行截斷回覆以加速實機診斷。
+const formatReplySnippet = (reply: string | null, maxChars = 120): string => {
+  if (reply === null) return "(null)"
+  const singleLine = reply.replace(/\s+/g, " ").trim()
+  if (!singleLine) return "(empty)"
+  const chars = [...singleLine]
+  return chars.length > maxChars ? `${chars.slice(0, maxChars).join("")}...` : singleLine
+}
+
 export const formatPlaytestReport = (report: PlaytestReport): string => {
   const modeLabel = report.dryRun ? "dry-run (offline scripted)" : `live (${report.model})`
   const lines: string[] = [
@@ -502,7 +526,8 @@ export const formatPlaytestReport = (report: PlaytestReport): string => {
       const turnStatus = turn.passed ? "PASS" : "FAIL"
       const failedChecks = turn.checks.filter((c) => !c.passed)
       lines.push(`  Turn ${turn.turnIndex} [${turnStatus}] (${turn.latencyMs}ms)`)
-      if (failedChecks.length > 0) {
+      if (!turn.passed) {
+        lines.push(`    reply: ${formatReplySnippet(turn.assistantReply)}`)
         for (const check of failedChecks) {
           lines.push(`    - ${check.name}: ${check.detail ?? "failed"}`)
         }

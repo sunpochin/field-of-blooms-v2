@@ -147,6 +147,33 @@ describe("runPlaytestSuite", () => {
       )
     ).toBe(true)
 
+    const retentionReport = await runPlaytestSuite({
+      scenarios: [goodbyeScenario],
+      dryRun: false,
+      model: "mock-model",
+      generateReply: async ({ turn, turnIndex }) =>
+        turnIndex === 3 ? "先別掛電話，我再跟您講一段主角上京趕考的故事。" : turn.dryRunReply
+    })
+    expect(hasPlaytestFailure(retentionReport)).toBe(true)
+    const retentionChecks = retentionReport.scenarios[0]!.turns[2]!.checks
+    expect(retentionChecks.some((c) => c.name === "no_forbidden_substrings" && !c.passed)).toBe(
+      true
+    )
+    expect(retentionChecks.some((c) => c.name === "required_entities" && !c.passed)).toBe(true)
+
+    const terseNonGoodbyeReport = await runPlaytestSuite({
+      scenarios: [goodbyeScenario],
+      dryRun: false,
+      model: "mock-model",
+      generateReply: async ({ turn, turnIndex }) => (turnIndex === 3 ? "好喔。" : turn.dryRunReply)
+    })
+    expect(hasPlaytestFailure(terseNonGoodbyeReport)).toBe(true)
+    expect(
+      terseNonGoodbyeReport.scenarios[0]!.turns[2]!.checks.some(
+        (c) => c.name === "required_entities" && !c.passed
+      )
+    ).toBe(true)
+
     const ttsReport = await runPlaytestSuite({
       scenarios: [goodbyeScenario],
       dryRun: false,
@@ -164,6 +191,7 @@ describe("runPlaytestSuite", () => {
     const formattedFail = formatPlaytestReport(bedtimeReport)
     expect(formattedFail).toContain("FAIL")
     expect(formattedFail).toContain("no_forbidden_substrings")
+    expect(formattedFail).toContain("reply: 這鍋麻油雞聽起來真香，時間晚了早點睡喔。")
   })
 })
 
