@@ -3,8 +3,17 @@
 // 主要關聯：src/voice/voiceCallRoom.ts、src/routes/voiceCall.ts 與 test/voice/liveProtocol.test.ts。
 
 export const DEFAULT_GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-latest"
-export const DEFAULT_VOICE_CALL_MAX_DURATION_MS = 180_000
+// 預設 20 分鐘安全保險絲：搭配 contextWindowCompression 與 sessionResumption，
+// 可安全跨過 Gemini Live 單條 WebSocket 約 10 分鐘與純語音約 15 分鐘上限，同時防止忘記掛斷整晚計費。
+export const DEFAULT_VOICE_CALL_MAX_DURATION_MS = 1_200_000
+// 傳輸層逾時：完全沒收到客戶端封包（例如鎖螢幕／切背景／斷網）超過 60 秒即結束通話。
 export const DEFAULT_VOICE_CALL_IDLE_TIMEOUT_MS = 60_000
+// 對話層靜音逾時：網頁／App 開著麥克風時就算安靜也會持續送背景音訊封包，
+// 因此改以實際語音轉錄與對話活動計時，連續 2 分 30 秒無人說話即自動掛斷。
+export const DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS = 150_000
+// 滑動視窗壓縮門檻：留足最近對話脈絡，同時避免反覆壓縮造成回覆延遲抖動。
+export const DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS = 64_000
+export const DEFAULT_CONTEXT_COMPRESSION_TARGET_TOKENS = 32_000
 export const GEMINI_LIVE_WS_BASE =
   "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
@@ -15,6 +24,7 @@ export const buildGeminiLiveSetupMessage = (options: {
   model: string
   voiceName: string
   systemInstruction: string
+  resumptionHandle?: string
 }) => ({
   setup: {
     model: options.model.startsWith("models/") ? options.model : `models/${options.model}`,
@@ -31,6 +41,14 @@ export const buildGeminiLiveSetupMessage = (options: {
     systemInstruction: {
       parts: [{ text: options.systemInstruction }]
     },
+    // 啟用滑動視窗壓縮與連線續接，讓單通對話可穩定跨過 10 分鐘單線壽命與 15 分鐘純語音上限。
+    contextWindowCompression: {
+      triggerTokens: DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
+      slidingWindow: {
+        targetTokens: DEFAULT_CONTEXT_COMPRESSION_TARGET_TOKENS
+      }
+    },
+    sessionResumption: options.resumptionHandle ? { handle: options.resumptionHandle } : {},
     // 開啟即時語音雙向轉錄，讓通話結束／斷句時能寫回 D1 記憶並即時掃描高風險照護紅旗詞。
     inputAudioTranscription: {},
     outputAudioTranscription: {}
@@ -78,10 +96,18 @@ export type ParsedGeminiLiveEvent =
       turnComplete: boolean
       inputTranscript?: string
       outputTranscript?: string
+      hasGoAway: boolean
+      goAwayTimeLeft?: string
+      sessionResumptionUpdate?: {
+        newHandle?: string
+        resumable: boolean
+      }
     }
 
 interface GeminiLiveRawPayload {
   setupComplete?: unknown
+  goAway?: { timeLeft?: string }
+  sessionResumptionUpdate?: { newHandle?: string; resumable?: boolean }
   serverContent?: {
     interrupted?: boolean
     turnComplete?: boolean
@@ -117,6 +143,22 @@ export const parseGeminiLiveServerMessage = (rawText: string): ParsedGeminiLiveE
     }
   }
 
+  const hasGoAway =
+    parsed.goAway !== undefined && parsed.goAway !== null && typeof parsed.goAway === "object"
+  const goAwayTimeLeft =
+    hasGoAway && typeof parsed.goAway?.timeLeft === "string" ? parsed.goAway.timeLeft : undefined
+  const rawResumption = parsed.sessionResumptionUpdate
+  const sessionResumptionUpdate =
+    rawResumption && typeof rawResumption === "object"
+      ? {
+          newHandle:
+            typeof rawResumption.newHandle === "string" && rawResumption.newHandle.trim().length > 0
+              ? rawResumption.newHandle
+              : undefined,
+          resumable: rawResumption.resumable === true
+        }
+      : undefined
+
   return {
     kind: "event",
     setupComplete: parsed.setupComplete !== undefined,
@@ -126,7 +168,10 @@ export const parseGeminiLiveServerMessage = (rawText: string): ParsedGeminiLiveE
     inputTranscript:
       typeof sc?.inputTranscription?.text === "string" ? sc.inputTranscription.text : undefined,
     outputTranscript:
-      typeof sc?.outputTranscription?.text === "string" ? sc.outputTranscription.text : undefined
+      typeof sc?.outputTranscription?.text === "string" ? sc.outputTranscription.text : undefined,
+    hasGoAway,
+    goAwayTimeLeft,
+    sessionResumptionUpdate
   }
 }
 

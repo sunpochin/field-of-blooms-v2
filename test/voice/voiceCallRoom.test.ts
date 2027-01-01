@@ -1,4 +1,4 @@
-// 檔案用途：測試 VoiceCallRoom Durable Object 的待機響鈴、家人語音留言通知與跨戶隔離、Gemini Live 雙向橋接、Barge-in、紅旗告警與 3 分鐘熔斷。
+// 檔案用途：測試 VoiceCallRoom Durable Object 的待機響鈴、家人語音留言通知與跨戶隔離、Gemini Live 雙向橋接、Barge-in、紅旗告警與最長通話時間熔斷。
 // 所在層：test/voice；以 FakeD1 與記憶體 MockWebSocket 驗證完整生命週期與隔離規則。
 // 主要關聯：src/voice/voiceCallRoom.ts、src/voice/liveProtocol.ts 與 src/privacy/sensitiveFilter.ts。
 
@@ -340,6 +340,422 @@ describe("VoiceCallRoom Durable Object", () => {
     })
     expect(tabletWs.readyState).toBe(3)
     expect(geminiWs.readyState).toBe(3)
+  })
+
+  it("keeps active conversations alive up to default 20-minute cap and reports dynamic caregiver summary", async () => {
+    vi.useFakeTimers()
+    const { room } = makeRoom()
+
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const tabletWs = pairs[0]!.server
+    const geminiWs = upstreamSockets[0]!
+
+    geminiWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    await Promise.resolve()
+
+    expect(tabletWs.parsedSent()).toContainEqual(
+      expect.objectContaining({ type: "call_connected", maxDurationSec: 1200 })
+    )
+
+    // 每 30 秒送心跳、每 2 分鐘模擬真實語音轉錄，驗證只要有對話就不會被 2 分 30 秒靜音逾時切斷，
+    // 直到滿 20 分鐘硬上限才結束。
+    for (let i = 1; i <= 39; i++) {
+      await vi.advanceTimersByTimeAsync(30_000)
+      tabletWs.emit("message", { data: JSON.stringify({ type: "ping" }) })
+      if (i % 4 === 0) {
+        geminiWs.emit("message", {
+          data: JSON.stringify({ serverContent: { inputTranscription: { text: "嗯嗯" } } })
+        })
+      }
+    }
+    await vi.advanceTimersByTimeAsync(30_000)
+
+    expect(tabletWs.parsedSent()).toContainEqual({
+      type: "call_ended",
+      reason: "max_duration_reached"
+    })
+    const summaryCall = vi
+      .mocked(lineClient.pushText)
+      .mock.calls.find(([, text]) => text.includes("小花田語音通話已結束"))
+    expect(summaryCall?.[1]).toContain("結束方式：已達單次最長 20 分鐘上限")
+  })
+
+  it("formats non-minute custom max duration dynamically in caregiver summary", async () => {
+    vi.useFakeTimers()
+    const { room } = makeRoom({ VOICE_CALL_MAX_DURATION_MS: "125000" })
+
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const tabletWs = pairs[0]!.server
+    const geminiWs = upstreamSockets[0]!
+
+    geminiWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    await Promise.resolve()
+
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(30_000)
+      tabletWs.emit("message", { data: JSON.stringify({ type: "ping" }) })
+    }
+    await vi.advanceTimersByTimeAsync(5_000)
+
+    const summaryCall = vi
+      .mocked(lineClient.pushText)
+      .mock.calls.find(([, text]) => text.includes("小花田語音通話已結束"))
+    expect(summaryCall?.[1]).toContain("結束方式：已達單次最長 2 分 5 秒上限")
+  })
+
+  it("hangs up after 2.5 minutes of true speech silence even when silent audio packets keep streaming", async () => {
+    vi.useFakeTimers()
+    const { room } = makeRoom()
+
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const tabletWs = pairs[0]!.server
+    const geminiWs = upstreamSockets[0]!
+
+    geminiWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    await Promise.resolve()
+
+    // 模擬平板開著麥克風持續送背景安靜封包與心跳，但完全沒有語音轉錄或 AI 回話。
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(30_000)
+      tabletWs.emit("message", { data: JSON.stringify({ type: "audio", data: "AAAA" }) })
+    }
+    await vi.advanceTimersByTimeAsync(29_000)
+    tabletWs.emit("message", { data: JSON.stringify({ type: "audio", data: "AAAA" }) })
+    expect(tabletWs.parsedSent().some((m) => m.type === "call_ended")).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(1_000)
+
+    expect(tabletWs.parsedSent()).toContainEqual({
+      type: "call_ended",
+      reason: "silence_timeout"
+    })
+    const summaryCall = vi
+      .mocked(lineClient.pushText)
+      .mock.calls.find(([, text]) => text.includes("小花田語音通話已結束"))
+    expect(summaryCall?.[1]).toContain("結束方式：連續 2 分 30 秒無人說話自動結束")
+  })
+
+  it("seamlessly resumes Gemini Live session on goAway without dropping call, resending greeting, or leaking handle", async () => {
+    vi.useFakeTimers()
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {})
+    try {
+      const { room } = makeRoom()
+
+      await room.fetch(
+        new Request("https://voice-room.internal/ws?mode=call&household=1", {
+          headers: { Upgrade: "websocket" }
+        })
+      )
+      const tabletWs = pairs[0]!.server
+      const firstGeminiWs = upstreamSockets[0]!
+
+      firstGeminiWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+      await Promise.resolve()
+      firstGeminiWs.emit("message", {
+        data: JSON.stringify({
+          sessionResumptionUpdate: { newHandle: "secret-handle-1", resumable: true }
+        })
+      })
+      await Promise.resolve()
+      firstGeminiWs.emit("message", {
+        data: JSON.stringify({ goAway: { timeLeft: "40s" } })
+      })
+      await Promise.resolve()
+
+      expect(upstreamSockets).toHaveLength(2)
+      const secondGeminiWs = upstreamSockets[1]!
+      const secondSetup = secondGeminiWs.parsedSent()[0]
+      expect(secondSetup).toMatchObject({
+        setup: {
+          sessionResumption: { handle: "secret-handle-1" }
+        }
+      })
+      // make-before-break：新連線尚未 setupComplete 前，舊連線仍保持連線。
+      expect(firstGeminiWs.readyState).toBe(1)
+
+      secondGeminiWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+      await Promise.resolve()
+      await Promise.resolve()
+
+      expect(firstGeminiWs.readyState).toBe(3)
+      expect(secondGeminiWs.readyState).toBe(1)
+      expect(tabletWs.readyState).toBe(1)
+      // 續接後不可重送開場白，也不可重複發 call_connected 或 call_ended。
+      expect(tabletWs.parsedSent().filter((m) => m.type === "call_connected")).toHaveLength(1)
+      expect(tabletWs.parsedSent().some((m) => m.type === "call_ended")).toBe(false)
+      expect(secondGeminiWs.parsedSent().some((m) => "clientContent" in m)).toBe(false)
+
+      // 後續平板音訊必須改送往新連線，不可再送進已關閉的舊連線。
+      const firstSentBefore = firstGeminiWs.sent.length
+      tabletWs.emit("message", { data: JSON.stringify({ type: "audio", data: "NEW_CHUNK" }) })
+      await Promise.resolve()
+      expect(firstGeminiWs.sent.length).toBe(firstSentBefore)
+      expect(secondGeminiWs.parsedSent()).toContainEqual({
+        realtimeInput: { audio: { mimeType: "audio/pcm;rate=16000", data: "NEW_CHUNK" } }
+      })
+
+      // 不可對管理員誤發系統中斷告警，也不可將 handle 印入 log 或送給平板。
+      expect(
+        vi.mocked(lineClient.pushText).mock.calls.some(([, text]) => text.includes("小花田告警"))
+      ).toBe(false)
+      expect(JSON.stringify(tabletWs.sent)).not.toContain("secret-handle-1")
+      expect(JSON.stringify(logSpy.mock.calls)).not.toContain("secret-handle-1")
+    } finally {
+      logSpy.mockRestore()
+    }
+  })
+
+  it("defers reconnect until a resumable handle arrives after goAway, and stops after max attempts", async () => {
+    vi.useFakeTimers()
+    const { room } = makeRoom()
+
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const firstGeminiWs = upstreamSockets[0]!
+
+    firstGeminiWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    await Promise.resolve()
+    // 先收到 goAway 但尚無 handle，此時不可盲開無 handle 新連線。
+    firstGeminiWs.emit("message", { data: JSON.stringify({ goAway: { timeLeft: "30s" } }) })
+    await Promise.resolve()
+    expect(upstreamSockets).toHaveLength(1)
+
+    // 補收到可用 handle 後立即啟動續接。
+    firstGeminiWs.emit("message", {
+      data: JSON.stringify({
+        sessionResumptionUpdate: { newHandle: "deferred-handle", resumable: true }
+      })
+    })
+    await Promise.resolve()
+    expect(upstreamSockets).toHaveLength(2)
+
+    // 主連線斷掉後，連續 3 次續接皆失敗應放棄並告警結束通話。
+    firstGeminiWs.emit("close", { code: 1006 })
+    upstreamSockets[1]!.emit("close", { code: 1006 })
+    upstreamSockets[2]!.emit("close", { code: 1006 })
+    upstreamSockets[3]!.emit("close", { code: 1006 })
+    await vi.advanceTimersByTimeAsync(10)
+
+    expect(upstreamSockets).toHaveLength(4)
+    expect(pairs[0]!.server.parsedSent()).toContainEqual({
+      type: "call_ended",
+      reason: "gemini_closed"
+    })
+    expect(
+      vi.mocked(lineClient.pushText).mock.calls.some(([, text]) => text.includes("小花田告警"))
+    ).toBe(true)
+  })
+
+  it("defers planned goAway reconnect while resumable is false even if an older handle is retained", async () => {
+    vi.useFakeTimers()
+    const { room } = makeRoom()
+
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const firstGeminiWs = upstreamSockets[0]!
+
+    firstGeminiWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    await Promise.resolve()
+
+    // 先拿到可用 handle，之後 Gemini 進入生成中等不可續接狀態（resumable: false）。
+    firstGeminiWs.emit("message", {
+      data: JSON.stringify({
+        sessionResumptionUpdate: { newHandle: "stale-handle", resumable: true }
+      })
+    })
+    firstGeminiWs.emit("message", {
+      data: JSON.stringify({
+        sessionResumptionUpdate: { resumable: false }
+      })
+    })
+    await Promise.resolve()
+
+    // 此時收到 goAway 不可用舊 handle 搶先切換，以免截斷回覆或遺失脈絡。
+    firstGeminiWs.emit("message", { data: JSON.stringify({ goAway: { timeLeft: "30s" } }) })
+    await Promise.resolve()
+    expect(upstreamSockets).toHaveLength(1)
+
+    // 恢復 resumable 並收到新 handle 後，才應啟動計畫性無縫續接。
+    firstGeminiWs.emit("message", {
+      data: JSON.stringify({
+        sessionResumptionUpdate: { newHandle: "fresh-handle", resumable: true }
+      })
+    })
+    await Promise.resolve()
+    expect(upstreamSockets).toHaveLength(2)
+    expect(upstreamSockets[1]!.parsedSent()[0]).toMatchObject({
+      setup: { sessionResumption: { handle: "fresh-handle" } }
+    })
+  })
+
+  it("buffers bounded microphone audio during unexpected reconnect and flushes it in order once resumed", async () => {
+    vi.useFakeTimers()
+    const { room } = makeRoom()
+
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const clientWs = pairs[0]!.server
+    const firstGeminiWs = upstreamSockets[0]!
+
+    firstGeminiWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    firstGeminiWs.emit("message", {
+      data: JSON.stringify({
+        sessionResumptionUpdate: { newHandle: "buf-handle", resumable: true }
+      })
+    })
+    await Promise.resolve()
+
+    // 主連線意外斷開後進入背景重連，此時長輩繼續說話應暫存於有上限的佇列。
+    firstGeminiWs.emit("close", { code: 1006 })
+    await Promise.resolve()
+    expect(upstreamSockets).toHaveLength(2)
+
+    // 送出 105 筆音訊驗證 FIFO 上限為 100 筆（對齊 10 秒握手逾時，丟棄最舊 5 筆並保留最新語音）。
+    for (let i = 1; i <= 105; i++) {
+      clientWs.emit("message", {
+        data: JSON.stringify({ type: "audio", data: `chunk-${i}` })
+      })
+    }
+    await Promise.resolve()
+
+    const secondGeminiWs = upstreamSockets[1]!
+    secondGeminiWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    await Promise.resolve()
+
+    const sentAudio = secondGeminiWs
+      .parsedSent()
+      .map((msg) => {
+        if (typeof msg !== "object" || msg === null || !("realtimeInput" in msg)) return undefined
+        const realtimeInput = msg.realtimeInput
+        if (
+          typeof realtimeInput !== "object" ||
+          realtimeInput === null ||
+          !("audio" in realtimeInput)
+        ) {
+          return undefined
+        }
+        const audio = realtimeInput.audio
+        return typeof audio === "object" && audio !== null && "data" in audio
+          ? audio.data
+          : undefined
+      })
+      .filter((d): d is string => typeof d === "string")
+
+    expect(sentAudio).toHaveLength(100)
+    expect(sentAudio[0]).toBe("chunk-6")
+    expect(sentAudio[99]).toBe("chunk-105")
+  })
+
+  it("buffers microphone audio during planned goAway handoff and alerts when recovery fails after clean 1000 close", async () => {
+    vi.useFakeTimers()
+    const { room } = makeRoom()
+
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const clientWs = pairs[0]!.server
+    const firstGeminiWs = upstreamSockets[0]!
+
+    firstGeminiWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    firstGeminiWs.emit("message", {
+      data: JSON.stringify({
+        sessionResumptionUpdate: { newHandle: "planned-handle", resumable: true }
+      })
+    })
+    await Promise.resolve()
+
+    // 計畫性 goAway 啟動續接後，握手期間的麥克風音訊不可再送往舊連線，應改送新連線。
+    firstGeminiWs.emit("message", { data: JSON.stringify({ goAway: { timeLeft: "30s" } }) })
+    await Promise.resolve()
+    expect(upstreamSockets).toHaveLength(2)
+
+    const firstSentBefore = firstGeminiWs.sent.length
+    clientWs.emit("message", { data: JSON.stringify({ type: "audio", data: "handoff-chunk" }) })
+    await Promise.resolve()
+    expect(firstGeminiWs.sent.length).toBe(firstSentBefore)
+
+    const secondGeminiWs = upstreamSockets[1]!
+    secondGeminiWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    await Promise.resolve()
+    expect(secondGeminiWs.parsedSent()).toContainEqual({
+      realtimeInput: { audio: { mimeType: "audio/pcm;rate=16000", data: "handoff-chunk" } }
+    })
+
+    // 若新主連線因 goAway 正常關閉（1000），但後續續接連線以 1008 失敗，仍必須觸發告警不可被 1000 掩蓋。
+    secondGeminiWs.emit("message", {
+      data: JSON.stringify({
+        sessionResumptionUpdate: { newHandle: "planned-handle-2", resumable: true }
+      })
+    })
+    secondGeminiWs.emit("message", { data: JSON.stringify({ goAway: { timeLeft: "30s" } }) })
+    await Promise.resolve()
+    expect(upstreamSockets).toHaveLength(3)
+
+    secondGeminiWs.emit("close", { code: 1000 })
+    upstreamSockets[2]!.emit("close", { code: 1008 })
+    await vi.advanceTimersByTimeAsync(10)
+
+    expect(pairs[0]!.server.parsedSent()).toContainEqual({
+      type: "call_ended",
+      reason: "gemini_closed"
+    })
+    expect(
+      vi.mocked(lineClient.pushText).mock.calls.some(([, text]) => text.includes("小花田告警"))
+    ).toBe(true)
+  })
+
+  it("fails fast without reconnecting when Gemini closes with policy/auth code 1008", async () => {
+    vi.useFakeTimers()
+    const { room } = makeRoom()
+
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const firstGeminiWs = upstreamSockets[0]!
+
+    firstGeminiWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    await Promise.resolve()
+    firstGeminiWs.emit("message", {
+      data: JSON.stringify({
+        sessionResumptionUpdate: { newHandle: "handle-no-retry", resumable: true }
+      })
+    })
+    await Promise.resolve()
+
+    firstGeminiWs.emit("close", { code: 1008 })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(upstreamSockets).toHaveLength(1)
+    expect(pairs[0]!.server.parsedSent()).toContainEqual({
+      type: "call_ended",
+      reason: "gemini_closed"
+    })
   })
 
   it("persists pendingRing across Durable Object hibernation and replays custom greeting", async () => {
@@ -898,6 +1314,8 @@ describe("VoiceCallRoom Durable Object", () => {
     const abnormalGemini = upstreamSockets.at(-1)!
     abnormalGemini.emit("open")
     abnormalGemini.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    // 等待非同步 setupComplete 解碼與 geminiReady=true 生效，才模擬通話中途斷線。
+    await Promise.resolve()
     abnormalGemini.emit("close", { code: 1006 })
     await new Promise((r) => setTimeout(r, 10))
     const abnormalAlerts = vi
@@ -917,6 +1335,7 @@ describe("VoiceCallRoom Durable Object", () => {
     const cleanGemini = upstreamSockets.at(-1)!
     cleanGemini.emit("open")
     cleanGemini.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    await Promise.resolve()
     cleanGemini.emit("close", { code: 1000 })
     await new Promise((r) => setTimeout(r, 10))
     const cleanAlerts = vi
@@ -1060,5 +1479,140 @@ describe("VoiceCallRoom Durable Object", () => {
     const wsOnlyRes = await triggerHouseholdVoiceRing(envWithFcm, 1, { reason: "純平板" })
     expect(wsOnlyRes).toEqual({ delivered: 1, wsDelivered: 1, fcmSent: 0, callId: "dual-call-1" })
     expect(fcmPush.sendFcmIncomingCallPush).not.toHaveBeenCalled()
+  })
+
+  it("alerts ops when silence_timeout fires before Gemini sends setupComplete while client audio keeps idleTimer alive", async () => {
+    vi.useFakeTimers()
+    try {
+      vi.clearAllMocks()
+      const { room } = makeRoom({ VOICE_CALL_SILENCE_TIMEOUT_MS: "150000" })
+      await room.fetch(
+        new Request("https://voice-room.internal/ws?mode=call&household=1", {
+          headers: { Upgrade: "websocket" }
+        })
+      )
+      const clientServer = pairs[0]!.server
+      const geminiWs = upstreamSockets.at(-1)!
+      geminiWs.emit("open")
+
+      // 持續送出音框保活 idleTimer，但不回傳 setupComplete，模擬 Gemini 連線握手卡死。
+      for (let t = 0; t < 150; t += 30) {
+        clientServer.emit("message", { data: JSON.stringify({ type: "audio", data: "AAAA" }) })
+        await vi.advanceTimersByTimeAsync(30_000)
+      }
+      await Promise.resolve()
+      await Promise.resolve()
+
+      const alerts = vi
+        .mocked(lineClient.pushText)
+        .mock.calls.filter(([, text]) => text.includes("小花田告警"))
+      expect(alerts).toHaveLength(1)
+      expect(alerts[0]?.[1]).toContain("silence_timeout")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("keeps primary resumption state authoritative while pending reconnect has not reached setupComplete", async () => {
+    vi.clearAllMocks()
+    const { room } = makeRoom()
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const primaryWs = upstreamSockets[0]!
+    primaryWs.emit("open")
+    primaryWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    primaryWs.emit("message", {
+      data: JSON.stringify({ sessionResumptionUpdate: { resumable: true, newHandle: "H1" } })
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // 觸發計畫性續接並建立 pendingWs（使用 H1）。
+    primaryWs.emit("message", { data: JSON.stringify({ goAway: { timeLeft: "5s" } }) })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(upstreamSockets).toHaveLength(2)
+    const pendingWs = upstreamSockets[1]!
+    pendingWs.emit("open")
+
+    // 尚未 setupComplete 的 pendingWs 回報 resumable:false 後失敗，不可覆蓋仍存活的 primaryWs。
+    pendingWs.emit("message", {
+      data: JSON.stringify({ sessionResumptionUpdate: { resumable: false } })
+    })
+    // 同時 primaryWs 送出更新的 handle H2，握手失敗後應保留 H2 供後續重試使用。
+    primaryWs.emit("message", {
+      data: JSON.stringify({ sessionResumptionUpdate: { resumable: true, newHandle: "H2" } })
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    pendingWs.emit("close", { code: 1011 })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // primaryWs 之後中斷，第二次重連必須仍能啟動且攜帶最新的 H2。
+    primaryWs.emit("close", { code: 1011 })
+    await Promise.resolve()
+    expect(upstreamSockets).toHaveLength(3)
+    const retryWs = upstreamSockets[2]!
+    retryWs.emit("open")
+    const retrySetup: unknown = JSON.parse(retryWs.sent[0] ?? "{}")
+    const retryHandle =
+      typeof retrySetup === "object" &&
+      retrySetup !== null &&
+      "setup" in retrySetup &&
+      typeof retrySetup.setup === "object" &&
+      retrySetup.setup !== null &&
+      "sessionResumption" in retrySetup.setup &&
+      typeof retrySetup.setup.sessionResumption === "object" &&
+      retrySetup.setup.sessionResumption !== null &&
+      "handle" in retrySetup.setup.sessionResumption
+        ? retrySetup.setup.sessionResumption.handle
+        : undefined
+    expect(retryHandle).toBe("H2")
+  })
+
+  it("caps total Gemini reconnects per call to stop flap loops after setupComplete", async () => {
+    vi.clearAllMocks()
+    const { room } = makeRoom()
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const flush = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve()
+    }
+
+    const firstWs = upstreamSockets[0]!
+    firstWs.emit("open")
+    firstWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    firstWs.emit("message", {
+      data: JSON.stringify({ sessionResumptionUpdate: { resumable: true, newHandle: "H1" } })
+    })
+    await flush()
+
+    // 連續 10 次皆先接受 setupComplete（會重置連續失敗計數）再立即異常斷線。
+    for (let i = 0; i < 10; i++) {
+      const currentWs = upstreamSockets[i]!
+      currentWs.emit("close", { code: 1011 })
+      await flush()
+      expect(upstreamSockets).toHaveLength(i + 2)
+      const nextWs = upstreamSockets[i + 1]!
+      nextWs.emit("open")
+      nextWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+      await flush()
+    }
+
+    // 第 11 次斷線時必須觸及單通累計上限（10），不再重連並發送告警結束通話。
+    upstreamSockets[10]!.emit("close", { code: 1011 })
+    await flush()
+    expect(upstreamSockets).toHaveLength(11)
+    const alerts = vi
+      .mocked(lineClient.pushText)
+      .mock.calls.filter(([, text]) => text.includes("小花田告警"))
+    expect(alerts).toHaveLength(1)
   })
 })

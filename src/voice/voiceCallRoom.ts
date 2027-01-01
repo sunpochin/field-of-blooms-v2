@@ -23,10 +23,18 @@ import {
   DEFAULT_GEMINI_LIVE_MODEL,
   DEFAULT_VOICE_CALL_IDLE_TIMEOUT_MS,
   DEFAULT_VOICE_CALL_MAX_DURATION_MS,
+  DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS,
   parseGeminiLiveServerMessage
 } from "./liveProtocol"
 
 const DEFAULT_TTS_VOICE = "Leda"
+// 限制單次連續握手最多重試 3 次，且單通累計上限 10 次，避免上游接受 setupComplete 後反覆閃斷造成無限重連迴圈。
+const MAX_GEMINI_RECONNECT_ATTEMPTS = 3
+const MAX_GEMINI_TOTAL_RECONNECTS = 10
+const GEMINI_RECONNECT_HANDSHAKE_TIMEOUT_MS = 10_000
+// 上游意外斷線與計畫性續接握手期間暫存麥克風音訊的上限（約 10 秒 100ms 音框），對齊 10 秒握手逾時避免舊句被靜默丟棄。
+const MAX_RECONNECT_AUDIO_BUFFER_CHUNKS = 100
+const MAX_RECONNECT_AUDIO_BUFFER_CHARS = 512_000
 // 保留 90 秒讓長輩從其他房間慢慢走到客廳平板接聽，避免急著起身跌倒或來不及接起。
 const PENDING_RING_TTL_MS = 90_000
 const PENDING_RING_STORAGE_KEY = "pendingRing"
@@ -86,7 +94,19 @@ interface ActiveCallSession {
   householdId: number
   clientWs: WebSocket
   geminiWs: WebSocket
+  pendingGeminiWs: WebSocket | null
+  systemInstruction: string
   geminiReady: boolean
+  geminiResumptionHandle: string | null
+  geminiResumable: boolean
+  reconnectingGemini: boolean
+  reconnectAttempts: number
+  totalReconnectAttempts: number
+  reconnectAudioBuffer: string[]
+  reconnectAudioBufferChars: number
+  primarySocketClosed: boolean
+  lastPrimaryCloseCode: number | null
+  sawGoAway: boolean
   startedAt: number
   lastUserAudioAt: number | null
   ttfaSamplesMs: number[]
@@ -94,17 +114,35 @@ interface ActiveCallSession {
   userTranscriptBuf: string
   botTranscriptBuf: string
   turnCount: number
+  maxDurationMs: number
+  silenceTimeoutMs: number
   maxTimer: ReturnType<typeof setTimeout>
   idleTimer: ReturnType<typeof setTimeout>
+  silenceTimer: ReturnType<typeof setTimeout>
+  reconnectTimeoutTimer: ReturnType<typeof setTimeout> | null
   cleanedUp: boolean
   distressAlerted: boolean
   distressAlertPromise: Promise<void> | null
   opsAlerted: boolean
 }
 
-const formatCallEndReason = (reason: string): string => {
+// 整分時補上「鐘」字讓照護者 LINE 通知讀起來更自然（例如「20 分鐘」而非「20 分」）。
+const formatDurationLabelZh = (durationMs: number): string => {
+  const sec = Math.max(1, Math.round(durationMs / 1000))
+  const label = formatDurationZh(sec)
+  return label.endsWith("分") ? `${label}鐘` : label
+}
+
+const formatCallEndReason = (
+  reason: string,
+  maxDurationMs = DEFAULT_VOICE_CALL_MAX_DURATION_MS,
+  silenceTimeoutMs = DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS
+): string => {
   if (reason === "client_hangup" || reason === "client_closed") return "已掛斷"
-  if (reason === "max_duration_reached") return "已達單次最長 3 分鐘上限"
+  if (reason === "max_duration_reached")
+    return `已達單次最長 ${formatDurationLabelZh(maxDurationMs)}上限`
+  if (reason === "silence_timeout")
+    return `連續 ${formatDurationLabelZh(silenceTimeoutMs)}無人說話自動結束`
   if (reason === "idle_timeout") return "無語音互動自動結束"
   if (reason === "gemini_closed" || reason === "gemini_error") return "系統連線中斷"
   if (reason === "replaced_by_new_call") return "重新發起新通話"
@@ -115,13 +153,15 @@ const formatCallEndReason = (reason: string): string => {
 const formatCallEndedCaregiverMessage = (
   durationSec: number,
   turnCount: number,
-  reason: string
+  reason: string,
+  maxDurationMs = DEFAULT_VOICE_CALL_MAX_DURATION_MS,
+  silenceTimeoutMs = DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS
 ): string =>
   [
     "📞 小花田語音通話已結束",
     `通話時長：${formatDurationZh(durationSec)}`,
     `對話輪數：${turnCount} 輪`,
-    `結束方式：${formatCallEndReason(reason)}`
+    `結束方式：${formatCallEndReason(reason, maxDurationMs, silenceTimeoutMs)}`
   ].join("\n")
 
 const isGeminiFailureReason = (reason: string): boolean =>
@@ -129,6 +169,7 @@ const isGeminiFailureReason = (reason: string): boolean =>
   reason === "gemini_closed" ||
   reason === "gemini_setup_failed" ||
   reason === "max_duration_reached" ||
+  reason === "silence_timeout" ||
   reason === "idle_timeout"
 
 const safeCloseCodeFromEvent = (event: unknown): number | null => {
@@ -818,13 +859,29 @@ export class VoiceCallRoom implements DurableObject {
       this.env.VOICE_CALL_MAX_DURATION_MS,
       DEFAULT_VOICE_CALL_MAX_DURATION_MS
     )
+    const silenceTimeoutMs = parsePositiveInt(
+      this.env.VOICE_CALL_SILENCE_TIMEOUT_MS,
+      DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS
+    )
 
     const session: ActiveCallSession = {
       callId,
       householdId,
       clientWs,
       geminiWs,
+      pendingGeminiWs: null,
+      systemInstruction,
       geminiReady: false,
+      geminiResumptionHandle: null,
+      geminiResumable: false,
+      reconnectingGemini: false,
+      reconnectAttempts: 0,
+      totalReconnectAttempts: 0,
+      reconnectAudioBuffer: [],
+      reconnectAudioBufferChars: 0,
+      primarySocketClosed: false,
+      lastPrimaryCloseCode: null,
+      sawGoAway: false,
       startedAt: this.now(),
       lastUserAudioAt: null,
       ttfaSamplesMs: [],
@@ -836,12 +893,18 @@ export class VoiceCallRoom implements DurableObject {
       distressAlerted: false,
       distressAlertPromise: null,
       opsAlerted: false,
+      maxDurationMs,
+      silenceTimeoutMs,
       maxTimer: setTimeout(() => {
         void this.endCall(session, "max_duration_reached")
       }, maxDurationMs),
       idleTimer: setTimeout(() => {
         void this.endCall(session, "idle_timeout")
-      }, DEFAULT_VOICE_CALL_IDLE_TIMEOUT_MS)
+      }, DEFAULT_VOICE_CALL_IDLE_TIMEOUT_MS),
+      silenceTimer: setTimeout(() => {
+        void this.endCall(session, "silence_timeout")
+      }, silenceTimeoutMs),
+      reconnectTimeoutTimer: null
     }
     this.activeSession = session
 
@@ -870,15 +933,7 @@ export class VoiceCallRoom implements DurableObject {
       geminiWs.addEventListener("open", sendSetup)
     }
 
-    geminiWs.addEventListener("message", (event) => {
-      void this.handleGeminiMessage(session, event.data, maxDurationMs, greetingPrompt)
-    })
-    geminiWs.addEventListener("close", (event) => {
-      void this.endCall(session, "gemini_closed", safeCloseCodeFromEvent(event))
-    })
-    geminiWs.addEventListener("error", () => {
-      void this.endCall(session, "gemini_error")
-    })
+    this.attachPrimaryGeminiListeners(session, geminiWs, maxDurationMs, greetingPrompt)
 
     clientWs.addEventListener("message", (event) => {
       resetIdleTimer()
@@ -892,20 +947,319 @@ export class VoiceCallRoom implements DurableObject {
     })
   }
 
+  private resetSilenceTimer(session: ActiveCallSession): void {
+    if (session.cleanedUp) return
+    clearTimeout(session.silenceTimer)
+    session.silenceTimer = setTimeout(() => {
+      void this.endCall(session, "silence_timeout")
+    }, session.silenceTimeoutMs)
+  }
+
+  private attachPrimaryGeminiListeners(
+    session: ActiveCallSession,
+    ws: WebSocket,
+    maxDurationMs: number,
+    greetingPrompt: string
+  ): void {
+    ws.addEventListener("message", (event) => {
+      // 只處理目前主連線的訊息，避免 make-before-break 切換後被舊連線關閉或殘餘訊號干擾。
+      if (session.cleanedUp || ws !== session.geminiWs) return
+      void this.handleGeminiMessage(session, ws, event.data, maxDurationMs, greetingPrompt)
+    })
+    ws.addEventListener("close", (event) => {
+      if (session.cleanedUp || ws !== session.geminiWs) return
+      this.handlePrimaryGeminiClose(
+        session,
+        safeCloseCodeFromEvent(event),
+        false,
+        maxDurationMs,
+        greetingPrompt
+      )
+    })
+    ws.addEventListener("error", () => {
+      if (session.cleanedUp || ws !== session.geminiWs) return
+      this.handlePrimaryGeminiClose(session, null, true, maxDurationMs, greetingPrompt)
+    })
+  }
+
+  private handlePrimaryGeminiClose(
+    session: ActiveCallSession,
+    closeCode: number | null,
+    isError: boolean,
+    maxDurationMs: number,
+    greetingPrompt: string
+  ): void {
+    if (session.cleanedUp) return
+    if (closeCode !== null) session.lastPrimaryCloseCode = closeCode
+
+    // 1008 多為金鑰或設定錯誤，直接結束並告警，避免無效重連。
+    if (closeCode === 1008) {
+      void this.endCall(session, "gemini_closed", 1008)
+      return
+    }
+
+    const canResume =
+      session.geminiReady &&
+      session.geminiResumptionHandle !== null &&
+      (session.sawGoAway || isError || closeCode !== 1000)
+
+    if (canResume) {
+      session.primarySocketClosed = true
+      if (session.reconnectingGemini) return
+      if (this.attemptGeminiReconnect(session, maxDurationMs, greetingPrompt, "primary_closed")) {
+        return
+      }
+    }
+
+    if (session.primarySocketClosed && !isError && session.reconnectingGemini) return
+    // 若先前已收到 goAway 卻以 1000 正常關閉（且重連耗盡或不可續接），不可傳入 1000 以免 endCall 靜默吞掉 ops alert。
+    const effectiveCloseCode =
+      !isError && closeCode === 1000 && session.sawGoAway ? null : closeCode
+    void this.endCall(session, isError ? "gemini_error" : "gemini_closed", effectiveCloseCode)
+  }
+
+  private attemptGeminiReconnect(
+    session: ActiveCallSession,
+    maxDurationMs: number,
+    greetingPrompt: string,
+    trigger: string
+  ): boolean {
+    // 計畫性重連（go_away / go_away_deferred）時原連線仍活著；若當下不可續接卻拿舊 handle 切換，
+    // 會截斷回覆並遺失對話脈絡，必須延後到重新恢復 resumable 才重連。
+    const isPlannedReconnect = trigger === "go_away" || trigger === "go_away_deferred"
+    if (
+      session.cleanedUp ||
+      session.reconnectingGemini ||
+      !session.geminiResumptionHandle ||
+      (isPlannedReconnect && !session.geminiResumable) ||
+      !this.env.GEMINI_API_KEY
+    ) {
+      return false
+    }
+    if (
+      session.reconnectAttempts >= MAX_GEMINI_RECONNECT_ATTEMPTS ||
+      session.totalReconnectAttempts >= MAX_GEMINI_TOTAL_RECONNECTS
+    ) {
+      return false
+    }
+
+    session.reconnectAttempts++
+    session.totalReconnectAttempts++
+    session.reconnectingGemini = true
+    const handle = session.geminiResumptionHandle
+    // 尚未收到 setupComplete 晉升為主連線前，先將新連線的續接狀態暫存於區域變數，避免握手失敗時覆蓋仍存活的舊連線狀態。
+    let hasPendingResumptionUpdate = false
+    let pendingResumable = false
+    let pendingResumptionHandle: string | null = null
+
+    let nextWs: WebSocket
+    try {
+      nextWs = this.createUpstreamSocket(buildGeminiLiveUrl(this.env.GEMINI_API_KEY))
+    } catch {
+      session.reconnectingGemini = false
+      safeLog({ type: "voice_call_gemini_reconnect_failed", detail: "socket_create_error" })
+      return false
+    }
+
+    session.pendingGeminiWs = nextWs
+    // 僅記錄重連次數與原因，絕不把 resumption handle 寫進 log 或送往平板端。
+    safeLog({
+      type: "voice_call_gemini_reconnect_start",
+      status: session.reconnectAttempts,
+      detail: trigger
+    })
+
+    const clearReconnectTimer = () => {
+      if (session.reconnectTimeoutTimer !== null) {
+        clearTimeout(session.reconnectTimeoutTimer)
+        session.reconnectTimeoutTimer = null
+      }
+    }
+
+    const flushReconnectAudioBuffer = (targetWs: WebSocket, logType: string) => {
+      if (session.reconnectAudioBuffer.length === 0 || targetWs.readyState !== 1) return
+      const pendingChunks = session.reconnectAudioBuffer
+      session.reconnectAudioBuffer = []
+      session.reconnectAudioBufferChars = 0
+      let flushed = 0
+      for (const chunk of pendingChunks) {
+        if (safeSendJson(targetWs, buildGeminiLiveAudioChunk(chunk))) flushed++
+      }
+      if (flushed > 0) {
+        session.waitingForFirstAudio = true
+        safeLog({ type: logType, status: flushed })
+      }
+    }
+
+    const failReconnect = (failReason: string, closeCode: number | null = null) => {
+      if (session.cleanedUp || session.pendingGeminiWs !== nextWs) return
+      clearReconnectTimer()
+      session.pendingGeminiWs = null
+      session.reconnectingGemini = false
+      safeCloseWs(nextWs, 1000, "reconnect_failed")
+      safeLog({
+        type: "voice_call_gemini_reconnect_failed",
+        status: closeCode ?? undefined,
+        detail: failReason
+      })
+      if (session.primarySocketClosed) {
+        if (
+          closeCode !== 1008 &&
+          session.geminiResumptionHandle &&
+          this.attemptGeminiReconnect(session, maxDurationMs, greetingPrompt, "retry_after_fail")
+        ) {
+          return
+        }
+        // 原連線若因 goAway 正常關閉（1000），不可蓋掉續接失敗的事實；改保留非 1000 錯誤碼或傳 null 以觸發告警。
+        const terminalCode =
+          closeCode !== null && closeCode !== 1000
+            ? closeCode
+            : session.lastPrimaryCloseCode !== null && session.lastPrimaryCloseCode !== 1000
+              ? session.lastPrimaryCloseCode
+              : null
+        void this.endCall(session, "gemini_closed", terminalCode)
+        return
+      }
+      // 計畫性重連失敗且原連線仍活著時，把暫存音訊退回原連線送出，避免握手期間說話遺失。
+      flushReconnectAudioBuffer(session.geminiWs, "voice_call_gemini_buffer_restored")
+    }
+
+    session.reconnectTimeoutTimer = setTimeout(() => {
+      failReconnect("handshake_timeout")
+    }, GEMINI_RECONNECT_HANDSHAKE_TIMEOUT_MS)
+
+    const sendResumeSetup = () => {
+      if (session.cleanedUp || session.pendingGeminiWs !== nextWs) return
+      const payload = buildGeminiLiveSetupMessage({
+        model: this.env.GEMINI_LIVE_MODEL?.trim() || DEFAULT_GEMINI_LIVE_MODEL,
+        voiceName: this.env.GEMINI_TTS_VOICE?.trim() || DEFAULT_TTS_VOICE,
+        systemInstruction: session.systemInstruction,
+        resumptionHandle: handle
+      })
+      if (!safeSendJson(nextWs, payload)) {
+        failReconnect("setup_send_failed")
+      }
+    }
+
+    if (nextWs.readyState === 1) {
+      sendResumeSetup()
+    } else {
+      nextWs.addEventListener("open", sendResumeSetup)
+    }
+
+    nextWs.addEventListener("message", (event) => {
+      if (session.cleanedUp || session.pendingGeminiWs !== nextWs) return
+      void (async () => {
+        const text = await decodeWsPayloadText(event.data)
+        if (session.cleanedUp || session.pendingGeminiWs !== nextWs || !text) return
+        const parsed = parseGeminiLiveServerMessage(text)
+        if (parsed.kind === "invalid") return
+
+        if (parsed.sessionResumptionUpdate) {
+          hasPendingResumptionUpdate = true
+          pendingResumable = parsed.sessionResumptionUpdate.resumable
+          if (
+            parsed.sessionResumptionUpdate.resumable &&
+            parsed.sessionResumptionUpdate.newHandle
+          ) {
+            pendingResumptionHandle = parsed.sessionResumptionUpdate.newHandle
+          }
+        }
+
+        if (!parsed.setupComplete) return
+
+        // 新連線握手完成後才切換主連線並關閉舊連線（make-before-break），避免通話突然中斷。
+        clearReconnectTimer()
+        const oldWs = session.geminiWs
+        const attemptNum = session.reconnectAttempts
+        session.geminiWs = nextWs
+        session.pendingGeminiWs = null
+        session.reconnectingGemini = false
+        session.primarySocketClosed = false
+        session.lastPrimaryCloseCode = null
+        session.reconnectAttempts = 0
+        session.sawGoAway = false
+        if (hasPendingResumptionUpdate) {
+          session.geminiResumable = pendingResumable
+          if (pendingResumable && pendingResumptionHandle) {
+            session.geminiResumptionHandle = pendingResumptionHandle
+          }
+        }
+        this.attachPrimaryGeminiListeners(session, nextWs, maxDurationMs, greetingPrompt)
+        safeCloseWs(oldWs, 1000, "session_resumed")
+        safeLog({ type: "voice_call_gemini_resumed", status: attemptNum })
+
+        // 新連線就緒後依 FIFO 補送重連期間暫存的麥克風音訊，避免長輩講到一半的句子遺失。
+        flushReconnectAudioBuffer(nextWs, "voice_call_gemini_buffer_flushed")
+
+        if (
+          parsed.audioChunks.length > 0 ||
+          parsed.inputTranscript ||
+          parsed.outputTranscript ||
+          parsed.interrupted ||
+          parsed.turnComplete ||
+          parsed.hasGoAway
+        ) {
+          await this.handleGeminiMessage(session, nextWs, event.data, maxDurationMs, greetingPrompt)
+        }
+      })()
+    })
+
+    nextWs.addEventListener("close", (event) => {
+      failReconnect("socket_closed", safeCloseCodeFromEvent(event))
+    })
+    nextWs.addEventListener("error", () => {
+      failReconnect("socket_error")
+    })
+
+    return true
+  }
+
   private async handleGeminiMessage(
     session: ActiveCallSession,
+    sourceWs: WebSocket,
     rawData: unknown,
     maxDurationMs: number,
     greetingPrompt: string
   ): Promise<void> {
-    if (session.cleanedUp) return
+    if (session.cleanedUp || sourceWs !== session.geminiWs) return
     const text = await decodeWsPayloadText(rawData)
-    if (!text) return
+    if (session.cleanedUp || sourceWs !== session.geminiWs || !text) return
     const parsed = parseGeminiLiveServerMessage(text)
     if (parsed.kind === "invalid") return
 
+    if (parsed.sessionResumptionUpdate) {
+      session.geminiResumable = parsed.sessionResumptionUpdate.resumable
+      if (parsed.sessionResumptionUpdate.resumable && parsed.sessionResumptionUpdate.newHandle) {
+        session.geminiResumptionHandle = parsed.sessionResumptionUpdate.newHandle
+      }
+      // 若先收到 GoAway 時尚未有可用 handle 或當下不可續接，等恢復 resumable 且有 handle 後才啟動無縫續接。
+      if (
+        session.sawGoAway &&
+        session.geminiResumable &&
+        session.geminiResumptionHandle &&
+        !session.reconnectingGemini
+      ) {
+        this.attemptGeminiReconnect(session, maxDurationMs, greetingPrompt, "go_away_deferred")
+      }
+    }
+
+    if (parsed.hasGoAway) {
+      session.sawGoAway = true
+      safeLog({ type: "voice_call_gemini_go_away", detail: parsed.goAwayTimeLeft ?? "unknown" })
+      if (
+        session.geminiResumable &&
+        session.geminiResumptionHandle &&
+        !session.reconnectingGemini
+      ) {
+        this.attemptGeminiReconnect(session, maxDurationMs, greetingPrompt, "go_away")
+      }
+    }
+
     if (parsed.setupComplete && !session.geminiReady) {
       session.geminiReady = true
+      // 連線就緒後再重置靜音計時，避免握手與載入提示詞耗掉長輩開口時間。
+      this.resetSilenceTimer(session)
       safeSendJson(session.clientWs, {
         type: "call_connected",
         callId: session.callId,
@@ -913,6 +1267,16 @@ export class VoiceCallRoom implements DurableObject {
       })
       // 讓小花田在接聽後主動先開口招呼，避免長輩對著無聲畫面不知何時說話。
       safeSendJson(session.geminiWs, buildGeminiLiveClientGreeting(greetingPrompt))
+    }
+
+    const hasUserSpeech = Boolean(
+      parsed.inputTranscript && parsed.inputTranscript.trim().length > 0
+    )
+    const hasModelActivity = parsed.audioChunks.length > 0 || parsed.turnComplete
+    // 僅在真實對話活動（語音轉錄、插話打斷、AI 說話或回合結束）時重置靜音計時，
+    // 避免網頁／App 持續送出安靜背景音訊封包導致沒人講話卻永遠不掛斷。
+    if (hasUserSpeech || parsed.interrupted || hasModelActivity) {
+      this.resetSilenceTimer(session)
     }
 
     if (parsed.inputTranscript) {
@@ -966,7 +1330,27 @@ export class VoiceCallRoom implements DurableObject {
       return
     }
     if (parsed.type === "audio" && typeof parsed.data === "string" && parsed.data.length > 0) {
-      if (!session.geminiReady || session.geminiWs.readyState !== 1) return
+      if (!session.geminiReady) return
+      // 計畫性 goAway 續接與意外斷線重連期間都須暫存麥克風音訊，避免續接舊 handle 後遺失握手期間的語音。
+      if (
+        session.reconnectingGemini ||
+        session.primarySocketClosed ||
+        session.geminiWs.readyState !== 1
+      ) {
+        if (session.reconnectingGemini && parsed.data.length <= MAX_RECONNECT_AUDIO_BUFFER_CHARS) {
+          session.reconnectAudioBuffer.push(parsed.data)
+          session.reconnectAudioBufferChars += parsed.data.length
+          while (
+            session.reconnectAudioBuffer.length > MAX_RECONNECT_AUDIO_BUFFER_CHUNKS ||
+            session.reconnectAudioBufferChars > MAX_RECONNECT_AUDIO_BUFFER_CHARS
+          ) {
+            const dropped = session.reconnectAudioBuffer.shift()
+            if (dropped) session.reconnectAudioBufferChars -= dropped.length
+          }
+          session.lastUserAudioAt = this.now()
+        }
+        return
+      }
       session.lastUserAudioAt = this.now()
       session.waitingForFirstAudio = true
       safeSendJson(session.geminiWs, buildGeminiLiveAudioChunk(parsed.data))
@@ -1028,13 +1412,24 @@ export class VoiceCallRoom implements DurableObject {
   ): Promise<void> {
     if (session.cleanedUp) return
     session.cleanedUp = true
+    session.reconnectAudioBuffer = []
+    session.reconnectAudioBufferChars = 0
     clearTimeout(session.maxTimer)
     clearTimeout(session.idleTimer)
+    clearTimeout(session.silenceTimer)
+    if (session.reconnectTimeoutTimer !== null) {
+      clearTimeout(session.reconnectTimeoutTimer)
+      session.reconnectTimeoutTimer = null
+    }
     if (this.activeSession === session) this.activeSession = null
 
-    // 先關閉出站 Gemini WebSocket 與通知平板，避免慢速外部 LINE/D1 I/O 拖住連線或延長計費。
+    // 先關閉出站 Gemini WebSocket（含續接中的備援連線）與通知平板，避免慢速外部 I/O 拖住連線或延長計費。
     safeSendJson(session.clientWs, { type: "call_ended", reason })
     safeCloseWs(session.clientWs, 1000, reason)
+    if (session.pendingGeminiWs) {
+      safeCloseWs(session.pendingGeminiWs, 1000, reason)
+      session.pendingGeminiWs = null
+    }
     safeCloseWs(session.geminiWs, 1000, reason)
 
     if (session.distressAlertPromise) {
@@ -1083,7 +1478,13 @@ export class VoiceCallRoom implements DurableObject {
 
     await this.notifyCaregivers(
       session.householdId,
-      formatCallEndedCaregiverMessage(durationSec, session.turnCount, reason),
+      formatCallEndedCaregiverMessage(
+        durationSec,
+        session.turnCount,
+        reason,
+        session.maxDurationMs,
+        session.silenceTimeoutMs
+      ),
       "voice_call_summary_push_failed"
     )
   }
