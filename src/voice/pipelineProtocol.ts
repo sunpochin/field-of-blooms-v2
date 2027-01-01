@@ -6,7 +6,7 @@ import type { Env } from "../config/env"
 
 export type VoiceCallEngine = "live" | "pipeline"
 export type PipelineSttProvider = "deepgram" | "gemini"
-export type PipelineTtsProvider = "azure" | "elevenlabs"
+export type PipelineTtsProvider = "azure" | "elevenlabs" | "gemini"
 
 export const DEFAULT_VOICE_CALL_ENGINE: VoiceCallEngine = "live"
 export const DEFAULT_PIPELINE_LLM_MODEL = "gemini-2.5-flash-lite"
@@ -14,6 +14,8 @@ export const DEFAULT_PIPELINE_STT_MODEL = "nova-3"
 export const DEFAULT_PIPELINE_STT_LANGUAGE = "zh-TW"
 export const DEFAULT_PIPELINE_TTS_VOICE_AZURE = "zh-TW-HsiaoChenNeural"
 export const DEFAULT_PIPELINE_TTS_MODEL_ELEVENLABS = "eleven_flash_v2_5"
+export const DEFAULT_PIPELINE_TTS_MODEL_GEMINI = "gemini-2.5-flash-preview-tts"
+export const DEFAULT_PIPELINE_TTS_VOICE_GEMINI = "Leda"
 
 export const PIPELINE_INPUT_SAMPLE_RATE = 16_000
 export const PIPELINE_OUTPUT_SAMPLE_RATE = 24_000
@@ -61,14 +63,21 @@ export const resolvePipelineConfig = (env: Partial<Env>): PipelineConfig => {
 
   const rawTts = env.PIPELINE_TTS_PROVIDER?.trim().toLowerCase()
   const hasAzure = Boolean(env.AZURE_SPEECH_KEY?.trim() && env.AZURE_SPEECH_REGION?.trim())
+  // gemini 串流 TTS 需明確設 PIPELINE_TTS_PROVIDER="gemini" 啟用，保留既有 azure/elevenlabs 的 fail-closed 預設行為。
   const ttsProvider: PipelineTtsProvider =
-    rawTts === "azure" || rawTts === "elevenlabs" ? rawTts : hasAzure ? "azure" : "elevenlabs"
+    rawTts === "azure" || rawTts === "elevenlabs" || rawTts === "gemini"
+      ? rawTts
+      : hasAzure
+        ? "azure"
+        : "elevenlabs"
 
   const ttsVoice =
     env.PIPELINE_TTS_VOICE?.trim() ||
     (ttsProvider === "azure"
       ? DEFAULT_PIPELINE_TTS_VOICE_AZURE
-      : (env.ELEVENLABS_VOICE_ID?.trim() ?? ""))
+      : ttsProvider === "gemini"
+        ? env.GEMINI_TTS_VOICE?.trim() || DEFAULT_PIPELINE_TTS_VOICE_GEMINI
+        : (env.ELEVENLABS_VOICE_ID?.trim() ?? ""))
 
   const rawAck = env.PIPELINE_ACK_TONE_ENABLED?.trim().toLowerCase()
   const ackToneEnabled = rawAck !== "false" && rawAck !== "0"
@@ -84,7 +93,11 @@ export const resolvePipelineConfig = (env: Partial<Env>): PipelineConfig => {
     sttLanguage: env.PIPELINE_STT_LANGUAGE?.trim() || DEFAULT_PIPELINE_STT_LANGUAGE,
     ttsProvider,
     ttsVoice,
-    ttsModel: env.PIPELINE_TTS_MODEL?.trim() || DEFAULT_PIPELINE_TTS_MODEL_ELEVENLABS,
+    ttsModel:
+      env.PIPELINE_TTS_MODEL?.trim() ||
+      (ttsProvider === "gemini"
+        ? env.GEMINI_TTS_MODEL?.trim() || DEFAULT_PIPELINE_TTS_MODEL_GEMINI
+        : DEFAULT_PIPELINE_TTS_MODEL_ELEVENLABS),
     ackToneEnabled
   }
 }
@@ -101,10 +114,11 @@ export const hasRequiredPipelineConfig = (
   if (config.ttsProvider === "azure") {
     if (!env.AZURE_SPEECH_KEY?.trim()) missing.push("AZURE_SPEECH_KEY")
     if (!env.AZURE_SPEECH_REGION?.trim()) missing.push("AZURE_SPEECH_REGION")
-  } else {
+  } else if (config.ttsProvider === "elevenlabs") {
     if (!env.ELEVENLABS_API_KEY?.trim()) missing.push("ELEVENLABS_API_KEY")
     if (!config.ttsVoice.trim()) missing.push("ELEVENLABS_VOICE_ID")
   }
+  // gemini TTS 直接複用上方已檢查的 GEMINI_API_KEY，不要求 Azure / ElevenLabs 金鑰。
   return missing.length === 0 ? { ok: true } : { ok: false, missing }
 }
 
@@ -139,25 +153,48 @@ export const splitTextIntoClauses = (
   return { clauses, rest }
 }
 
-const extractGeminiTextFromEvent = (rawJson: string): string | null => {
+const GEMINI_PCM_MIME_PATTERN = /^audio\/(pcm|l16)/i
+
+// 共用 SSE 行緩衝器：保留跨 TCP chunk 的殘留尾巴，供文字與音訊 SSE 解析共用。
+const parseSseDataPayloads = (
+  sseBuffer: string,
+  flush = false
+): { payloads: string[]; rest: string } => {
+  const payloads: string[] = []
+  const lines = sseBuffer.split(/\r?\n/)
+  const rest = flush ? "" : (lines.pop() ?? "")
+
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith("data:")) continue
+    const payload = trimmed.slice(5).trim()
+    if (!payload || payload === "[DONE]") continue
+    payloads.push(payload)
+  }
+  return { payloads, rest }
+}
+
+const extractGeminiPartsFromEvent = (rawJson: string): unknown[] => {
   let parsed: unknown
   try {
     parsed = JSON.parse(rawJson)
   } catch {
-    return null
+    return []
   }
-  if (!isRecord(parsed)) return null
+  if (!isRecord(parsed)) return []
   const candidates = Reflect.get(parsed, "candidates")
-  if (!Array.isArray(candidates) || candidates.length === 0) return null
+  if (!Array.isArray(candidates) || candidates.length === 0) return []
   const firstCandidate: unknown = candidates[0]
-  if (!isRecord(firstCandidate)) return null
+  if (!isRecord(firstCandidate)) return []
   const content = Reflect.get(firstCandidate, "content")
-  if (!isRecord(content)) return null
+  if (!isRecord(content)) return []
   const parts = Reflect.get(content, "parts")
-  if (!Array.isArray(parts)) return null
+  return Array.isArray(parts) ? parts : []
+}
 
+const extractGeminiTextFromEvent = (rawJson: string): string | null => {
   const out: string[] = []
-  for (const part of parts) {
+  for (const part of extractGeminiPartsFromEvent(rawJson)) {
     if (!isRecord(part)) continue
     // 略過模型內部 reasoning part，避免思考草稿被送到 TTS 唸出來。
     if (Reflect.get(part, "thought") === true) continue
@@ -167,24 +204,49 @@ const extractGeminiTextFromEvent = (rawJson: string): string | null => {
   return out.length > 0 ? out.join("") : null
 }
 
+const extractGeminiAudioBase64FromEvent = (rawJson: string): string[] => {
+  const out: string[] = []
+  for (const part of extractGeminiPartsFromEvent(rawJson)) {
+    if (!isRecord(part)) continue
+    if (Reflect.get(part, "thought") === true) continue
+    // 同時相容 Gemini REST 文件常見的 camelCase inlineData 與 snake_case inline_data。
+    const inline = Reflect.get(part, "inlineData") ?? Reflect.get(part, "inline_data")
+    if (!isRecord(inline)) continue
+    const mimeRaw = Reflect.get(inline, "mimeType") ?? Reflect.get(inline, "mime_type")
+    if (typeof mimeRaw === "string" && mimeRaw.trim() && !GEMINI_PCM_MIME_PATTERN.test(mimeRaw)) {
+      continue
+    }
+    const data = Reflect.get(inline, "data")
+    if (typeof data === "string" && data.trim().length > 0) out.push(data.trim())
+  }
+  return out
+}
+
 // 狀態式 SSE 行解析器：保留跨 TCP chunk 的殘留尾巴，避免 JSON 被截在半行而漏字。
 export const parseGeminiSseChunk = (
   sseBuffer: string,
   flush = false
 ): { texts: string[]; rest: string } => {
   const texts: string[] = []
-  const lines = sseBuffer.split(/\r?\n/)
-  const rest = flush ? "" : (lines.pop() ?? "")
-
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (!trimmed.startsWith("data:")) continue
-    const payload = trimmed.slice(5).trim()
-    if (!payload || payload === "[DONE]") continue
+  const { payloads, rest } = parseSseDataPayloads(sseBuffer, flush)
+  for (const payload of payloads) {
     const text = extractGeminiTextFromEvent(payload)
     if (text) texts.push(text)
   }
   return { texts, rest }
+}
+
+// 解析 Gemini streamGenerateContent?alt=sse 的 PCM 音訊區塊，維持跨 chunk 的緩衝與格式篩選。
+export const parseGeminiAudioSseChunk = (
+  sseBuffer: string,
+  flush = false
+): { audioBase64Chunks: string[]; rest: string } => {
+  const audioBase64Chunks: string[] = []
+  const { payloads, rest } = parseSseDataPayloads(sseBuffer, flush)
+  for (const payload of payloads) {
+    audioBase64Chunks.push(...extractGeminiAudioBase64FromEvent(payload))
+  }
+  return { audioBase64Chunks, rest }
 }
 
 export const extractDeepgramTranscript = (payload: unknown): string => {

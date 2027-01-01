@@ -9,6 +9,7 @@ import {
   streamAzureTts,
   streamElevenLabsTts,
   streamGeminiReply,
+  streamGeminiTts,
   transcribeWithDeepgram,
   transcribeWithGemini
 } from "../../src/voice/pipelineProviders"
@@ -197,6 +198,82 @@ describe("TTS streaming providers", () => {
         { fetchImpl: fetchMock }
       )
     ).rejects.toThrow("elevenlabs_tts_http_429")
+  })
+
+  it("streams Gemini PCM24k via SSE using x-goog-api-key header and odd-byte sample alignment", async () => {
+    const enc = new TextEncoder()
+    // 0x01, 0x02, 0x03 (3 bytes = "AQID") 與 0x04, 0x05, 0x06 (3 bytes = "BAUG")
+    const stream = makeByteStream([
+      enc.encode(
+        'data: {"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AQID"}}]}}]}\n'
+      ),
+      enc.encode(
+        'data: {"candidates":[{"content":{"parts":[{"inline_data":{"mime_type":"audio/L16;rate=24000","data":"BAUG"'
+      ),
+      enc.encode("}}]}}]}\ndata: [DONE]\n")
+    ])
+    const fetchMock = vi.fn().mockResolvedValue(new Response(stream, { status: 200 }))
+    const chunks: Uint8Array[] = []
+    const onFirstChunk = vi.fn()
+
+    const env = {
+      GEMINI_API_KEY: "gem-secret",
+      PIPELINE_TTS_PROVIDER: "gemini"
+    }
+    const client = createPipelineProviderClient(env, resolvePipelineConfig(env), {
+      fetchImpl: fetchMock
+    })
+
+    const res = await client.streamTts(
+      "午安呀",
+      { onPcmChunk: (c) => chunks.push(c), onFirstChunk },
+      new AbortController().signal
+    )
+    expect(chunks.every((c) => c.length % 2 === 0)).toBe(true)
+    expect([...concatBytes(chunks)]).toEqual([1, 2, 3, 4, 5, 6])
+    expect(onFirstChunk).toHaveBeenCalledOnce()
+    expect(res.provider).toBe("gemini")
+    expect(res.totalBytes).toBe(6)
+    const [url, init] = fetchMock.mock.calls[0]!
+    expect(String(url)).toContain("gemini-2.5-flash-preview-tts:streamGenerateContent?alt=sse")
+    expect(String(url)).not.toContain("gem-secret")
+    expect(init?.headers).toMatchObject({ "x-goog-api-key": "gem-secret" })
+    const body = JSON.parse(String(init?.body))
+    expect(body.generationConfig).toEqual({
+      responseModalities: ["AUDIO"],
+      speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Leda" } } }
+    })
+  })
+
+  it("surfaces Gemini TTS HTTP and malformed base64 errors cleanly", async () => {
+    const httpErrFetch = vi.fn().mockResolvedValue(new Response("err", { status: 503 }))
+    await expect(
+      streamGeminiTts(
+        "午安",
+        { apiKey: "g", model: "gemini-2.5-flash-preview-tts", voiceName: "Leda" },
+        { onPcmChunk: () => {} },
+        new AbortController().signal,
+        { fetchImpl: httpErrFetch }
+      )
+    ).rejects.toThrow("gemini_tts_http_503")
+
+    const badB64Fetch = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(
+          'data: {"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"!!!bad!!!"}}]}}]}\n',
+          { status: 200 }
+        )
+      )
+    await expect(
+      streamGeminiTts(
+        "午安",
+        { apiKey: "g", model: "gemini-2.5-flash-preview-tts", voiceName: "Leda" },
+        { onPcmChunk: () => {} },
+        new AbortController().signal,
+        { fetchImpl: badB64Fetch }
+      )
+    ).rejects.toThrow("gemini_tts_invalid_audio")
   })
 
   it("aborts stalled provider requests via per-operation deadline signal", async () => {

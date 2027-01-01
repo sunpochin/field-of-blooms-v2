@@ -1,4 +1,4 @@
-// 檔案用途：封裝非 Live 串流語音管線的外部供應商呼叫（Deepgram/Gemini STT、Gemini SSE LLM、Azure/ElevenLabs 串流 PCM24k TTS）。
+// 檔案用途：封裝非 Live 串流語音管線的外部供應商呼叫（Deepgram/Gemini STT、Gemini SSE LLM、Azure/ElevenLabs/Gemini 串流 PCM24k TTS）。
 // 所在層：src/voice；隔離外部 HTTP/SSE 格式與奇數位元組串流對齊，並支援注入 fetch 供離線單元測試與 benchmark 共用。
 // 主要關聯：src/voice/pipelineProtocol.ts、src/voice/tts.ts、src/voice/pipelineSession.ts 與 scripts/bench-voice-pipeline.ts。
 
@@ -8,10 +8,11 @@ import {
   buildAzureSsml,
   createEvenBytePcmChunker,
   extractDeepgramTranscript,
+  parseGeminiAudioSseChunk,
   parseGeminiSseChunk,
   type PipelineConfig
 } from "./pipelineProtocol"
-import { bytesToBase64 } from "./tts"
+import { base64ToBytes, bytesToBase64 } from "./tts"
 
 const DEFAULT_MAX_OUTPUT_TOKENS = 256
 const AZURE_REGION_PATTERN = /^[a-z0-9-]+$/i
@@ -441,6 +442,106 @@ export const streamElevenLabsTts = async (
   }
 }
 
+export const streamGeminiTts = async (
+  text: string,
+  options: { apiKey: string; model: string; voiceName: string },
+  callbacks: TtsStreamCallbacks,
+  signal: AbortSignal,
+  deps: ProviderDeps = {}
+): Promise<TtsStreamResult> => {
+  const fetchImpl = deps.fetchImpl ?? fetch
+  const now = deps.now ?? (() => Date.now())
+  const startedAt = now()
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(options.model)}:streamGenerateContent?alt=sse`
+  const deadline = withDeadlineSignal(signal, deps.ttsTimeoutMs ?? DEFAULT_TTS_TIMEOUT_MS)
+  try {
+    const response = await fetchImpl(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        // 透過 header 傳遞金鑰，避免錯誤追蹤或代理記錄到網址列 query string。
+        "x-goog-api-key": options.apiKey
+      },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text }] }],
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName: options.voiceName } }
+          }
+        }
+      }),
+      signal: deadline.signal
+    })
+    if (!response.ok) {
+      throw new Error(`gemini_tts_http_${response.status}`)
+    }
+
+    const chunker = createEvenBytePcmChunker()
+    const decoder = new TextDecoder()
+    let sseBuffer = ""
+    let totalBytes = 0
+    let ttfbMs: number | null = null
+
+    const emitAudioBase64 = (b64: string) => {
+      let raw: Uint8Array
+      try {
+        raw = base64ToBytes(b64)
+      } catch {
+        throw new Error("gemini_tts_invalid_audio")
+      }
+      const aligned = chunker.push(raw)
+      if (aligned.length === 0) return
+      if (ttfbMs === null) {
+        ttfbMs = Math.max(0, now() - startedAt)
+        callbacks.onFirstChunk?.(ttfbMs)
+      }
+      totalBytes += aligned.length
+      callbacks.onPcmChunk(aligned)
+    }
+
+    const consume = (chunkText: string, flush: boolean) => {
+      sseBuffer += chunkText
+      const parsed = parseGeminiAudioSseChunk(sseBuffer, flush)
+      sseBuffer = parsed.rest
+      for (const b64 of parsed.audioBase64Chunks) {
+        emitAudioBase64(b64)
+      }
+    }
+
+    if (response.body) {
+      const reader = response.body.getReader()
+      try {
+        while (true) {
+          if (deadline.signal.aborted) {
+            await reader.cancel().catch(() => {})
+            throw new Error("gemini_tts_aborted")
+          }
+          const { done, value } = await reader.read()
+          if (done) break
+          if (value) consume(decoder.decode(value, { stream: true }), false)
+        }
+        consume(decoder.decode(), true)
+      } finally {
+        reader.releaseLock()
+      }
+    } else {
+      consume(await response.text(), true)
+    }
+
+    chunker.flush()
+    return {
+      totalBytes,
+      ttfbMs,
+      latencyMs: Math.max(0, now() - startedAt),
+      provider: "gemini"
+    }
+  } finally {
+    deadline.cleanup()
+  }
+}
+
 export const createPipelineProviderClient = (
   env: Partial<Env>,
   config: PipelineConfig,
@@ -490,6 +591,19 @@ export const createPipelineProviderClient = (
         {
           apiKey: env.AZURE_SPEECH_KEY?.trim() ?? "",
           region: env.AZURE_SPEECH_REGION?.trim() ?? "",
+          voiceName: config.ttsVoice
+        },
+        callbacks,
+        signal,
+        deps
+      )
+    }
+    if (config.ttsProvider === "gemini") {
+      return streamGeminiTts(
+        text,
+        {
+          apiKey: env.GEMINI_API_KEY?.trim() ?? "",
+          model: config.ttsModel,
           voiceName: config.ttsVoice
         },
         callbacks,

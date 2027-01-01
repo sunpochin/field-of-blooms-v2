@@ -12,6 +12,7 @@ import {
   extractDeepgramTranscript,
   generateAckTonePcm24k,
   hasRequiredPipelineConfig,
+  parseGeminiAudioSseChunk,
   parseGeminiSseChunk,
   percentileMs,
   resolvePipelineConfig,
@@ -62,6 +63,26 @@ describe("resolvePipelineConfig & hasRequiredPipelineConfig", () => {
       missing: ["GEMINI_API_KEY", "ELEVENLABS_API_KEY", "ELEVENLABS_VOICE_ID"]
     })
   })
+
+  it("supports explicit gemini streaming TTS using only GEMINI_API_KEY and falls back to GEMINI_TTS_* settings", () => {
+    const defaultEnv = { GEMINI_API_KEY: "gem", PIPELINE_TTS_PROVIDER: "gemini" }
+    const defaultCfg = resolvePipelineConfig(defaultEnv)
+    expect(defaultCfg.ttsProvider).toBe("gemini")
+    expect(defaultCfg.ttsModel).toBe("gemini-2.5-flash-preview-tts")
+    expect(defaultCfg.ttsVoice).toBe("Leda")
+    expect(hasRequiredPipelineConfig(defaultEnv, defaultCfg)).toEqual({ ok: true })
+
+    const customEnv = {
+      GEMINI_API_KEY: "gem",
+      PIPELINE_TTS_PROVIDER: "gemini",
+      GEMINI_TTS_MODEL: "gemini-custom-tts",
+      GEMINI_TTS_VOICE: "Puck"
+    }
+    const customCfg = resolvePipelineConfig(customEnv)
+    expect(customCfg.ttsModel).toBe("gemini-custom-tts")
+    expect(customCfg.ttsVoice).toBe("Puck")
+    expect(hasRequiredPipelineConfig(customEnv, customCfg)).toEqual({ ok: true })
+  })
 })
 
 describe("splitTextIntoClauses", () => {
@@ -91,6 +112,17 @@ describe("parseGeminiSseChunk", () => {
 
     const r2 = parseGeminiSseChunk(r1.rest + "]}\r\ndata: not-json\r\ndata: [DONE]\r\n", true)
     expect(r2.texts).toEqual(["您"])
+    expect(r2.rest).toBe("")
+  })
+
+  it("parses Gemini audio SSE chunks across inlineData/inline_data and skips thought or non-PCM parts", () => {
+    const part1 =
+      'data: {"candidates":[{"content":{"parts":[{"thought":true,"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAA"}},{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AQI="}}]}}]}\r\n' +
+      'data: {"candidates":[{"content":{"parts":[{"inline_data":{"mime_type":"text/plain","data":"skip"}},{"inline_data":{"mime_type":"audio/L16;codec=pcm;rate=24000","data":"'
+    const r1 = parseGeminiAudioSseChunk(part1, false)
+    expect(r1.audioBase64Chunks).toEqual(["AQI="])
+    const r2 = parseGeminiAudioSseChunk(r1.rest + 'AwQ="}}]}}]}\r\ndata: [DONE]\r\n', true)
+    expect(r2.audioBase64Chunks).toEqual(["AwQ="])
     expect(r2.rest).toBe("")
   })
 })
