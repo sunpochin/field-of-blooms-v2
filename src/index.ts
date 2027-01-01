@@ -7,6 +7,7 @@ import type { Env, HouseholdTaskAction, TaskQueueMessage } from "./config/env"
 import { webhookLineRoute } from "./routes/webhookLine"
 import { healthRoute } from "./routes/health"
 import { voiceCallRoute } from "./routes/voiceCall"
+import { securityHeadersMiddleware } from "./routes/securityHeaders"
 export { VoiceCallRoom } from "./voice/voiceCallRoom"
 import { sendWeeklyDigest } from "./scheduled/weeklyDigest"
 import { sendReheGatheringReminder } from "./scheduled/reheGathering"
@@ -28,6 +29,8 @@ import { safeLog } from "./privacy/logGuard"
 import { sendOpsAlert } from "./ops/alert"
 
 const app = new Hono<{ Bindings: Env }>()
+// 在掛載路由前套用全站安全回應標頭，確保 2xx／4xx／5xx 一律帶防嗅探與防點擊劫持保護。
+app.use("*", securityHeadersMiddleware)
 app.route("/", webhookLineRoute)
 app.route("/", healthRoute)
 app.route("/", voiceCallRoute)

@@ -7,6 +7,7 @@ import type { Env } from "../config/env"
 import * as repo from "../db/repo"
 import { verifyVoiceCallToken } from "../voice/liveProtocol"
 import { renderVoiceCallHtml, renderVoiceCallManifest } from "./voiceCallPage"
+import { buildVoiceCallCsp, generateCspNonce } from "./securityHeaders"
 
 export const voiceCallRoute = new Hono<{ Bindings: Env }>()
 
@@ -119,9 +120,12 @@ voiceCallRoute.get("/call", async (c) => {
       return c.text("Unauthorized voice call token", 401)
     }
   }
-  return c.html(renderVoiceCallHtml(), 200, {
+  // 每請求產生獨立 CSP nonce，讓單頁內聯樣式與腳本免用 'unsafe-inline'，同時鎖定 AudioWorklet blob、同源 WebSocket 與 R2 音檔來源。
+  const cspNonce = generateCspNonce()
+  return c.html(renderVoiceCallHtml(cspNonce), 200, {
     ...NO_STORE_HEADERS,
-    "Referrer-Policy": "no-referrer"
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": buildVoiceCallCsp(cspNonce, c.env.VOICE_PUBLIC_BASE_URL, c.req.url)
   })
 })
 

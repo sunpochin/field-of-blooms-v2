@@ -46,7 +46,10 @@ export const renderVoiceCallManifest = (): string =>
 
 // 回傳單頁無外部 CDN 依賴的 PWA HTML：內含 Web Audio 16kHz 降採樣錄音（AudioWorklet + ScriptProcessor 備援）、
 // 24kHz 無縫排程播放、Barge-in 立即清佇列、Wake Lock、一次性配對畫面與自動重連待機。
-export const renderVoiceCallHtml = (): string => `<!doctype html>
+// 傳入 nonce 時掛載於 <style> 與 <script>，配合 CSP 關閉 'unsafe-inline'；未傳入時維持向後相容。
+export const renderVoiceCallHtml = (cspNonce?: string): string => {
+  const nonceAttr = cspNonce ? ` nonce="${cspNonce}"` : ""
+  return `<!doctype html>
 <html lang="zh-Hant">
 <head>
   <meta charset="utf-8" />
@@ -58,7 +61,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
   <title>小花田電話</title>
   <link rel="icon" type="image/svg+xml" href="${VOICE_CALL_ICON_DATA_URI}" />
   <link rel="manifest" href="/call/manifest.webmanifest" />
-  <style>
+  <style${nonceAttr}>
     :root {
       --bg: #fbf8f1;
       --card: #ffffff;
@@ -490,7 +493,7 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
     </div>
   </div>
 
-  <script>
+  <script${nonceAttr}>
     (function () {
       var params = new URLSearchParams(window.location.search);
       var tokenFromUrl = params.get("token");
@@ -1643,3 +1646,4 @@ export const renderVoiceCallHtml = (): string => `<!doctype html>
 </body>
 </html>
 `
+}
