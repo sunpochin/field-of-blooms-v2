@@ -1302,4 +1302,72 @@ describe("PipelineCallSession", () => {
 
     expect(blockedPersist).not.toHaveBeenCalled()
   })
+
+  it("ends pipeline call on silence_timeout even when silent frames keep idleTimer alive, and resets on real transcripts", async () => {
+    const ws = new MockClientSocket()
+    const onCallEnded = vi.fn().mockResolvedValue(undefined)
+    const transcribe = vi.fn().mockResolvedValue({
+      transcript: "我今天有散步喔",
+      latencyMs: 10,
+      provider: "deepgram"
+    })
+    const providers: PipelineProviderClient = {
+      transcribe,
+      streamReply: vi.fn().mockImplementation(async (_sys, _hist, _user, onDelta) => {
+        onDelta("真棒喔。")
+        return { fullText: "真棒喔。", ttftMs: 10, latencyMs: 20, model: "m" }
+      }),
+      streamTts: vi.fn().mockImplementation(async (_text, callbacks) => {
+        callbacks.onPcmChunk(new Uint8Array([1, 2]))
+        return { totalBytes: 2, ttfbMs: 10, latencyMs: 20, provider: "azure" }
+      })
+    }
+
+    const session = new PipelineCallSession({
+      callId: "c-silence",
+      householdId: 1,
+      clientWs: ws,
+      systemInstruction: "sys",
+      initialHistory: [],
+      greetingPrompt: "Hi",
+      config: resolvePipelineConfig({ PIPELINE_ACK_TONE_ENABLED: "false" }),
+      providers,
+      maxDurationMs: 1_200_000,
+      idleTimeoutMs: 60_000,
+      silenceTimeoutMs: 150_000,
+      silenceMs: 200,
+      minUtteranceBytes: 2_000,
+      persistTurn: vi.fn().mockResolvedValue(undefined),
+      onDistressSignal: vi.fn().mockResolvedValue(true),
+      onCallEnded
+    })
+
+    session.start()
+    await flushMicrotasks()
+
+    // 先送空白音框 120 秒（保活 idleTimer），再講一句真實的話，應重置通話靜音計時器而不會在 150 秒掛斷。
+    const silentB64 = btoa("\0".repeat(640))
+    for (let t = 0; t < 120; t += 30) {
+      ws.emitMessage({ type: "audio", data: silentB64 })
+      await vi.advanceTimersByTimeAsync(30_000)
+    }
+    expect(onCallEnded).not.toHaveBeenCalled()
+    ws.emitMessage({ type: "audio", data: makeSpeechFrameBase64(4000) })
+    await vi.advanceTimersByTimeAsync(200)
+    await flushMicrotasks()
+    expect(transcribe).toHaveBeenCalledOnce()
+
+    // 再經過 120 秒靜音仍不可掛斷（因上一句已重置）；滿 150 秒靜音則應觸發 silence_timeout。
+    for (let t = 0; t < 120; t += 30) {
+      ws.emitMessage({ type: "audio", data: silentB64 })
+      await vi.advanceTimersByTimeAsync(30_000)
+    }
+    expect(onCallEnded).not.toHaveBeenCalled()
+    ws.emitMessage({ type: "audio", data: silentB64 })
+    await vi.advanceTimersByTimeAsync(30_000)
+    await flushMicrotasks()
+
+    expect(onCallEnded).toHaveBeenCalledOnce()
+    expect(onCallEnded.mock.calls[0]?.[0]).toMatchObject({ reason: "silence_timeout" })
+  })
 })

@@ -9,6 +9,7 @@ import {
   DEFAULT_MAX_REPLY_LENGTH,
   detectElderDistressSignal
 } from "../privacy/sensitiveFilter"
+import { DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS } from "./liveProtocol"
 import {
   computePcm16Rms,
   concatBytes,
@@ -77,6 +78,7 @@ export interface PipelineCallSessionOptions {
   providers: PipelineProviderClient
   maxDurationMs: number
   idleTimeoutMs: number
+  silenceTimeoutMs?: number
   silenceMs?: number
   minUtteranceBytes?: number
   speechRmsThreshold?: number
@@ -115,6 +117,7 @@ export class PipelineCallSession {
 
   private readonly now: () => number
   private readonly silenceMs: number
+  private readonly silenceTimeoutMs: number
   private readonly minUtteranceBytes: number
   private readonly speechRmsThreshold: number
   private readonly ackToneB64: string
@@ -135,6 +138,8 @@ export class PipelineCallSession {
   private silenceTimer: ReturnType<typeof setTimeout> | null = null
   private maxTimer: ReturnType<typeof setTimeout>
   private idleTimer: ReturnType<typeof setTimeout>
+  // 與 1.2s 斷句用 silenceTimer 區隔：連續無人說話（僅背景靜音音框保活 idleTimer）達上限即自動掛斷。
+  private callSilenceTimer: ReturnType<typeof setTimeout>
 
   private latestUtteranceGen = 0
   private activeSttPromises = new Set<Promise<void>>()
@@ -161,6 +166,7 @@ export class PipelineCallSession {
     this.householdId = opts.householdId
     this.now = opts.now ?? (() => Date.now())
     this.silenceMs = opts.silenceMs ?? DEFAULT_PIPELINE_UTTERANCE_SILENCE_MS
+    this.silenceTimeoutMs = opts.silenceTimeoutMs ?? DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS
     this.minUtteranceBytes = opts.minUtteranceBytes ?? DEFAULT_PIPELINE_MIN_UTTERANCE_BYTES
     this.speechRmsThreshold = opts.speechRmsThreshold ?? DEFAULT_PIPELINE_SPEECH_RMS_THRESHOLD
     this.ackToneB64 = bytesToBase64(generateAckTonePcm24k())
@@ -173,6 +179,9 @@ export class PipelineCallSession {
     this.idleTimer = setTimeout(() => {
       void this.end("idle_timeout")
     }, opts.idleTimeoutMs)
+    this.callSilenceTimer = setTimeout(() => {
+      void this.end("silence_timeout")
+    }, this.silenceTimeoutMs)
   }
 
   start(): void {
@@ -210,6 +219,14 @@ export class PipelineCallSession {
     this.idleTimer = setTimeout(() => {
       void this.end("idle_timeout")
     }, this.opts.idleTimeoutMs)
+  }
+
+  private resetCallSilenceTimer(): void {
+    if (this.cleanedUp) return
+    clearTimeout(this.callSilenceTimer)
+    this.callSilenceTimer = setTimeout(() => {
+      void this.end("silence_timeout")
+    }, this.silenceTimeoutMs)
   }
 
   private clearSilenceTimer(): void {
@@ -469,6 +486,9 @@ export class PipelineCallSession {
       return null
     }
 
+    // 僅在辨識出真實非空白話語時重置通話靜音計時器，避免持續的空白背景音框永遠阻止自動掛斷。
+    this.resetCallSilenceTimer()
+
     // 紅旗詞告警必須立刻非同步執行，絕不受限於較早但尚未完成的 STT 排隊順序。
     void this.checkAndAlertDistress(transcript)
 
@@ -511,6 +531,7 @@ export class PipelineCallSession {
     const abort = meta.existingAbort ?? new AbortController()
     this.activeTurnAbort = abort
     this.isSpeaking = true
+    this.resetCallSilenceTimer()
 
     const isStale = () => this.cleanedUp || turnId !== this.activeTurnId || abort.signal.aborted
 
@@ -934,6 +955,7 @@ export class PipelineCallSession {
     const endedAt = this.now()
     clearTimeout(this.maxTimer)
     clearTimeout(this.idleTimer)
+    clearTimeout(this.callSilenceTimer)
     this.clearSilenceTimer()
     this.activeTurnId++
     this.activeTurnAbort?.abort()

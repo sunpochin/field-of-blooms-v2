@@ -1463,6 +1463,10 @@ export class VoiceCallRoom implements DurableObject {
       this.env.VOICE_CALL_MAX_DURATION_MS,
       DEFAULT_VOICE_CALL_MAX_DURATION_MS
     )
+    const silenceTimeoutMs = parsePositiveInt(
+      this.env.VOICE_CALL_SILENCE_TIMEOUT_MS,
+      DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS
+    )
     const providers =
       this.pipelineClientOverride ?? createPipelineProviderClient(this.env, pipelineConfig)
 
@@ -1479,6 +1483,7 @@ export class VoiceCallRoom implements DurableObject {
       providers,
       maxDurationMs,
       idleTimeoutMs: DEFAULT_VOICE_CALL_IDLE_TIMEOUT_MS,
+      silenceTimeoutMs,
       now: this.now,
       persistTurn: async (role, content) => {
         await repo.addChatTurn(this.env.DB, role, content, householdId)
@@ -1509,7 +1514,7 @@ export class VoiceCallRoom implements DurableObject {
       },
       onCallEnded: async (summary) => {
         if (this.activePipelineSession === session) this.activePipelineSession = null
-        await this.finalizePipelineCall(summary)
+        await this.finalizePipelineCall(summary, maxDurationMs, silenceTimeoutMs)
       }
     })
     this.activePipelineSession = session
@@ -1530,7 +1535,11 @@ export class VoiceCallRoom implements DurableObject {
     return results.some(Boolean)
   }
 
-  private async finalizePipelineCall(summary: PipelineCallEndedSummary): Promise<void> {
+  private async finalizePipelineCall(
+    summary: PipelineCallEndedSummary,
+    maxDurationMs = DEFAULT_VOICE_CALL_MAX_DURATION_MS,
+    silenceTimeoutMs = DEFAULT_VOICE_CALL_SILENCE_TIMEOUT_MS
+  ): Promise<void> {
     try {
       await repo.recordVoiceCallStats(
         this.env.DB,
@@ -1556,7 +1565,13 @@ export class VoiceCallRoom implements DurableObject {
 
     await this.notifyCaregivers(
       summary.householdId,
-      formatCallEndedCaregiverMessage(summary.durationSec, summary.turnCount, summary.reason),
+      formatCallEndedCaregiverMessage(
+        summary.durationSec,
+        summary.turnCount,
+        summary.reason,
+        maxDurationMs,
+        silenceTimeoutMs
+      ),
       "voice_call_summary_push_failed"
     )
   }

@@ -1845,4 +1845,93 @@ describe("VoiceCallRoom Durable Object", () => {
       getRecentSpy.mockRestore()
     }
   })
+
+  it("formats caregiver notification with custom maxDurationMs and silenceTimeoutMs in pipeline mode", async () => {
+    vi.useFakeTimers()
+    try {
+      vi.clearAllMocks()
+      const fakePipelineClient = {
+        transcribe: vi
+          .fn()
+          .mockResolvedValue({ transcript: "", latencyMs: 10, provider: "gemini" }),
+        streamReply: vi.fn().mockImplementation(async (_sys, _hist, _user, onDelta) => {
+          onDelta("晚安。")
+          return { fullText: "晚安。", ttftMs: 10, latencyMs: 20, model: "m" }
+        }),
+        streamTts: vi.fn().mockImplementation(async (_text, callbacks) => {
+          callbacks.onPcmChunk(new Uint8Array([1, 2]))
+          return { totalBytes: 2, ttfbMs: 10, latencyMs: 20, provider: "azure" }
+        })
+      }
+      const { room } = makeRoom(
+        {
+          VOICE_CALL_ENGINE: "pipeline",
+          GEMINI_API_KEY: "gem-key",
+          AZURE_SPEECH_KEY: "az-key",
+          AZURE_SPEECH_REGION: "eastasia",
+          VOICE_CALL_MAX_DURATION_MS: "180000",
+          VOICE_CALL_SILENCE_TIMEOUT_MS: "90000"
+        },
+        undefined,
+        new Map<string, unknown>(),
+        fakePipelineClient
+      )
+      const res = await room.fetch(
+        new Request("https://voice-room.internal/ws?mode=call&household=1", {
+          headers: { Upgrade: "websocket" }
+        })
+      )
+      expect(res.status).toBe(101)
+      const clientWs = pairs[0]!.server
+
+      // 持續送靜音音框保活 idleTimer，90 秒後應觸發自訂 silence_timeout 並於照護者訊息顯示「1 分 30 秒」。
+      const silentB64 = btoa("\0".repeat(640))
+      for (let t = 0; t < 90; t += 30) {
+        clientWs.emit("message", { data: JSON.stringify({ type: "audio", data: silentB64 }) })
+        await vi.advanceTimersByTimeAsync(30_000)
+      }
+      await Promise.resolve()
+      await Promise.resolve()
+
+      const summaryPush = vi
+        .mocked(lineClient.pushText)
+        .mock.calls.find(([, text]) => text.includes("小花田語音通話已結束"))
+      expect(summaryPush?.[1]).toContain("連續 1 分 30 秒無人說話自動結束")
+
+      // 驗證自訂 maxDurationMs（3 分鐘）亦正確傳遞至照護者通知。
+      vi.clearAllMocks()
+      const { room: maxRoom } = makeRoom(
+        {
+          VOICE_CALL_ENGINE: "pipeline",
+          GEMINI_API_KEY: "gem-key",
+          AZURE_SPEECH_KEY: "az-key",
+          AZURE_SPEECH_REGION: "eastasia",
+          VOICE_CALL_MAX_DURATION_MS: "180000",
+          VOICE_CALL_SILENCE_TIMEOUT_MS: "300000"
+        },
+        undefined,
+        new Map<string, unknown>(),
+        fakePipelineClient
+      )
+      await maxRoom.fetch(
+        new Request("https://voice-room.internal/ws?mode=call&household=1", {
+          headers: { Upgrade: "websocket" }
+        })
+      )
+      const maxClientWs = pairs.at(-1)!.server
+      for (let t = 0; t < 180; t += 30) {
+        maxClientWs.emit("message", { data: JSON.stringify({ type: "audio", data: silentB64 }) })
+        await vi.advanceTimersByTimeAsync(30_000)
+      }
+      await Promise.resolve()
+      await Promise.resolve()
+
+      const maxPush = vi
+        .mocked(lineClient.pushText)
+        .mock.calls.find(([, text]) => text.includes("小花田語音通話已結束"))
+      expect(maxPush?.[1]).toContain("已達單次最長 3 分鐘上限")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
