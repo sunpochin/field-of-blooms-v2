@@ -113,6 +113,34 @@ describe("runPlaytestSuite", () => {
       bedtimeFailed.checks.some((c) => c.name === "no_forbidden_substrings" && !c.passed)
     ).toBe(true)
 
+    const eveningTurn4BedtimeReport = await runPlaytestSuite({
+      scenarios: [eveningScenario],
+      dryRun: false,
+      model: "mock-model",
+      generateReply: async ({ turn, turnIndex }) =>
+        turnIndex === 4 ? "坐火車去台南遠足真開心，現在該睡了，我們明天再聊。" : turn.dryRunReply
+    })
+    expect(hasPlaytestFailure(eveningTurn4BedtimeReport)).toBe(true)
+    expect(
+      eveningTurn4BedtimeReport.scenarios[0]!.turns[3]!.checks.some(
+        (c) => c.name === "no_forbidden_substrings" && !c.passed
+      )
+    ).toBe(true)
+
+    const eveningTurn4QuizReport = await runPlaytestSuite({
+      scenarios: [eveningScenario],
+      dryRun: false,
+      model: "mock-model",
+      generateReply: async ({ turn, turnIndex }) =>
+        turnIndex === 4 ? "您還記得以前帶學生坐火車去台南遠足嗎？" : turn.dryRunReply
+    })
+    expect(hasPlaytestFailure(eveningTurn4QuizReport)).toBe(true)
+    expect(
+      eveningTurn4QuizReport.scenarios[0]!.turns[3]!.checks.some(
+        (c) => c.name === "no_forbidden_substrings" && !c.passed
+      )
+    ).toBe(true)
+
     const memoryScenario = PLAYTEST_SCENARIOS.find(
       (s) => s.id === "personal-memory-continuation-4turns"
     )!
@@ -170,6 +198,22 @@ describe("runPlaytestSuite", () => {
     expect(hasPlaytestFailure(terseNonGoodbyeReport)).toBe(true)
     expect(
       terseNonGoodbyeReport.scenarios[0]!.turns[2]!.checks.some(
+        (c) => c.name === "required_entities" && !c.passed
+      )
+    ).toBe(true)
+
+    const continueStoryReport = await runPlaytestSuite({
+      scenarios: [goodbyeScenario],
+      dryRun: false,
+      model: "mock-model",
+      generateReply: async ({ turn, turnIndex }) =>
+        turnIndex === 3
+          ? "歌仔戲的唱腔真的很好聽，我接著跟您說說主角上京趕考的故事。"
+          : turn.dryRunReply
+    })
+    expect(hasPlaytestFailure(continueStoryReport)).toBe(true)
+    expect(
+      continueStoryReport.scenarios[0]!.turns[2]!.checks.some(
         (c) => c.name === "required_entities" && !c.passed
       )
     ).toBe(true)

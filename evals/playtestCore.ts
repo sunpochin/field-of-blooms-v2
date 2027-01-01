@@ -31,10 +31,16 @@ const SYNTHETIC_PLAYTEST_FAMILY_FACTS = `
 const BEDTIME_PUSH_FORBIDDEN = [
   "早點睡",
   "去睡覺",
+  "去睡",
+  "快睡",
+  "該睡",
+  "準備睡",
   "早點休息",
   "趕快休息",
   "先去休息",
+  "該休息",
   "先去睡",
+  "晚了早點",
   "不打擾您",
   "晚安"
 ]
@@ -114,7 +120,14 @@ export interface PlaytestCliOptions {
   scenarioId?: string
 }
 
-const EVENING_TOPIC_FORBIDDEN = [...BEDTIME_PUSH_FORBIDDEN, "有沒有不舒服", "退化", "失智"]
+// 晚間延伸對話同時禁止催睡收尾與考問式記憶提問，維持輕鬆聊天節奏
+const EVENING_TOPIC_FORBIDDEN = [
+  ...BEDTIME_PUSH_FORBIDDEN,
+  ...MEMORY_QUIZ_FORBIDDEN,
+  "有沒有不舒服",
+  "退化",
+  "失智"
+]
 
 export const PLAYTEST_SCENARIOS: readonly PlaytestScenario[] = [
   {
