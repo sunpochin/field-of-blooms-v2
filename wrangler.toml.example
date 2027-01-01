@@ -20,8 +20,8 @@ VOICE_CALL_ENGINE = "live"
 # PIPELINE_STT_PROVIDER = "deepgram"
 # PIPELINE_STT_MODEL = "nova-3"
 # PIPELINE_STT_LANGUAGE = "zh-TW"
-# PIPELINE_TTS_PROVIDER = "azure"
-# PIPELINE_TTS_VOICE = "zh-TW-HsiaoChenNeural"
+# PIPELINE_TTS_PROVIDER = "azure" # 亦可顯式設為 "elevenlabs" 或 "gemini"（複用 GEMINI_API_KEY，免開新帳號）
+# PIPELINE_TTS_VOICE = "zh-TW-HsiaoChenNeural" # gemini 模式預設沿用 GEMINI_TTS_VOICE（"Leda"）
 # PIPELINE_TTS_MODEL = "eleven_flash_v2_5"
 # PIPELINE_ACK_TONE_ENABLED = "true"
 # 線上經文解釋與排程關心已統一改用 Gemini；OPENAI_TEXT_MODEL 僅保留供 evals/ 跨模型評測參考。

@@ -60,7 +60,7 @@ Cloudflare Cron (*/10 * * * *)
 - **新增模組與分工**：
   - `src/voice/tts.ts`：擴充 `wavFromPcm(pcm, sampleRate = 24000)` 與 8KB 分段 `bytesToBase64`（避開大型 WAV 展開爆堆疊）。
   - `src/voice/pipelineProtocol.ts`：純函式層（引擎與供應商設定解析、硬句尾／10 字軟逗號子句切分、狀態式 Gemini SSE 解析且略過 `thought` part、`createEvenBytePcmChunker` 奇數位元組 PCM16 對齊、柔和應答提示音 `generateAckTonePcm24k`、SSML XML 轉義與 `percentileMs`）。
-  - `src/voice/pipelineProviders.ts`：Deepgram Nova-3（單語 `zh-TW`；`language=multi` 不含繁中台灣腔）、Gemini STT、Gemini `streamGenerateContent?alt=sse`（`thinkingBudget: 0`）、Azure Speech `raw-24khz-16bit-mono-pcm`（驗證 region 防主機注入）與 ElevenLabs `pcm_24000`；全程零型別斷言並支援注入 `fetch`。
+  - `src/voice/pipelineProviders.ts`：Deepgram Nova-3（單語 `zh-TW`；`language=multi` 不含繁中台灣腔）、Gemini STT、Gemini `streamGenerateContent?alt=sse`（`thinkingBudget: 0`）、Azure Speech `raw-24khz-16bit-mono-pcm`（驗證 region 防主機注入）、ElevenLabs `pcm_24000` 與顯式 opt-in 的 Gemini 串流 TTS（`PIPELINE_TTS_PROVIDER="gemini"`，複用 `GEMINI_API_KEY`／`GEMINI_TTS_MODEL`／`GEMINI_TTS_VOICE` 並走 `x-goog-api-key` header 與 `createEvenBytePcmChunker`）；全程零型別斷言並支援注入 `fetch`。
   - `src/voice/pipelineSession.ts`：管理 VAD（1.2s 靜音斷句）、連兩框插話 `barge-in`、應答提示音（嚴格排除於 `ttfaMs` 遙測之外）、送 TTS 前對「累積全文」重驗 `containsBlockedWord` 與長度上限（命中即中止、清佇列並改唸安全保底句，絕不寫入敏感原文）、紅旗告警單通去重鎖、與不含逐字稿的數值遙測。
   - `src/voice/voiceCallRoom.ts`：最小化雙模路由與 `/internal/status` 狀態整合，缺少管線必要金鑰時 fail-closed 回 `503` 並告警；重用既有 `pushDistressAlert` 與通話結束照護者私訊格式。
   - `scripts/bench-voice-pipeline.ts`：重用 `pipelineProtocol` / `pipelineProviders` 的 Phase 0 基準腳本，支援離線 `--dry-run` 與實機 WAV 延遲量測（預設不印逐字稿，`--show-transcript` 才顯示）。
