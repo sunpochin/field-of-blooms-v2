@@ -48,7 +48,8 @@ Cron ─> 排程 dispatcher ─> Cloudflare Queue ─> 據點提醒／日間關�
 - [`src/domain/familyMailbox.ts`](../src/domain/familyMailbox.ts)：家人文字／語音轉交長輩的信箱流程。
 - [`src/domain/memberDelivery.ts`](../src/domain/memberDelivery.ts)：依家庭成員與 LINE 目標發送通知。
 - [`src/domain/userResolver.ts`](../src/domain/userResolver.ts)：以 LINE 身分解析 household、角色與管理權限。
-- [`src/domain/adminCommands.ts`](../src/domain/adminCommands.ts)：admin 白名單指令與其資料庫操作（含 1 對 1 私聊避開主題與個人記憶查詢／清除）。
+- [`src/domain/adminCommands.ts`](../src/domain/adminCommands.ts)：admin 白名單指令與其資料庫操作（含 1 對 1 私聊避開主題、個人記憶查詢／清除與照護者通話回饋）。
+- [`src/domain/voiceCallFeedback.ts`](../src/domain/voiceCallFeedback.ts)：語音通話品質回饋的 4 個純標籤、LINE Quick Reply 按鈕、指令解析與純次數統計格式。
 - [`src/domain/personalMemory.ts`](../src/domain/personalMemory.ts)：語音通話結束後的個人延續記憶背景萃取、敏感詞／紅旗詞／避開主題雙重過濾與 JSON 解析。
 - [`src/domain/participationSummary.ts`](../src/domain/participationSummary.ts)：週摘要與參與統計的純資料整理。
 - [`src/domain/time.ts`](../src/domain/time.ts)：台北時區的日期、時間與週期判斷。
@@ -86,7 +87,7 @@ Cron ─> 排程 dispatcher ─> Cloudflare Queue ─> 據點提醒／日間關�
 | D1 repository 與多租戶 fallback | [`test/db/repo.test.ts`](../test/db/repo.test.ts) |
 | 家人信箱、使用者解析 | [`test/domain/familyMailbox.test.ts`](../test/domain/familyMailbox.test.ts)、[`test/domain/userResolver.test.ts`](../test/domain/userResolver.test.ts) |
 | 隱私與告警 | [`test/privacy/sensitiveFilter.test.ts`](../test/privacy/sensitiveFilter.test.ts)、[`test/ops/alert.test.ts`](../test/ops/alert.test.ts) |
-| 語音與 TTS | [`test/voice/`](../test/voice/)、[`test/domain/personalMemory.test.ts`](../test/domain/personalMemory.test.ts) |
+| 語音與 TTS | [`test/voice/`](../test/voice/)、[`test/domain/personalMemory.test.ts`](../test/domain/personalMemory.test.ts)、[`test/domain/voiceCallFeedback.test.ts`](../test/domain/voiceCallFeedback.test.ts) |
 | LLM Eval 評分與報表 | [`test/evals/cli.test.ts`](../test/evals/cli.test.ts)、[`test/evals/graders.test.ts`](../test/evals/graders.test.ts)、[`test/evals/playtest.test.ts`](../test/evals/playtest.test.ts)、[`test/evals/report.test.ts`](../test/evals/report.test.ts) |
 
 ## 修改前的最小檢查

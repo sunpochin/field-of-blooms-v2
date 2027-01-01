@@ -12,7 +12,7 @@
 LINE Messaging Webhook (/webhook/line)
   ├─> HMAC-SHA256 驗簽 + 綁定家庭群組（防跨群劫持）
   ├─> 身分解析 (D1 members → 預設家庭 env fallback)
-  ├─> Admin 白名單指令 (狀態 / 設定與功能開關 / 避開主題 / 個人記憶與清除記憶 / 立即出題 / 跳過今天 / 暫停恢復 / 綁定此群組 / 出題時間 / 打電話 / 統計匯出)
+  ├─> Admin 白名單指令 (狀態 / 設定與功能開關 / 避開主題 / 個人記憶與清除記憶 / 通話回饋 / 立即出題 / 跳過今天 / 暫停恢復 / 綁定此群組 / 出題時間 / 打電話 / 統計匯出)
   ├─> 家人語音信箱 (1-on-1 私聊轉交長輩 + 同步推送 mailbox_voice 給同戶客廳平板；群組內自然對話不回音)
   └─> 長輩互動 (dailyFlow + stateMachine + sensitiveFilter + distress red-flag)
         ├─> Gemini Flash (聊天 / 逐字稿 / 經文解釋 / 日間關心)
@@ -53,6 +53,15 @@ Cloudflare Cron (*/10 * * * *)
 | **Open-Source Hygiene** | `wrangler.toml` 與 `.dev.vars` 列入 `.gitignore`；個人化稱呼與據點透過 `CAREGIVER_NAME`、`GATHERING_PLACE_NAME`、`ELDER_PROFILE_HINT` 注入；公開測試與 Eval 一律使用去識別化合成資料。 | 將舊私有儲存庫直接轉公開（歷史 commit 含真實 ID 與家庭細節）。 |
 | **輕量 PR 審查與合併閘門 (`reviewlatch.json`)** | 根目錄僅放無註解純政策檔 `reviewlatch.json`（單人維護者＋AI 模式：鎖定 `baseBranches: ["main"]`、`releaseBranches: []`、GitHub Actions `test` `appId: 15368`、`review: { kind: "approval", logins: [], minimum: 0 }`，移除已廢止的 `mergeMethod` 欄位），並由 `package.json` 的 `pr:status`、`pr:threads`、`pr:gate`、`pr:audit` 直接呼叫 `$PATH` 上嚴格唯讀的 `reviewlatch` CLI。`eval` 因有 `paths:` 過濾不列入 `requiredChecks`，以免非 prompt PR 卡死。`reviewlatch status` 回傳 exit `0`（無未解討論、無 `CHANGES_REQUESTED`、CI 全綠、無 downstream dependents）且經授權後，再執行官方 `gh pr merge <N> --squash --delete-branch --match-head-commit <40-char SHA>`。 | 複製整包 `vendor/reviewlatch` 原始碼進專案；在公開 `package.json` 硬編本機個人家目錄絕對路徑；或保留 `reviewlatch` v1 唯讀版已移除的 `kind: "coderabbit"` / `mergeMethod` / `reviewlatch merge` 命令導致 `policy.keys` 失敗。 |
 
+## 2027-01-01 — 語音通話結束照護者私訊一鍵回饋按鈕與純標籤統計（零 D1 Schema Migration）
+
+- **背景與目標**：讓照護者在收到「小花田語音通話已結束」私訊後可直接點選 LINE Quick Reply 回饋通話品質，且只保存純標籤次數、零對話原文與零個資。
+- **資料層（`src/db/repo.ts`）**：沿用既有 `config` 表儲存 `voice_call_feedback:<householdId>:<YYYY-MM-DD>`，以單一 SQLite `json_set`/`json_object`/`json_extract` UPSERT 原子累加 4 個白名單標籤（`natural`、`interrupting`、`bedtime_push`、`missed_continuity`），並以 `json_valid` + `json_type='object'` 防護損毀資料；查詢使用 B-tree 區間掃描（利用 `:` ASCII 58 大於數字隔離 `1` 與 `10`）。
+- **通知邊界（`src/domain/memberDelivery.ts`、`src/voice/voiceCallRoom.ts`）**：新增 `getCaregiverLineTargets` 回傳 `{ targetIds, isGroupFallback }`；僅在 1 對 1 照護者私訊（非群組保底且非 LINE `C`/`R` 共享聊天室 ID）送出通話結束摘要時附加 `VOICE_CALL_FEEDBACK_QUICK_REPLIES`，未接與告警通知維持原本純 3 參數推送。
+- **指令與權限防護（`src/domain/voiceCallFeedback.ts`、`src/domain/adminCommands.ts`、`src/routes/webhookLine.ts`）**：`webhookLine.ts` 補傳 `role` 給 `handleAdminCommand`；`通話回饋` 必須在 admin 守衛之前攔截，允許照護者或管理員在 1 對 1 私訊記錄／查詢，對未授權角色與群組／多人聊天室一律回禮貌提示（絕不回 `null`），防止指令文字誤流入長輩對話或家人信箱；`最近7天`／`最近30天` 僅在有回饋紀錄時附加純標籤統計列。
+
+---
+
 ## 2027-01-01 — 雲端一次性預約語音來電（零 D1 Schema Migration）
 
 ### 設計決策與排除方案
@@ -60,6 +69,8 @@ Cloudflare Cron (*/10 * * * *)
 - **免 Migration 的單戶預約鍵（`src/db/repo.ts`）**：沿用 `config` 表主鍵 `scheduled_voice_call_once:<householdId>`，JSON 內容為 `{ slotKey, reason, createdAt }`；`slotKey` 嚴格限制為合法台北日曆日期與 10 分鐘步進（`YYYY-MM-DDTHH:MM`）。列舉到期預約採 B-tree 範圍 `[scheduled_voice_call_once:, scheduled_voice_call_once;)` 避開 `LIKE` 萬用字元誤配，遇到損毀 JSON 靜默略過以免單戶異常阻斷全站排程。
 - **原子消費與改期防護（`consumeOneTimeVoiceCallSchedule`、`src/scheduled/dailyVoiceCall.ts`）**：Queue 訊息攜帶預約當下的 `slotKey`，執行時先以 `DELETE FROM config WHERE key = ? AND value = ?` 條件刪除並搭配 `runWithClaimedSlot("one_time_voice_call", ...)`，確保併發重試最多撥打一次且不誤刪管理員剛改期的新預約；明確的一次性預約不受 `enableDailyVoiceCall` 開關限制，開場白依台北時段切換（早上不出現晚餐／量血壓字眼，嚴守單一溫和問句與防催睡規則），失敗只記錄並告警而不拋錯重試。
 - **排程入口與管理指令（`src/index.ts`、`src/domain/adminCommands.ts`）**：`runScheduled` 在每 `minute % 10 === 0` 且於所有既有 `early return` 之前檢查到期預約並過濾暫停家庭，完全不干擾既有 `08:30`／`20:10` 排程；管理員支援 `預約打電話 [YYYY-MM-DD] HH:MM [備註]`（別名 `預約來電`，支援 `HH` 簡寫、省略日期自動順延明天）、`取消預約打電話`（別名 `取消預約來電`），並於 `狀態` 回報待撥打預約。
+
+---
 
 ## 2027-01-01 — 按使用者隔離的個人對話記憶與跨次來電話題延續（零 D1 Schema Migration）
 

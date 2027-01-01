@@ -5,7 +5,11 @@
 import { describe, expect, it } from "vitest"
 import type { Env } from "../../src/config/env"
 import * as repo from "../../src/db/repo"
-import { getCaregiverLineTargetIds, getElderDeliveryTarget } from "../../src/domain/memberDelivery"
+import {
+  getCaregiverLineTargetIds,
+  getCaregiverLineTargets,
+  getElderDeliveryTarget
+} from "../../src/domain/memberDelivery"
 import { FakeD1 } from "../testUtils/fakeD1"
 
 const env = {
@@ -34,9 +38,18 @@ describe("member delivery LINE group vs caregiver private precedence", () => {
     fake.addHousehold({ id: 3 })
 
     await expect(getCaregiverLineTargetIds(asD1(fake), env, 2)).resolves.toEqual(["CAREGIVER_2"])
+    await expect(getCaregiverLineTargets(asD1(fake), env, 2)).resolves.toEqual({
+      targetIds: ["CAREGIVER_2"],
+      isGroupFallback: false
+    })
     await expect(getCaregiverLineTargetIds(asD1(fake), env, 3)).resolves.toEqual([])
+    await repo.setLineGroupId(asD1(fake), "GROUP_3", 3)
+    await expect(getCaregiverLineTargets(asD1(fake), env, 3)).resolves.toEqual({
+      targetIds: ["GROUP_3"],
+      isGroupFallback: true
+    })
     await expect(getElderDeliveryTarget(asD1(fake), env, 3)).resolves.toEqual({
-      lineTargetId: null
+      lineTargetId: "GROUP_3"
     })
   })
 })

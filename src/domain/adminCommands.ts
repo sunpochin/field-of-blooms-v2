@@ -19,9 +19,17 @@ import {
 import { formatParticipationStatsLine, formatWeeklyDigestMarkdown } from "./participationSummary"
 import { getHouseholdVoiceStatus, triggerHouseholdVoiceRing } from "../voice/voiceCallRoom"
 import { cancelPhotoPromptDraft, parsePhotoCommand, stagePhotoPromptDraft } from "./photoPrompts"
+import {
+  formatVoiceCallFeedbackHelp,
+  formatVoiceCallFeedbackInline,
+  formatVoiceCallFeedbackRecorded,
+  formatVoiceCallFeedbackSummary,
+  isVoiceCallFeedbackCommand,
+  parseVoiceCallFeedbackCommand
+} from "./voiceCallFeedback"
 
 const HELP_TEXT =
-  "可用指令：狀態｜設定｜開啟/關閉 <功能>｜避開主題／新增避開／移除避開（請私訊）｜個人記憶 [對象]／清除記憶 [對象]（請私訊）｜立即出題｜跳過今天｜暫停｜恢復｜綁定此群組｜出題時間 HH｜打電話｜預約打電話 [YYYY-MM-DD] HH:MM [備註]｜取消預約打電話｜新增照片 [問題]｜取消照片｜最近7天｜最近30天｜週摘要匯出"
+  "可用指令：狀態｜設定｜開啟/關閉 <功能>｜避開主題／新增避開／移除避開（請私訊）｜個人記憶 [對象]／清除記憶 [對象]（請私訊）｜通話回饋（請私訊）｜立即出題｜跳過今天｜暫停｜恢復｜綁定此群組｜出題時間 HH｜打電話｜預約打電話 [YYYY-MM-DD] HH:MM [備註]｜取消預約打電話｜新增照片 [問題]｜取消照片｜最近7天｜最近30天｜週摘要匯出"
 
 const ONE_TIME_CALL_USAGE_HINT =
   "格式：預約打電話 [YYYY-MM-DD] HH:MM [備註]（分鐘需為 10 的倍數，也可省略分鐘寫 HH，例如：預約打電話 14:30 或 預約打電話 2027-01-05 09:00 問候早餐）"
@@ -481,6 +489,39 @@ const formatTabletStatusLine = async (env: Env, householdId: number): Promise<st
   }
 }
 
+const handleVoiceCallFeedbackCommand = async (
+  db: D1Database,
+  householdId: number,
+  trimmed: string,
+  isCaregiverOrAdmin: boolean,
+  isSharedChat: boolean
+): Promise<string> => {
+  // 未授權者與共享群組一律回禮貌提示而非 null，避免指令文字誤流入長輩對話或家人信箱造成隱私外洩。
+  if (!isCaregiverOrAdmin) {
+    return "通話回饋僅限家庭照護者或管理員在 1 對 1 私訊中記錄或查詢喔。"
+  }
+  if (isSharedChat) {
+    return "為避免洗版家庭群組，請改在與小花田的 1 對 1 私訊中記錄或查詢通話回饋喔。"
+  }
+
+  const parsed = parseVoiceCallFeedbackCommand(trimmed)
+  if (!parsed || parsed.action === "invalid") {
+    return formatVoiceCallFeedbackHelp()
+  }
+
+  if (parsed.action === "record") {
+    await repo.recordVoiceCallFeedback(db, householdId, todayDateStr(), parsed.tag)
+    // 僅記錄純標籤代號，絕不記錄任何對話內容、使用者 ID 或姓名。
+    safeLog({ type: "voice_call_feedback_recorded", detail: parsed.tag })
+    return formatVoiceCallFeedbackRecorded(parsed.tag)
+  }
+
+  const startDateKey = daysAgoDateStr(parsed.days)
+  const endDateKey = todayDateStr()
+  const stats = await repo.getVoiceCallFeedbackStats(db, householdId, startDateKey, endDateKey)
+  return formatVoiceCallFeedbackSummary(`最近${parsed.days}天`, stats)
+}
+
 // 回傳 null 代表「這不是一個 admin 指令」，讓呼叫端 fall through 到一般訊息處理。
 export const handleAdminCommand = async (
   env: Env,
@@ -490,19 +531,32 @@ export const handleAdminCommand = async (
   text: string,
   options: {
     householdId?: number
+    role?: "elder" | "caregiver" | "family"
     canAdmin?: boolean
     lineGroupId?: string
     lineRoomId?: string
   } = {}
 ): Promise<string | null> => {
-  // webhook 已解析 DB 成員時，以該家庭權限為準；舊環境變數白名單只當 fallback。
-  if (!options.canAdmin && !isAdmin(env, channel, senderId)) return null
-
   const householdId = options.householdId ?? repo.DEFAULT_HOUSEHOLD_ID
   // 家庭群組與多人聊天室皆屬共享對話，不可回顯或操作敏感避開主題（綁定此群組仍僅限 lineGroupId）。
   const isSharedChat = Boolean(options.lineGroupId || options.lineRoomId)
-
+  const isAuthorizedAdmin = Boolean(options.canAdmin || isAdmin(env, channel, senderId))
+  const isCaregiverOrAdmin = isAuthorizedAdmin || options.role === "caregiver"
   const trimmed = text.trim()
+
+  // 通話回饋必須早於 admin 守衛攔截，確保非管理員照護者可用，且未授權或群組輸入不會 fall through 到家人信箱。
+  if (isVoiceCallFeedbackCommand(trimmed)) {
+    return handleVoiceCallFeedbackCommand(
+      db,
+      householdId,
+      trimmed,
+      isCaregiverOrAdmin,
+      isSharedChat
+    )
+  }
+
+  // webhook 已解析 DB 成員時，以該家庭權限為準；舊環境變數白名單只當 fallback。
+  if (!isAuthorizedAdmin) return null
 
   if (trimmed === "狀態") {
     const [session, paused, scheduledCall] = await Promise.all([
@@ -635,18 +689,16 @@ export const handleAdminCommand = async (
     return "提醒時間已改為各家庭獨立設定，不支援全域設定指令。"
   }
 
-  if (trimmed === "最近7天") {
-    return formatParticipationStatsLine(
-      "最近7天",
-      await repo.getParticipationStats(db, daysAgoDateStr(7), householdId)
-    )
-  }
-
-  if (trimmed === "最近30天") {
-    return formatParticipationStatsLine(
-      "最近30天",
-      await repo.getParticipationStats(db, daysAgoDateStr(30), householdId)
-    )
+  if (trimmed === "最近7天" || trimmed === "最近30天") {
+    const days = trimmed === "最近7天" ? 7 : 30
+    const sinceDate = daysAgoDateStr(days)
+    const [stats, feedbackStats] = await Promise.all([
+      repo.getParticipationStats(db, sinceDate, householdId),
+      repo.getVoiceCallFeedbackStats(db, householdId, sinceDate, todayDateStr())
+    ])
+    const baseLine = formatParticipationStatsLine(trimmed, stats)
+    const feedbackLine = formatVoiceCallFeedbackInline(feedbackStats)
+    return feedbackLine ? `${baseLine}\n${feedbackLine}` : baseLine
   }
 
   if (trimmed === "週摘要匯出") {

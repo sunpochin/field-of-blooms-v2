@@ -753,6 +753,94 @@ describe("personal_memories repository isolation and merging", () => {
   })
 })
 
+describe("voice call feedback stats", () => {
+  it("atomically increments 4 pure tags, isolates households (1 vs 10) and date ranges, and recovers from corrupt JSON", async () => {
+    const fake = new FakeD1()
+    const db = asD1(fake)
+
+    await Promise.all([
+      repo.recordVoiceCallFeedback(db, 1, "2026-07-01", "natural"),
+      repo.recordVoiceCallFeedback(db, 1, "2026-07-01", "natural"),
+      repo.recordVoiceCallFeedback(db, 1, "2026-07-01", "interrupting")
+    ])
+    await repo.recordVoiceCallFeedback(db, 1, "2026-07-05", "bedtime_push")
+    await repo.recordVoiceCallFeedback(db, 1, "2026-07-06", "missed_continuity")
+    // 區間外與 householdId=10 不得誤混入 household 1 統計。
+    await repo.recordVoiceCallFeedback(db, 1, "2026-06-30", "natural")
+    await repo.recordVoiceCallFeedback(db, 1, "2026-07-07", "interrupting")
+    await repo.recordVoiceCallFeedback(db, 10, "2026-07-02", "bedtime_push")
+
+    const stored = JSON.parse(fake.config.get("voice_call_feedback:1:2026-07-01") ?? "{}")
+    expect(Object.keys(stored).sort()).toEqual([
+      "bedtime_push",
+      "interrupting",
+      "missed_continuity",
+      "natural"
+    ])
+
+    const hh1 = await repo.getVoiceCallFeedbackStats(db, 1, "2026-07-01", "2026-07-06")
+    expect(hh1).toEqual({
+      natural: 2,
+      interrupting: 1,
+      bedtime_push: 1,
+      missed_continuity: 1,
+      total: 5,
+      daysWithFeedback: 3
+    })
+
+    const hh10 = await repo.getVoiceCallFeedbackStats(db, 10, "2026-07-01", "2026-07-06")
+    expect(hh10).toEqual({
+      natural: 0,
+      interrupting: 0,
+      bedtime_push: 1,
+      missed_continuity: 0,
+      total: 1,
+      daysWithFeedback: 1
+    })
+
+    // 毀損的舊 JSON 應在查詢時略過、寫入時安全重置，而不丟 SQLite 錯誤。
+    await repo.setConfig(db, "voice_call_feedback:1:2026-07-03", "{not-json")
+    expect((await repo.getVoiceCallFeedbackStats(db, 1, "2026-07-03", "2026-07-03")).total).toBe(0)
+    await repo.recordVoiceCallFeedback(db, 1, "2026-07-03", "natural")
+    expect(await repo.getVoiceCallFeedbackStats(db, 1, "2026-07-03", "2026-07-03")).toEqual({
+      natural: 1,
+      interrupting: 0,
+      bedtime_push: 0,
+      missed_continuity: 0,
+      total: 1,
+      daysWithFeedback: 1
+    })
+  })
+
+  it("rejects invalid tag, dateKey, and householdId on write and returns zeros on invalid range read", async () => {
+    const fake = new FakeD1()
+    const db = asD1(fake)
+
+    await expect(repo.recordVoiceCallFeedback(db, 0, "2026-07-01", "natural")).rejects.toThrow()
+    await expect(repo.recordVoiceCallFeedback(db, 1, "2026-02-30", "natural")).rejects.toThrow()
+    await expect(
+      repo.recordVoiceCallFeedback(db, 1, "2026-07-01", "bad_tag" as repo.VoiceCallFeedbackTag)
+    ).rejects.toThrow()
+
+    expect(await repo.getVoiceCallFeedbackStats(db, 1, "2026-07-10", "2026-07-01")).toEqual({
+      natural: 0,
+      interrupting: 0,
+      bedtime_push: 0,
+      missed_continuity: 0,
+      total: 0,
+      daysWithFeedback: 0
+    })
+    expect(await repo.getVoiceCallFeedbackStats(db, 0, "2026-07-01", "2026-07-07")).toEqual({
+      natural: 0,
+      interrupting: 0,
+      bedtime_push: 0,
+      missed_continuity: 0,
+      total: 0,
+      daysWithFeedback: 0
+    })
+  })
+})
+
 describe("one-time scheduled voice call repository helpers", () => {
   it("validates 10-minute step slotKeys and real calendar dates", () => {
     expect(repo.isValidOneTimeVoiceCallSlotKey("2027-01-05T09:00")).toBe(true)

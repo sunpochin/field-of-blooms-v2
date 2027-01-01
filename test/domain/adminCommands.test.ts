@@ -626,65 +626,172 @@ describe("handleAdminCommand", () => {
     expect(await repo.getPersonalMemories(db, 2, "elder")).toHaveLength(1)
   })
 
+  it("通話回饋 allows caregiver/admin in DM, refuses unauthorized callers and shared chats without returning null, and appends stats to 最近7天/最近30天", async () => {
+    const db = asD1(fake)
+    vi.setSystemTime(new Date("2026-07-06T02:00:00Z")) // 台北 2026-07-06
+    try {
+      // 未授權對象（長輩、一般家人、未知者）與共享群組皆不可回 null，防止文字流入長輩對話或家人信箱。
+      for (const opts of [
+        { role: "elder" as const, canAdmin: false },
+        { role: "family" as const, canAdmin: false },
+        { role: undefined, canAdmin: false }
+      ]) {
+        const refused = await handleAdminCommand(
+          baseEnv,
+          db,
+          "line",
+          "OTHER_USER",
+          "通話回饋 👍 聊得自然",
+          opts
+        )
+        expect(refused).not.toBeNull()
+        expect(refused).toContain("照護者")
+      }
+      for (const sharedOpts of [
+        { role: "caregiver" as const, canAdmin: false, lineGroupId: "G1" },
+        { role: "caregiver" as const, canAdmin: true, lineRoomId: "R1" }
+      ]) {
+        const sharedReply = await handleAdminCommand(
+          baseEnv,
+          db,
+          "line",
+          "CAREGIVER_1",
+          "通話回饋 查詢",
+          sharedOpts
+        )
+        expect(sharedReply).not.toBeNull()
+        expect(sharedReply).toContain("1 對 1 私訊")
+      }
+
+      // 非 admin 的照護者可以在私訊記錄回饋並查詢。
+      const nonAdminCaregiver = { householdId: 1, role: "caregiver" as const, canAdmin: false }
+      const recordReply = await handleAdminCommand(
+        baseEnv,
+        db,
+        "line",
+        "CAREGIVER_1",
+        "通話回饋 👍 聊得自然",
+        nonAdminCaregiver
+      )
+      expect(recordReply).toContain("👍 聊得自然")
+
+      const recordTagReply = await handleAdminCommand(
+        baseEnv,
+        db,
+        "line",
+        "SON_LINE",
+        "通話回饋 interrupting"
+      )
+      expect(recordTagReply).toContain("⚡ 太快搶話")
+
+      const invalidReply = await handleAdminCommand(
+        baseEnv,
+        db,
+        "line",
+        "CAREGIVER_1",
+        "通話回饋 隨便",
+        nonAdminCaregiver
+      )
+      expect(invalidReply).toContain("請選擇以下通話回饋標籤")
+
+      // 查詢最近7天與最近30天回饋統計。
+      const query7 = await handleAdminCommand(
+        baseEnv,
+        db,
+        "line",
+        "CAREGIVER_1",
+        "通話回饋 查詢",
+        nonAdminCaregiver
+      )
+      expect(query7).toContain("共 2 筆")
+      expect(query7).toContain("👍 聊得自然 1")
+      expect(query7).toContain("⚡ 太快搶話 1")
+
+      // 跨 7 天外但 30 天內的資料只會出現在最近30天。
+      await repo.recordVoiceCallFeedback(db, 1, "2026-06-20", "bedtime_push")
+      const stats7 = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "最近7天")
+      expect(stats7).toContain("通話回饋（共 2 筆）")
+      expect(stats7).toContain("😴 催睡收尾 0")
+
+      const stats30 = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "最近30天")
+      expect(stats30).toContain("通話回饋（共 3 筆）")
+      expect(stats30).toContain("😴 催睡收尾 1")
+
+      const helpReply = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "指令")
+      expect(helpReply).toContain("通話回饋")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("supports booking, auto-rolling to tomorrow, validation, status display, and cancelling one-time voice calls", async () => {
     const db = asD1(fake)
     // 固定在台北時間 2027-01-05 14:05
     vi.setSystemTime(new Date("2027-01-05T06:05:00Z"))
+    try {
+      // 省略日期且今天 14:00 已過，自動順延到明天；支援 HH 簡寫。
+      const rolled = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "預約打電話 14 問候")
+      expect(rolled).toContain("2027-01-06 14:00")
+      expect(rolled).toContain("已自動預約明天")
+      expect(rolled).toContain("備註主題：問候")
 
-    // 省略日期且今天 14:00 已過，自動順延到明天；支援 HH 簡寫。
-    const rolled = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "預約打電話 14 問候")
-    expect(rolled).toContain("2027-01-06 14:00")
-    expect(rolled).toContain("已自動預約明天")
-    expect(rolled).toContain("備註主題：問候")
+      // 狀態會顯示目前待撥打的預約來電。
+      const statusWithBooking = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "狀態")
+      expect(statusWithBooking).toContain("預約來電：2027-01-06 14:00（備註：問候）")
 
-    // 狀態會顯示目前待撥打的預約來電。
-    const statusWithBooking = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "狀態")
-    expect(statusWithBooking).toContain("預約來電：2027-01-06 14:00（備註：問候）")
+      // 顯式日期 + 全形冒號 + 備註別名「預約來電」。
+      const explicitReply = await handleAdminCommand(
+        baseEnv,
+        db,
+        "line",
+        "SON_LINE",
+        "預約來電 2027-01-08 09：30 早安聊天"
+      )
+      expect(explicitReply).toContain("2027-01-08 09:30")
+      expect(explicitReply).toContain("備註主題：早安聊天")
 
-    // 顯式日期 + 全形冒號 + 備註別名「預約來電」。
-    const explicitReply = await handleAdminCommand(
-      baseEnv,
-      db,
-      "line",
-      "SON_LINE",
-      "預約來電 2027-01-08 09：30 早安聊天"
-    )
-    expect(explicitReply).toContain("2027-01-08 09:30")
-    expect(explicitReply).toContain("備註主題：早安聊天")
+      // 非 10 分鐘步進、過去時間、無效日曆日期皆回傳清楚提示且不覆寫原本預約。
+      const badStep = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "預約打電話 15:25")
+      expect(badStep).toContain("10 的倍數")
+      const pastExplicit = await handleAdminCommand(
+        baseEnv,
+        db,
+        "line",
+        "SON_LINE",
+        "預約打電話 2027-01-05 14:00"
+      )
+      expect(pastExplicit).toContain("已經過去")
+      const badCalendar = await handleAdminCommand(
+        baseEnv,
+        db,
+        "line",
+        "SON_LINE",
+        "預約打電話 2027-02-30 09:00"
+      )
+      expect(badCalendar).toContain("有效的日曆日期")
+      expect((await repo.getOneTimeVoiceCallSchedule(db, 1))?.slotKey).toBe("2027-01-08T09:30")
 
-    // 非 10 分鐘步進、過去時間、無效日曆日期皆回傳清楚提示且不覆寫原本預約。
-    const badStep = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "預約打電話 15:25")
-    expect(badStep).toContain("10 的倍數")
-    const pastExplicit = await handleAdminCommand(
-      baseEnv,
-      db,
-      "line",
-      "SON_LINE",
-      "預約打電話 2027-01-05 14:00"
-    )
-    expect(pastExplicit).toContain("已經過去")
-    const badCalendar = await handleAdminCommand(
-      baseEnv,
-      db,
-      "line",
-      "SON_LINE",
-      "預約打電話 2027-02-30 09:00"
-    )
-    expect(badCalendar).toContain("有效的日曆日期")
-    expect((await repo.getOneTimeVoiceCallSchedule(db, 1))?.slotKey).toBe("2027-01-08T09:30")
+      // 取消預約來電（支援別名）。
+      const cancelReply = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "取消預約來電")
+      expect(cancelReply).toContain("已取消預約語音來電")
+      expect(cancelReply).toContain("2027-01-08 09:30")
+      expect(await repo.getOneTimeVoiceCallSchedule(db, 1)).toBeNull()
 
-    // 取消預約來電（支援別名）。
-    const cancelReply = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "取消預約來電")
-    expect(cancelReply).toContain("已取消預約語音來電")
-    expect(cancelReply).toContain("2027-01-08 09:30")
-    expect(await repo.getOneTimeVoiceCallSchedule(db, 1)).toBeNull()
+      const cancelAgain = await handleAdminCommand(
+        baseEnv,
+        db,
+        "line",
+        "SON_LINE",
+        "取消預約打電話"
+      )
+      expect(cancelAgain).toContain("目前沒有待撥打")
 
-    const cancelAgain = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "取消預約打電話")
-    expect(cancelAgain).toContain("目前沒有待撥打")
-
-    // HELP_TEXT 包含新指令。
-    const helpReply = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "指令")
-    expect(helpReply).toContain("預約打電話")
-    expect(helpReply).toContain("取消預約打電話")
+      // HELP_TEXT 包含新指令。
+      const helpReply = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "指令")
+      expect(helpReply).toContain("預約打電話")
+      expect(helpReply).toContain("取消預約打電話")
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
