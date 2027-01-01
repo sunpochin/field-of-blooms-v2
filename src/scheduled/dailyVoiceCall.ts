@@ -27,19 +27,17 @@ const formatWeatherGreetingHint = (weather: SeasonalOpenerContext | null): strin
 
 const sanitizeReasonForPrompt = (rawReason: string | undefined): string => {
   if (!rawReason) return ""
-  return rawReason
+  const cleaned = rawReason
     .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    // 中和引號邊界字元，避免備註內容提前閉合提示詞的「...」引用區塊。
+    .replace(/[「」]/g, " ")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, repo.MAX_ONE_TIME_VOICE_CALL_REASON_LENGTH)
-}
-
-const parseSlotHourTaipei = (slotKey: string | undefined, now: Date): number => {
-  if (slotKey && repo.isValidOneTimeVoiceCallSlotKey(slotKey)) {
-    const hour = Number(slotKey.slice(11, 13))
-    if (Number.isInteger(hour) && hour >= 0 && hour <= 23) return hour
-  }
-  return currentHourTaipei(now)
+  // 以 Unicode code point 切分，避免 emoji 在 80 字上限處被截成不合法的代理對半碼。
+  const chars = [...cleaned]
+  return chars.length > repo.MAX_ONE_TIME_VOICE_CALL_REASON_LENGTH
+    ? chars.slice(0, repo.MAX_ONE_TIME_VOICE_CALL_REASON_LENGTH).join("").trim()
+    : cleaned
 }
 
 export const buildDailyVoiceCallGreetingPrompt = (
@@ -132,7 +130,8 @@ export const sendDailyVoiceCall = async (
   })
 }
 
-// 一次性預約來電屬於管理員明確指令，不受 enableDailyVoiceCall 開關限制；先原子消費再撥號以免重試連環響鈴。
+// 一次性預約來電屬於管理員明確指令，不受 enableDailyVoiceCall 開關限制；
+// 先搶佔 slot 成功後再原子消費預約，避免搶佔時 D1 暫時失敗導致預約被永久刪除而漏撥。
 export const sendOneTimeVoiceCall = async (
   env: Env,
   db: D1Database,
@@ -143,8 +142,8 @@ export const sendOneTimeVoiceCall = async (
   if (await repo.isPaused(db, householdId)) return
   if (!env.VOICE_CALL_ROOM) return
 
-  const schedule = await repo.consumeOneTimeVoiceCallSchedule(db, householdId, slotKey)
-  if (!schedule) {
+  const existing = await repo.getOneTimeVoiceCallSchedule(db, householdId)
+  if (!existing || (slotKey !== undefined && existing.slotKey !== slotKey)) {
     safeLog({ type: "one_time_voice_call_skipped_consumed", detail: String(householdId) })
     return
   }
@@ -153,12 +152,19 @@ export const sendOneTimeVoiceCall = async (
     db,
     "one_time_voice_call",
     householdId,
-    schedule.slotKey,
+    existing.slotKey,
     async () => {
+      const schedule = await repo.consumeOneTimeVoiceCallSchedule(db, householdId, existing.slotKey)
+      if (!schedule) {
+        // 若在讀取後、消費前剛被管理員取消或改期，釋放剛搶佔的 slot 以免影響同時間重新預約。
+        await repo.releaseClaimedSlot(db, "one_time_voice_call", existing.slotKey, householdId)
+        safeLog({ type: "one_time_voice_call_skipped_consumed", detail: String(householdId) })
+        return
+      }
       const weather = await loadSeasonalOpenerSafely(now)
-      const hourTaipei = parseSlotHourTaipei(schedule.slotKey, now)
+      // 以實際撥打當下的台北小時決定早／午／晚語境，避免暫停恢復後延遲補撥在晚上說早安。
       const greetingPrompt = buildOneTimeVoiceCallGreetingPrompt(
-        hourTaipei,
+        currentHourTaipei(now),
         weather,
         schedule.reason
       )

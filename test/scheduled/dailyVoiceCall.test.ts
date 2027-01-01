@@ -162,6 +162,81 @@ describe("sendOneTimeVoiceCall", () => {
     expect(evening).toContain("晚飯後")
     expect(evening).toContain("聊聊晚餐")
     expect(evening).toContain("不要主動提去睡覺或早點休息")
+
+    // 備註中的引號會被中和，且以 Unicode code point 切分避免切斷 emoji 代理對。
+    const sanitized = buildOneTimeVoiceCallGreetingPrompt(10, null, "說「早安」" + "🌼".repeat(80))
+    expect(sanitized).toContain("：「說 早安")
+    expect(sanitized).not.toContain("「早安」")
+    expect(sanitized).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/)
+    expect(sanitized).not.toMatch(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/)
+  })
+
+  it("uses actual current Taipei hour when a morning booking executes delayed in the evening", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 1 })
+    const db = asD1(fake)
+    await repo.setOneTimeVoiceCallSchedule(db, 1, {
+      slotKey: "2027-01-05T09:00",
+      reason: "延遲問候"
+    })
+    const ringFetch = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(JSON.stringify({ delivered: 1, callId: "delayed-1" }), { status: 200 })
+      )
+    const env = makeEnvWithDo(ringFetch)
+
+    // 實際撥打時間為台北 21:30（UTC 13:30），應使用晚間語境而非原訂早上 09:00。
+    await sendOneTimeVoiceCall(env, db, 1, "2027-01-05T09:00", new Date("2027-01-05T13:30:00Z"))
+
+    expect(ringFetch).toHaveBeenCalledOnce()
+    const body = String(ringFetch.mock.calls[0]![1]?.body)
+    expect(body).toContain("晚飯後")
+    expect(body).not.toContain("早餐")
+  })
+
+  it("preserves booking when pre-dispatch slot claim fails in D1", async () => {
+    const fake = new FakeD1()
+    fake.addHousehold({ id: 1 })
+    const db = asD1(fake)
+    await repo.setOneTimeVoiceCallSchedule(db, 1, {
+      slotKey: "2027-01-05T14:00",
+      reason: "不能因 D1 抖動漏掉"
+    })
+    let failNextClaim = true
+    const flakyDb = {
+      prepare: (sql: string) => {
+        if (failNextClaim && sql.includes("ON CONFLICT(key) DO UPDATE")) {
+          failNextClaim = false
+          throw new Error("D1 transient error")
+        }
+        return db.prepare(sql)
+      }
+    } as unknown as D1Database
+    const ringFetch = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(JSON.stringify({ delivered: 1, callId: "retry-ok" }), { status: 200 })
+      )
+    const env = makeEnvWithDo(ringFetch)
+
+    await expect(
+      sendOneTimeVoiceCall(env, flakyDb, 1, "2027-01-05T14:00", new Date("2027-01-05T06:00:00Z"))
+    ).rejects.toThrow("D1 transient error")
+    expect(ringFetch).not.toHaveBeenCalled()
+    // 尚未進入撥號階段，預約必須完整保留供 Queue 重試。
+    expect((await repo.getOneTimeVoiceCallSchedule(db, 1))?.slotKey).toBe("2027-01-05T14:00")
+
+    // 重試恢復後應成功消費並撥號一次。
+    await sendOneTimeVoiceCall(
+      env,
+      flakyDb,
+      1,
+      "2027-01-05T14:00",
+      new Date("2027-01-05T06:00:00Z")
+    )
+    expect(ringFetch).toHaveBeenCalledOnce()
+    expect(await repo.getOneTimeVoiceCallSchedule(db, 1)).toBeNull()
   })
 
   it("rings even when enableDailyVoiceCall is false and consumes schedule once", async () => {
@@ -179,9 +254,10 @@ describe("sendOneTimeVoiceCall", () => {
         new Response(JSON.stringify({ delivered: 1, callId: "once-1" }), { status: 200 })
       )
     const env = makeEnvWithDo(ringFetch)
+    const morningNow = new Date("2027-01-05T01:30:00Z") // 台北 09:30
 
-    await sendOneTimeVoiceCall(env, db, 2, "2027-01-05T09:30")
-    await sendOneTimeVoiceCall(env, db, 2, "2027-01-05T09:30")
+    await sendOneTimeVoiceCall(env, db, 2, "2027-01-05T09:30", morningNow)
+    await sendOneTimeVoiceCall(env, db, 2, "2027-01-05T09:30", morningNow)
 
     expect(ringFetch).toHaveBeenCalledOnce()
     const body = String(ringFetch.mock.calls[0]![1]?.body)
