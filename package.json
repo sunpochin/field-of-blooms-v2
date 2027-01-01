@@ -16,6 +16,8 @@
     "eval:check": "tsx evals/run.ts --auto-baseline",
     "eval:scripture": "tsx evals/run.ts --category scripture --auto-baseline",
     "eval:baseline": "tsx evals/run.ts --save evals/baselines/default.json",
+    "eval:playtest": "tsx evals/playtest.ts",
+    "eval:playtest:dry": "tsx evals/playtest.ts --dry-run",
     "richmenu:generate-image": "tsx scripts/generate-richmenu-image.ts",
     "richmenu:setup": "tsx scripts/setup-line-richmenu.ts",
     "bench:voice-pipeline": "tsx scripts/bench-voice-pipeline.ts",
