@@ -5,6 +5,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest"
 import { FakeD1 } from "../testUtils/fakeD1"
 import { bytesToBase64 } from "../../src/voice/tts"
+import { VOICE_CALL_FEEDBACK_QUICK_REPLIES } from "../../src/domain/voiceCallFeedback"
 import type { Env } from "../../src/config/env"
 
 vi.mock("../../src/line/client", () => ({
@@ -332,7 +333,8 @@ describe("VoiceCallRoom Durable Object", () => {
     expect(lineClient.pushText).toHaveBeenCalledWith(
       "SON_1",
       expect.stringContaining("小花田語音通話已結束"),
-      "line-tok"
+      "line-tok",
+      VOICE_CALL_FEEDBACK_QUICK_REPLIES
     )
     const summaryCall = vi
       .mocked(lineClient.pushText)
@@ -2259,5 +2261,29 @@ describe("VoiceCallRoom Durable Object", () => {
       releaseSlowGemini?.()
       vi.useRealTimers()
     }
+  })
+
+  it("omits feedback quick replies when call-ended summary falls back to a household group", async () => {
+    await repo.setLineGroupId(asD1(fake), "C0123456789abcdef0123456789abcdef", 1)
+    const { room } = makeRoom({ SON_LINE_USER_ID: undefined })
+
+    await room.fetch(
+      new Request("https://voice-room.internal/ws?mode=call&household=1", {
+        headers: { Upgrade: "websocket" }
+      })
+    )
+    const tabletWs = pairs[0]!.server
+    const geminiWs = upstreamSockets[0]!
+    geminiWs.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+    await Promise.resolve()
+
+    tabletWs.emit("message", { data: JSON.stringify({ type: "hangup" }) })
+    await new Promise((r) => setTimeout(r, 10))
+
+    expect(lineClient.pushText).toHaveBeenCalledWith(
+      "C0123456789abcdef0123456789abcdef",
+      expect.stringContaining("小花田語音通話已結束"),
+      "line-tok"
+    )
   })
 })

@@ -5,16 +5,18 @@
 import type { Env } from "../config/env"
 import * as repo from "../db/repo"
 import { loadHouseholdPersonaOptions } from "../domain/chat"
-import { getCaregiverLineTargetIds } from "../domain/memberDelivery"
+import { getCaregiverLineTargetIds, getCaregiverLineTargets } from "../domain/memberDelivery"
 import { formatDurationZh } from "../domain/participationSummary"
 import { extractAndSavePersonalMemories } from "../domain/personalMemory"
 import { todayDateStr } from "../domain/time"
+import { VOICE_CALL_FEEDBACK_QUICK_REPLIES } from "../domain/voiceCallFeedback"
 import {
   buildVoiceCallSystemPrompt,
   type ChatTurn,
   type PromptPersonaOptions
 } from "../gemini/prompt"
 import { pushText as linePush } from "../line/client"
+import type { LineQuickReplyItem } from "../line/types"
 import { sendOpsAlert } from "../ops/alert"
 import { safeLog } from "../privacy/logGuard"
 import { detectElderDistressSignal } from "../privacy/sensitiveFilter"
@@ -189,6 +191,8 @@ const formatCallEndReason = (
   if (reason === "client_error") return "平板連線中斷"
   return "通話結束"
 }
+
+const isLineGroupOrRoomId = (targetId: string): boolean => /^[CR][0-9a-f]{32}$/i.test(targetId)
 
 const formatCallEndedCaregiverMessage = (
   durationSec: number,
@@ -487,13 +491,23 @@ export class VoiceCallRoom implements DurableObject {
   private async notifyCaregivers(
     householdId: number,
     text: string,
-    errorLogType: string
+    errorLogType: string,
+    quickReply?: LineQuickReplyItem[]
   ): Promise<void> {
     try {
-      const targets = await getCaregiverLineTargetIds(this.env.DB, this.env, householdId)
-      if (targets.length === 0) return
+      const { targetIds, isGroupFallback } = await getCaregiverLineTargets(
+        this.env.DB,
+        this.env,
+        householdId
+      )
+      if (targetIds.length === 0) return
+      // 僅在 1 對 1 照護者私訊附加 Quick Reply；退回家庭群組或未接／告警通知一律維持純 3 參數呼叫。
       const results = await Promise.all(
-        targets.map((id) => linePush(id, text, this.env.LINE_CHANNEL_ACCESS_TOKEN))
+        targetIds.map((id) =>
+          quickReply && !isGroupFallback && !isLineGroupOrRoomId(id)
+            ? linePush(id, text, this.env.LINE_CHANNEL_ACCESS_TOKEN, quickReply)
+            : linePush(id, text, this.env.LINE_CHANNEL_ACCESS_TOKEN)
+        )
       )
       if (results.every((ok) => !ok)) {
         safeLog({ type: errorLogType, detail: String(householdId) })
@@ -1724,7 +1738,8 @@ export class VoiceCallRoom implements DurableObject {
         maxDurationMs,
         silenceTimeoutMs
       ),
-      "voice_call_summary_push_failed"
+      "voice_call_summary_push_failed",
+      VOICE_CALL_FEEDBACK_QUICK_REPLIES
     )
 
     if (memoryCtx && !memoryCtx.distressAlerted && memoryCtx.callTurns.length > 0) {
@@ -1860,7 +1875,8 @@ export class VoiceCallRoom implements DurableObject {
         session.maxDurationMs,
         session.silenceTimeoutMs
       ),
-      "voice_call_summary_push_failed"
+      "voice_call_summary_push_failed",
+      VOICE_CALL_FEEDBACK_QUICK_REPLIES
     )
 
     if (!session.distressAlerted && session.callTurns.length > 0) {

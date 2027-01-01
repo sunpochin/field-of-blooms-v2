@@ -584,11 +584,64 @@ describe("POST /webhook/line", () => {
       "設定",
       {
         householdId: 1,
+        role: "caregiver",
         canAdmin: true,
         lineGroupId: undefined,
         lineRoomId: "ROOM_1"
       }
     )
     expect(familyMailbox.handleFamilyMailboxMessage).not.toHaveBeenCalled()
+  })
+
+  it("passes non-admin caregiver role to handleAdminCommand and prevents feedback commands from leaking to mailbox", async () => {
+    vi.mocked(userResolver.resolveIdentity).mockResolvedValueOnce({
+      householdId: 1,
+      role: "caregiver",
+      label: "女兒",
+      canAdmin: false,
+      source: "db"
+    })
+    vi.mocked(adminCommands.handleAdminCommand).mockResolvedValueOnce(
+      "已記下這次通話回饋：「👍 聊得自然」"
+    )
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true }))
+    const { ctx, waitForBackgroundTasks } = createExecutionContext()
+    const rawBody = JSON.stringify({
+      events: [
+        {
+          type: "message",
+          replyToken: "fb-reply",
+          source: { userId: "CAREGIVER_DM" },
+          message: { type: "text", text: "通話回饋 👍 聊得自然" }
+        }
+      ]
+    })
+    const signature = await signBody(rawBody)
+
+    await webhookLineRoute.request(
+      "/webhook/line",
+      { method: "POST", headers: { "x-line-signature": signature }, body: rawBody },
+      TEST_ENV,
+      ctx
+    )
+    await waitForBackgroundTasks()
+
+    expect(adminCommands.handleAdminCommand).toHaveBeenCalledWith(
+      TEST_ENV,
+      TEST_ENV.DB,
+      "line",
+      "CAREGIVER_DM",
+      "通話回饋 👍 聊得自然",
+      {
+        householdId: 1,
+        role: "caregiver",
+        canAdmin: false,
+        lineGroupId: undefined,
+        lineRoomId: undefined
+      }
+    )
+    expect(dailyFlow.handleMomMessage).not.toHaveBeenCalled()
+    expect(familyMailbox.handleFamilyMailboxMessage).not.toHaveBeenCalled()
+    vi.unstubAllGlobals()
   })
 })

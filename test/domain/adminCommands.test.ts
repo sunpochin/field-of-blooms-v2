@@ -625,4 +625,102 @@ describe("handleAdminCommand", () => {
     expect(await repo.getPersonalMemories(db, 1, "elder")).toHaveLength(2)
     expect(await repo.getPersonalMemories(db, 2, "elder")).toHaveLength(1)
   })
+
+  it("通話回饋 allows caregiver/admin in DM, refuses unauthorized callers and shared chats without returning null, and appends stats to 最近7天/最近30天", async () => {
+    const db = asD1(fake)
+    vi.setSystemTime(new Date("2026-07-06T02:00:00Z")) // 台北 2026-07-06
+    try {
+      // 未授權對象（長輩、一般家人、未知者）與共享群組皆不可回 null，防止文字流入長輩對話或家人信箱。
+      for (const opts of [
+        { role: "elder" as const, canAdmin: false },
+        { role: "family" as const, canAdmin: false },
+        { role: undefined, canAdmin: false }
+      ]) {
+        const refused = await handleAdminCommand(
+          baseEnv,
+          db,
+          "line",
+          "OTHER_USER",
+          "通話回饋 👍 聊得自然",
+          opts
+        )
+        expect(refused).not.toBeNull()
+        expect(refused).toContain("照護者")
+      }
+      for (const sharedOpts of [
+        { role: "caregiver" as const, canAdmin: false, lineGroupId: "G1" },
+        { role: "caregiver" as const, canAdmin: true, lineRoomId: "R1" }
+      ]) {
+        const sharedReply = await handleAdminCommand(
+          baseEnv,
+          db,
+          "line",
+          "CAREGIVER_1",
+          "通話回饋 查詢",
+          sharedOpts
+        )
+        expect(sharedReply).not.toBeNull()
+        expect(sharedReply).toContain("1 對 1 私訊")
+      }
+
+      // 非 admin 的照護者可以在私訊記錄回饋並查詢。
+      const nonAdminCaregiver = { householdId: 1, role: "caregiver" as const, canAdmin: false }
+      const recordReply = await handleAdminCommand(
+        baseEnv,
+        db,
+        "line",
+        "CAREGIVER_1",
+        "通話回饋 👍 聊得自然",
+        nonAdminCaregiver
+      )
+      expect(recordReply).toContain("👍 聊得自然")
+
+      const recordTagReply = await handleAdminCommand(
+        baseEnv,
+        db,
+        "line",
+        "SON_LINE",
+        "通話回饋 interrupting"
+      )
+      expect(recordTagReply).toContain("⚡ 太快搶話")
+
+      const invalidReply = await handleAdminCommand(
+        baseEnv,
+        db,
+        "line",
+        "CAREGIVER_1",
+        "通話回饋 隨便",
+        nonAdminCaregiver
+      )
+      expect(invalidReply).toContain("請選擇以下通話回饋標籤")
+
+      // 查詢最近7天與最近30天回饋統計。
+      const query7 = await handleAdminCommand(
+        baseEnv,
+        db,
+        "line",
+        "CAREGIVER_1",
+        "通話回饋 查詢",
+        nonAdminCaregiver
+      )
+      expect(query7).toContain("共 2 筆")
+      expect(query7).toContain("👍 聊得自然 1")
+      expect(query7).toContain("⚡ 太快搶話 1")
+
+      // 跨 7 天外但 30 天內的資料只會出現在最近30天。
+      await repo.recordVoiceCallFeedback(db, 1, "2026-06-20", "bedtime_push")
+      const stats7 = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "最近7天")
+      expect(stats7).toContain("通話回饋（共 2 筆）")
+      expect(stats7).toContain("😴 催睡收尾 0")
+
+      const stats30 = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "最近30天")
+      expect(stats30).toContain("通話回饋（共 3 筆）")
+      expect(stats30).toContain("😴 催睡收尾 1")
+
+      const helpReply = await handleAdminCommand(baseEnv, db, "line", "SON_LINE", "指令")
+      expect(helpReply).toContain("通話回饋")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

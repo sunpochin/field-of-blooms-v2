@@ -85,6 +85,7 @@ webhookLineRoute.post("/webhook/line", async (c) => {
         }
         const adminReply = await handleAdminCommand(env, env.DB, "line", userId, event.text, {
           householdId: identity?.householdId,
+          role: identity?.role,
           canAdmin: identity?.canAdmin,
           lineGroupId: event.groupId,
           lineRoomId: event.roomId

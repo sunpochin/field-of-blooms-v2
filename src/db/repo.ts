@@ -900,6 +900,147 @@ export const purgeOldChatTurns = async (db: D1Database): Promise<void> => {
 }
 
 const voiceCallStatsKeyPrefix = (householdId: number): string => `voice_call_stats:${householdId}:`
+const voiceCallFeedbackKeyPrefix = (householdId: number): string =>
+  `voice_call_feedback:${householdId}:`
+
+export type VoiceCallFeedbackTag = "natural" | "interrupting" | "bedtime_push" | "missed_continuity"
+
+export const VOICE_CALL_FEEDBACK_TAGS: readonly VoiceCallFeedbackTag[] = [
+  "natural",
+  "interrupting",
+  "bedtime_push",
+  "missed_continuity"
+]
+
+const VALID_VOICE_CALL_FEEDBACK_TAGS = new Set<VoiceCallFeedbackTag>(VOICE_CALL_FEEDBACK_TAGS)
+const DATE_KEY_REGEX = /^\d{4}-\d{2}-\d{2}$/
+
+export interface VoiceCallFeedbackCounts {
+  natural: number
+  interrupting: number
+  bedtime_push: number
+  missed_continuity: number
+}
+
+export interface VoiceCallFeedbackStats extends VoiceCallFeedbackCounts {
+  total: number
+  daysWithFeedback: number
+}
+
+const isValidDateKey = (value: string): boolean => {
+  if (!DATE_KEY_REGEX.test(value)) return false
+  const parsed = new Date(`${value}T00:00:00Z`)
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value
+}
+
+const emptyVoiceCallFeedbackStats = (): VoiceCallFeedbackStats => ({
+  natural: 0,
+  interrupting: 0,
+  bedtime_push: 0,
+  missed_continuity: 0,
+  total: 0,
+  daysWithFeedback: 0
+})
+
+// 免新增 D1 migration，複用 config 表保存照護者純標籤回饋次數，以單一 SQLite json_set/json_object UPSERT 原子累加避免併發點擊遺失次數。
+export const recordVoiceCallFeedback = async (
+  db: D1Database,
+  householdId: number,
+  dateKey: string,
+  tag: VoiceCallFeedbackTag
+): Promise<void> => {
+  if (!isValidHouseholdId(householdId)) {
+    throw new Error(`Invalid householdId for voice call feedback: ${householdId}`)
+  }
+  if (!isValidDateKey(dateKey)) {
+    throw new Error(`Invalid dateKey for voice call feedback: ${dateKey}`)
+  }
+  if (!VALID_VOICE_CALL_FEEDBACK_TAGS.has(tag)) {
+    throw new Error(`Invalid tag for voice call feedback: ${String(tag)}`)
+  }
+
+  const key = `${voiceCallFeedbackKeyPrefix(householdId)}${dateKey}`
+  const initial = JSON.stringify({
+    natural: tag === "natural" ? 1 : 0,
+    interrupting: tag === "interrupting" ? 1 : 0,
+    bedtime_push: tag === "bedtime_push" ? 1 : 0,
+    missed_continuity: tag === "missed_continuity" ? 1 : 0
+  })
+  const jsonPath = `$.${tag}`
+
+  // 先檢查 json_valid + json_type='object'，確保舊資料損毀時可安全覆寫回合法物件而不炸 SQLITE_ERROR。
+  await db
+    .prepare(
+      `INSERT INTO config (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = CASE
+         WHEN json_valid(config.value) AND json_type(config.value) = 'object' THEN json_set(
+           json_object(
+             'natural', MAX(0, COALESCE(CAST(json_extract(config.value, '$.natural') AS INTEGER), 0)),
+             'interrupting', MAX(0, COALESCE(CAST(json_extract(config.value, '$.interrupting') AS INTEGER), 0)),
+             'bedtime_push', MAX(0, COALESCE(CAST(json_extract(config.value, '$.bedtime_push') AS INTEGER), 0)),
+             'missed_continuity', MAX(0, COALESCE(CAST(json_extract(config.value, '$.missed_continuity') AS INTEGER), 0))
+           ),
+           ?,
+           MAX(0, COALESCE(CAST(json_extract(config.value, ?) AS INTEGER), 0)) + 1
+         )
+         ELSE excluded.value
+       END`
+    )
+    .bind(key, initial, jsonPath, jsonPath)
+    .run()
+}
+
+// 以 B-tree 範圍 [prefix+startDateKey, prefix+endDateKey] 查詢；':' (ASCII 58) 大於數字 '0'-'9'，絕不誤撈 household 10+。
+export const getVoiceCallFeedbackStats = async (
+  db: D1Database,
+  householdId: number,
+  startDateKey: string,
+  endDateKey: string
+): Promise<VoiceCallFeedbackStats> => {
+  if (
+    !isValidHouseholdId(householdId) ||
+    !isValidDateKey(startDateKey) ||
+    !isValidDateKey(endDateKey) ||
+    startDateKey > endDateKey
+  ) {
+    return emptyVoiceCallFeedbackStats()
+  }
+
+  const prefix = voiceCallFeedbackKeyPrefix(householdId)
+  const rows =
+    (
+      await db
+        .prepare("SELECT key, value FROM config WHERE key >= ? AND key <= ? ORDER BY key ASC")
+        .bind(`${prefix}${startDateKey}`, `${prefix}${endDateKey}`)
+        .all<{ key: string; value: string }>()
+    ).results ?? []
+
+  const stats = emptyVoiceCallFeedbackStats()
+  for (const row of rows) {
+    if (!row.key.startsWith(prefix)) continue
+    const datePart = row.key.slice(prefix.length)
+    if (!isValidDateKey(datePart) || datePart < startDateKey || datePart > endDateKey) continue
+    try {
+      const parsed: unknown = JSON.parse(row.value)
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue
+      const natural = readNonNegativeIntProp(parsed, "natural")
+      const interrupting = readNonNegativeIntProp(parsed, "interrupting")
+      const bedtimePush = readNonNegativeIntProp(parsed, "bedtime_push")
+      const missedContinuity = readNonNegativeIntProp(parsed, "missed_continuity")
+      const dayTotal = natural + interrupting + bedtimePush + missedContinuity
+      if (dayTotal === 0) continue
+      stats.natural += natural
+      stats.interrupting += interrupting
+      stats.bedtime_push += bedtimePush
+      stats.missed_continuity += missedContinuity
+      stats.total += dayTotal
+      stats.daysWithFeedback += 1
+    } catch {
+      continue
+    }
+  }
+  return stats
+}
 
 // 免新增 D1 migration，複用 config 表以家庭＋台北日期分桶並用 SQLite JSON 原子累加，避免併發事件覆寫統計。
 export const recordVoiceCallStats = async (

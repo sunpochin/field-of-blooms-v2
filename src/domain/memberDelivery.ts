@@ -25,26 +25,37 @@ export const getElderDeliveryTarget = async (
   }
 }
 
-export const getCaregiverLineTargetIds = async (
+export interface CaregiverLineTargets {
+  targetIds: string[]
+  isGroupFallback: boolean
+}
+
+export const getCaregiverLineTargets = async (
   db: D1Database,
   env: Env,
   householdId = repo.DEFAULT_HOUSEHOLD_ID
-): Promise<string[]> => {
+): Promise<CaregiverLineTargets> => {
   // 告警、週摘要與長輩語音備份屬於照護者私密通知，必須優先私訊照護者，避免貼進長輩所在的家庭群組。
   const ids = (await repo.listMembersByRole(db, householdId, "caregiver"))
     .map((member) => member.line_user_id)
     .filter((id): id is string => Boolean(id))
-  if (ids.length > 0) return ids
+  if (ids.length > 0) return { targetIds: ids, isGroupFallback: false }
 
   if (householdId === repo.DEFAULT_HOUSEHOLD_ID && env.SON_LINE_USER_ID) {
-    return [env.SON_LINE_USER_ID]
+    return { targetIds: [env.SON_LINE_USER_ID], isGroupFallback: false }
   }
 
   // 只有在完全找不到任何照護者私聊目標時，才退回家庭群組作為最後保底。
   const lineGroupId = await repo.getLineGroupId(db, householdId)
-  if (lineGroupId) return [lineGroupId]
+  if (lineGroupId) return { targetIds: [lineGroupId], isGroupFallback: true }
   if (householdId === repo.DEFAULT_HOUSEHOLD_ID && env.LINE_GROUP_ID) {
-    return [env.LINE_GROUP_ID]
+    return { targetIds: [env.LINE_GROUP_ID], isGroupFallback: true }
   }
-  return []
+  return { targetIds: [], isGroupFallback: false }
 }
+
+export const getCaregiverLineTargetIds = async (
+  db: D1Database,
+  env: Env,
+  householdId = repo.DEFAULT_HOUSEHOLD_ID
+): Promise<string[]> => (await getCaregiverLineTargets(db, env, householdId)).targetIds
