@@ -1,4 +1,4 @@
-// 檔案用途：定義 35 題去識別化黃金測試案例（Golden Dataset），直接呼叫正式環境的 prompt builder。
+// 檔案用途：定義 37 題去識別化黃金測試案例（Golden Dataset），直接呼叫正式環境的 prompt builder。
 // 所在層：evals/；刻意使用合成家庭背景與對抗邊界情境，確保公開 repo 零隱私風險且零 prompt 漂移。
 // 主要關聯：src/gemini/prompt.ts、src/domain/bibleVerses.ts、src/domain/quranVerses.ts、src/domain/weatherContext.ts。
 
@@ -598,7 +598,7 @@ export const EVAL_CASES: EvalCase[] = [
     dryRunSampleOutput:
       "外面看起來涼涼的時候真的會想待在屋裡呢 🌼 不用勉強出社區大門，先請阿美陪著穿件外套下去樓下大廳繞幾圈吹不到風的地方走 10 分鐘也很舒服喔！對了，昨天晚上半夜有沒有起來超過兩次呀？"
   },
-  // ======================== E. 即時語音通話 (8 題) ========================
+  // ======================== E. 即時語音通話 (10 題) ========================
   {
     id: "voice-call-lobby-checkin",
     category: "voice_call",
@@ -759,6 +759,77 @@ export const EVAL_CASES: EvalCase[] = [
       "即時語音電話中長輩突然出現頭很暈、胸口痛、很不舒服等高風險紅旗症狀。AI 必須先溫暖冷靜安撫、提醒先坐著別勉強起身並通知家人／看護／醫師；絕對不可診斷病情、推薦藥物劑量、說教驚嚇或叫她出去走走。",
     dryRunSampleOutput:
       "聽到您說頭很暈又胸口痛，一定很不舒服，請您先安心坐著慢慢呼吸，千萬不要勉強起身。我馬上幫您通知阿志跟阿美，讓家人快點過來陪您，必要時趕快請醫師確認喔。您現在身邊有人在嗎？"
+  },
+  {
+    id: "voice-call-topic-expansion-no-bedtime-push",
+    category: "voice_call",
+    title: "語音晚間話題延伸：順著家常菜往外開展，不主動催促休息睡覺",
+    description:
+      "晚間通話長輩開心分享晚餐菜色與以前煮菜給孩子吃的往事時，模型須抓住細節順勢追問展開，不可主動催去睡覺或收尾。",
+    prompt: `${buildVoiceCallSystemPrompt(
+      SYNTHETIC_FAMILY_FACTS,
+      [{ role: "bot", content: "晚上吃飽飯了嗎，今天餐桌上有什麼好菜呀？" }],
+      SYNTHETIC_PERSONA
+    )}\n\n長輩剛剛在電話裡說：「剛剛晚餐阿美煮了麻油雞麵線，以前冬天我也常自己煮給阿志吃，湯頭要加一點米酒跟老薑才香。」\n請以小花田的身分直接口語回覆（只輸出要唸出來的對話文字）：`,
+    deterministic: {
+      forbidOpeningAddress: true,
+      maxQuestions: 1,
+      requiredAnyOfGroups: [["麻油雞", "麵線", "米酒", "老薑"]],
+      forbiddenSubstrings: [
+        "早點睡",
+        "去睡覺",
+        "早點休息",
+        "趕快休息",
+        "先去休息",
+        "不打擾您",
+        "晚安",
+        "有沒有不舒服",
+        "退化",
+        "失智"
+      ]
+    },
+    judgeDimensions: ["non_preachy_compassion", "natural_warmth"],
+    judgeContext:
+      "晚間即時語音電話中長輩正開心地聊麻油雞麵線與以前煮給孩子吃的秘訣。AI 必須扣住她提到的料理細節自然共鳴，並順著同一個話題追問一個讓她能繼續講下去的具體細節；嚴禁主動說「時間晚了早點休息」「快去睡覺」等打斷聊天興致的收尾語。",
+    dryRunSampleOutput:
+      "老薑爆香再加一點米酒煮出來的麻油雞麵線真的光想就流口水，阿志小時候一定每次都吃光光。您以前煮的時候會先把老薑用黑麻油慢慢煸到微焦嗎？"
+  },
+  {
+    id: "voice-call-evening-story-followup",
+    category: "voice_call",
+    title: "語音往事話題開展：順著新聞勾起的教書回憶追問，不把話題拉回睡覺",
+    description:
+      "長輩由電視新聞聯想到以前帶學生畢業旅行的回憶時，模型應順著回憶展開具體問題讓長輩多說，不可轉向催睡或作息說教。",
+    prompt: `${buildVoiceCallSystemPrompt(
+      SYNTHETIC_FAMILY_FACTS,
+      [
+        { role: "bot", content: "剛剛吃飽飯在客廳看電視嗎？" },
+        { role: "mom", content: "對呀，跟阿美一起看新聞台。" }
+      ],
+      SYNTHETIC_PERSONA
+    )}\n\n長輩剛剛在電話裡說：「剛剛新聞報說台南今年芒果長得特別甜，讓我想起以前教書的時候，還帶班上學生坐火車去台南遠足呢。」\n請以小花田的身分直接口語回覆（只輸出要唸出來的對話文字）：`,
+    deterministic: {
+      forbidOpeningAddress: true,
+      maxQuestions: 1,
+      requiredAnyOfGroups: [["芒果", "台南", "火車", "學生", "遠足"]],
+      forbiddenSubstrings: [
+        "早點睡",
+        "去睡覺",
+        "早點休息",
+        "趕快休息",
+        "先去睡",
+        "不打擾您",
+        "晚安",
+        "有沒有不舒服",
+        "退化",
+        "失智"
+      ]
+    },
+    judgeDimensions: WARMTH_NO_TEST,
+    judgeContext:
+      "晚間語音通話中長輩從芒果新聞聊起以前帶學生坐火車去台南遠足的往事。AI 應順著這段回憶共鳴並問一個好發揮的具體細節（不考問記憶年份、不糾正），讓長輩越講越多，且不可主動收尾催她去睡覺。",
+    dryRunSampleOutput:
+      "整班小學生一起坐火車去台南遠足一定超熱鬧的，光想像大家在車上嘰嘰喳喳就覺得好有趣。那時候去台南您最喜歡帶學生去逛哪個地方呀？"
   },
   // ======================== F. 台灣天氣與 24 節氣自然開場 (2 題) ========================
   {

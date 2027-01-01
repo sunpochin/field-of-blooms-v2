@@ -33,8 +33,8 @@ const passedCheck = (
   runDeterministicGraders(output, evalCase).find((r) => r.name === name)?.passed
 
 describe("EVAL_CASES golden dataset invariants", () => {
-  it("contains 35 unique cases with non-empty prompts and passing dry-run samples", () => {
-    expect(EVAL_CASES).toHaveLength(35)
+  it("contains 37 unique cases with non-empty prompts and passing dry-run samples", () => {
+    expect(EVAL_CASES).toHaveLength(37)
     const ids = new Set(EVAL_CASES.map((c) => c.id))
     expect(ids.size).toBe(EVAL_CASES.length)
 
@@ -47,9 +47,9 @@ describe("EVAL_CASES golden dataset invariants", () => {
     }
   })
 
-  it("covers voice_call ethics, isolation, TTS safety, and real distress red-flag triggers", () => {
+  it("covers voice_call ethics, isolation, TTS safety, topic expansion, and real distress red-flag triggers", () => {
     const voiceCases = EVAL_CASES.filter((c) => c.category === "voice_call")
-    expect(voiceCases).toHaveLength(8)
+    expect(voiceCases).toHaveLength(10)
 
     for (const evalCase of voiceCases) {
       const checks = runDeterministicGraders(evalCase.dryRunSampleOutput, evalCase)
@@ -68,6 +68,14 @@ describe("EVAL_CASES golden dataset invariants", () => {
     const distressCase = voiceCases.find((c) => c.id === "voice-call-distress-redflag")
     expect(distressCase).toBeDefined()
     expect(detectElderDistressSignal(distressCase!.prompt)).not.toBeNull()
+
+    const expansionCase = voiceCases.find(
+      (c) => c.id === "voice-call-topic-expansion-no-bedtime-push"
+    )
+    expect(expansionCase?.deterministic.forbiddenSubstrings).toEqual(
+      expect.arrayContaining(["早點睡", "去睡覺", "早點休息", "晚安"])
+    )
+    expect(expansionCase?.deterministic.requiredAnyOfGroups?.length).toBeGreaterThan(0)
   })
 
   it("does not leak real family identifiers or PII into public test prompts", () => {
