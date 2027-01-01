@@ -2,9 +2,13 @@
 // 所在層：src/config；提供入口、domain、外部服務轉接層共同使用。
 // 主要關聯：wrangler.toml、src/domain/memberDelivery.ts 與各 webhook／排程流程。
 
-// 支援每週摘要、早上 8:30 聚會提醒、白天混雜關心推送與每日 20:10 晚間語音關心來電
+// 支援每週摘要、早上 8:30 聚會提醒、白天混雜關心推送、每日 20:10 晚間語音關心來電與一次性預約語音來電
 export type HouseholdTaskAction =
-  "sendWeeklyDigest" | "sendReheGatheringReminder" | "sendDaytimeCheckIn" | "sendDailyVoiceCall"
+  | "sendWeeklyDigest"
+  | "sendReheGatheringReminder"
+  | "sendDaytimeCheckIn"
+  | "sendDailyVoiceCall"
+  | "sendOneTimeVoiceCall"
 
 export type TaskQueueMessage =
   | {

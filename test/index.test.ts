@@ -4,6 +4,7 @@
 
 import { describe, expect, it, vi, beforeEach } from "vitest"
 import { FakeD1 } from "./testUtils/fakeD1"
+import * as repo from "../src/db/repo"
 import type { Env, TaskQueueMessage } from "../src/config/env"
 
 vi.mock("../src/scheduled/weeklyDigest", () => ({
@@ -20,7 +21,8 @@ vi.mock("../src/scheduled/daytimeCheckIn", async (importOriginal) => {
   }
 })
 vi.mock("../src/scheduled/dailyVoiceCall", () => ({
-  sendDailyVoiceCall: vi.fn().mockResolvedValue(undefined)
+  sendDailyVoiceCall: vi.fn().mockResolvedValue(undefined),
+  sendOneTimeVoiceCall: vi.fn().mockResolvedValue(undefined)
 }))
 vi.mock("../src/ops/alert", () => ({ sendOpsAlert: vi.fn().mockResolvedValue(undefined) }))
 
@@ -223,6 +225,68 @@ describe("runScheduled — 每 10 分鐘一次的 dispatcher 只負責 Queue fan
     expect(reheGatheringModule.sendReheGatheringReminder).not.toHaveBeenCalled()
     expect(daytimeCheckInModule.sendDaytimeCheckIn).not.toHaveBeenCalled()
   })
+
+  it("enqueues due one-time voice calls on 10-minute ticks without disrupting daily or morning slots", async () => {
+    fake.addHousehold({ id: 1 })
+    fake.addHousehold({ id: 2 })
+    fake.addHousehold({ id: 3, paused: 1 })
+    const db = asD1(fake)
+
+    // 非整點 13:30 到期仍要派送，且跳過暫停中的第 3 戶。
+    await repo.setOneTimeVoiceCallSchedule(db, 1, {
+      slotKey: "2026-07-06T13:30",
+      reason: "午後問候"
+    })
+    await repo.setOneTimeVoiceCallSchedule(db, 2, {
+      slotKey: "2026-07-06T13:20",
+      reason: "補撥"
+    })
+    await repo.setOneTimeVoiceCallSchedule(db, 3, {
+      slotKey: "2026-07-06T13:30",
+      reason: "暫停戶"
+    })
+
+    vi.setSystemTime(new Date("2026-07-06T05:30:00Z")) // 台北 13:30
+    await runScheduled(env)
+    expect(queue.sent).toEqual([
+      { action: "sendOneTimeVoiceCall", householdId: 2, slotKey: "2026-07-06T13:20" },
+      { action: "sendOneTimeVoiceCall", householdId: 1, slotKey: "2026-07-06T13:30" }
+    ])
+
+    // 與 20:10 每日固定來電同一 tick 時，兩者都必須照常派送，互不干擾。
+    queue.sent.length = 0
+    await repo.setOneTimeVoiceCallSchedule(db, 2, {
+      slotKey: "2026-07-06T20:10",
+      reason: "臨時加撥"
+    })
+    await repo.clearOneTimeVoiceCallSchedule(db, 1)
+    vi.setSystemTime(new Date("2026-07-06T12:10:00Z")) // 台北 20:10
+    await runScheduled(env)
+    expect(queue.sent).toEqual([
+      { action: "sendOneTimeVoiceCall", householdId: 2, slotKey: "2026-07-06T20:10" },
+      { action: "sendDailyVoiceCall", householdId: 1, slotKey: "2026-07-06T20:10" }
+    ])
+  })
+
+  it("prefers one-time booking over daily voice call for the same household at 20:10", async () => {
+    fake.addHousehold({ id: 1 }) // enableDailyVoiceCall = true
+    fake.addHousehold({
+      id: 4,
+      settings_json: JSON.stringify({ enableDailyVoiceCall: true })
+    })
+    const db = asD1(fake)
+    await repo.setOneTimeVoiceCallSchedule(db, 1, {
+      slotKey: "2026-07-06T20:10",
+      reason: "專屬主題來電"
+    })
+
+    vi.setSystemTime(new Date("2026-07-06T12:10:00Z")) // 台北 20:10
+    await runScheduled(env)
+    expect(queue.sent).toEqual([
+      { action: "sendOneTimeVoiceCall", householdId: 1, slotKey: "2026-07-06T20:10" },
+      { action: "sendDailyVoiceCall", householdId: 4, slotKey: "2026-07-06T20:10" }
+    ])
+  })
 })
 
 describe("queue consumer", () => {
@@ -251,6 +315,15 @@ describe("queue consumer", () => {
         },
         ack: vi.fn(),
         retry: vi.fn()
+      },
+      {
+        body: {
+          action: "sendOneTimeVoiceCall",
+          householdId: 2,
+          slotKey: "2026-07-08T14:30"
+        },
+        ack: vi.fn(),
+        retry: vi.fn()
       }
     ]
     await workerModule.default.queue(
@@ -276,6 +349,12 @@ describe("queue consumer", () => {
       expect.anything(),
       1,
       "2026-07-08T20:10"
+    )
+    expect(dailyVoiceCallModule.sendOneTimeVoiceCall).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      2,
+      "2026-07-08T14:30"
     )
     expect(messages.every((m) => m.ack.mock.calls.length === 1)).toBe(true)
   })
