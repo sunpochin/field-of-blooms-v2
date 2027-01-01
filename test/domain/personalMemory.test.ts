@@ -215,4 +215,47 @@ describe("personalMemory domain", () => {
       logSpy.mockRestore()
     }
   })
+
+  it("rejects in-flight extraction results when clearPersonalMemories runs while Gemini is pending", async () => {
+    const db = asD1(fake)
+    await repo.savePersonalMemories(db, 1, "elder", [
+      {
+        topic: "舊記憶九層塔",
+        summary: "先前的舊記憶",
+        updatedAt: "2027-01-01T10:00:00.000Z"
+      }
+    ])
+
+    let resolveGemini: ((value: string | null) => void) | undefined
+    vi.mocked(geminiClient.callGemini).mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveGemini = resolve
+        })
+    )
+
+    const pendingExtraction = extractAndSavePersonalMemories({
+      env: { GEMINI_API_KEY: "gem-key" },
+      db,
+      householdId: 1,
+      subjectKey: "elder",
+      turns: [{ role: "mom", content: "今天晚餐煮了麻油雞麵線，湯頭加老薑特別香。" }],
+      nowIso: "2027-01-01T15:00:00.000Z"
+    })
+
+    // 等待進入 callGemini 後，模擬管理員於 LINE 私訊下達「清除記憶」
+    await new Promise((r) => setTimeout(r, 10))
+    expect(await repo.clearPersonalMemories(db, 1, "elder")).toBe(true)
+    expect(await repo.getPersonalMemories(db, 1, "elder")).toEqual([])
+
+    resolveGemini?.(
+      JSON.stringify({
+        memories: [{ topic: "麻油雞麵線", summary: "清除前那通電話聊到的麻油雞" }]
+      })
+    )
+    const outcome = await pendingExtraction
+    expect(outcome).toEqual({ status: "skipped_cleared", savedCount: 0, totalCount: 0 })
+    // 確認飛行中的舊萃取不會把已清除的記憶列重新寫回
+    expect(await repo.getPersonalMemories(db, 1, "elder")).toEqual([])
+  })
 })

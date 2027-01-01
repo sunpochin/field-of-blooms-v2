@@ -960,18 +960,21 @@ export class VoiceCallRoom implements DurableObject {
     }
   }
 
-  private async runPostCallMemoryExtraction(
+  // 刻意不於 endCall / finalizePipelineCall 中 await 整段 Gemini 請求（最長 15s），
+  // 否則切裝置或重撥覆寫舊通話時會卡住新 WebSocket 升級；改由 waitUntil 保活並交由新通話開頭的 2 秒 barrier 限時等待。
+  private schedulePostCallMemoryExtraction(
     householdId: number,
     subjectKey: string,
     callTurns: readonly ChatTurn[]
-  ): Promise<void> {
+  ): void {
     if (callTurns.length === 0) return
+    const snapshot = [...callTurns]
     const task = extractAndSavePersonalMemories({
       env: this.env,
       db: this.env.DB,
       householdId,
       subjectKey,
-      turns: callTurns
+      turns: snapshot
     }).then(() => undefined)
     const tracked = task.finally(() => {
       if (this.lastMemoryExtractBarrier === tracked) {
@@ -980,7 +983,6 @@ export class VoiceCallRoom implements DurableObject {
     })
     this.lastMemoryExtractBarrier = tracked
     this.ctx.waitUntil?.(tracked)
-    await tracked
   }
 
   private async startLiveCallBridge(
@@ -1726,7 +1728,7 @@ export class VoiceCallRoom implements DurableObject {
     )
 
     if (memoryCtx && !memoryCtx.distressAlerted && memoryCtx.callTurns.length > 0) {
-      await this.runPostCallMemoryExtraction(
+      this.schedulePostCallMemoryExtraction(
         summary.householdId,
         memoryCtx.subjectKey,
         memoryCtx.callTurns
@@ -1862,7 +1864,7 @@ export class VoiceCallRoom implements DurableObject {
     )
 
     if (!session.distressAlerted && session.callTurns.length > 0) {
-      await this.runPostCallMemoryExtraction(
+      this.schedulePostCallMemoryExtraction(
         session.householdId,
         session.subjectKey,
         session.callTurns

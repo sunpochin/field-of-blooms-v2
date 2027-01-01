@@ -158,6 +158,9 @@ describe("voiceCallRoute", () => {
     expect(html).toContain("家人留了一段語音給您")
     expect(html).toContain("mailbox_voice_dismiss")
     expect(html).toContain("isSafeAudioUrl")
+    // 確認非預設 speaker 會同步持久化至 localStorage，避免主畫面 PWA 以固定 start_url (/call) 重開時切回 elder。
+    expect(html).toContain("fob_voice_speaker")
+    expect(html).toContain("sanitizeSpeakerKey")
     // 確認手動停止播放時會將 queuedMailbox 提升為 currentMailbox，避免新留言被卡住。
     expect(html).toMatch(
       /function stopMailboxAudio\(resetStatus\)[\s\S]*?if \(queuedMailbox\)[\s\S]*?currentMailbox = queuedMailbox;/

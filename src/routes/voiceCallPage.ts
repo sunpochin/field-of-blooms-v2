@@ -495,37 +495,52 @@ export const renderVoiceCallHtml = (cspNonce?: string): string => {
 
   <script${nonceAttr}>
     (function () {
+      var SPEAKER_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+      function sanitizeSpeakerKey(raw) {
+        var s = String(raw || "").trim().toLowerCase();
+        return SPEAKER_KEY_RE.test(s) && s !== "elder" ? s : "";
+      }
       var params = new URLSearchParams(window.location.search);
       var tokenFromUrl = params.get("token");
       var hhFromUrl = params.get("household");
-      var rawSpeakerFromUrl = (params.get("speaker") || params.get("profile") || "").trim().toLowerCase();
-      var speaker = /^[a-z0-9][a-z0-9_-]{0,31}$/.test(rawSpeakerFromUrl) ? rawSpeakerFromUrl : "";
+      var hasSpeakerInUrl = params.has("speaker") || params.has("profile");
+      var speakerFromUrl = sanitizeSpeakerKey(params.get("speaker") || params.get("profile"));
+      var speaker = "";
       var token = "";
       var household = "1";
       var storagePersistFailed = false;
-      function persistAuth(nextToken, nextHousehold) {
+      function persistAuth(nextToken, nextHousehold, nextSpeaker) {
+        var cleanSpeaker = sanitizeSpeakerKey(nextSpeaker);
         var prevToken = null;
         var prevHh = null;
+        var prevSpeaker = null;
         try {
           prevToken = localStorage.getItem("fob_voice_token");
           prevHh = localStorage.getItem("fob_voice_household");
+          prevSpeaker = localStorage.getItem("fob_voice_speaker");
         } catch (e) {}
         try {
           localStorage.setItem("fob_voice_household", nextHousehold);
           localStorage.setItem("fob_voice_token", nextToken);
+          // 同步持久化非預設 speaker，確保加入主畫面後以固定 start_url (/call) 重開 PWA 時不會靜默切回 elder。
+          if (cleanSpeaker) localStorage.setItem("fob_voice_speaker", cleanSpeaker);
+          else localStorage.removeItem("fob_voice_speaker");
           storagePersistFailed = false;
           return true;
         } catch (e) {
-          // 寫入失敗時嘗試還原原本的值，避免只寫入一半導致新 token 配到舊 household。
+          // 寫入失敗時嘗試還原原本的值，避免只寫入一半導致新 token 配到舊 household 或舊 speaker。
           try {
             if (prevToken === null) localStorage.removeItem("fob_voice_token");
             else localStorage.setItem("fob_voice_token", prevToken);
             if (prevHh === null) localStorage.removeItem("fob_voice_household");
             else localStorage.setItem("fob_voice_household", prevHh);
+            if (prevSpeaker === null) localStorage.removeItem("fob_voice_speaker");
+            else localStorage.setItem("fob_voice_speaker", prevSpeaker);
           } catch (rollbackErr) {
             try {
               localStorage.removeItem("fob_voice_token");
               localStorage.removeItem("fob_voice_household");
+              localStorage.removeItem("fob_voice_speaker");
             } catch (clearErr) {}
           }
           storagePersistFailed = true;
@@ -535,17 +550,26 @@ export const renderVoiceCallHtml = (cspNonce?: string): string => {
       if (tokenFromUrl) {
         token = tokenFromUrl;
         household = hhFromUrl || "1";
-        persistAuth(token, household);
+        speaker = speakerFromUrl;
+        persistAuth(token, household, speaker);
         // 不論寫入成功與否都清掉網址列密鑰，避免留在瀏覽紀錄或截圖；僅保留已通過白名單格式驗證的非預設 speaker 參數。
-        var cleanPath = speaker && speaker !== "elder" ? "/call?speaker=" + encodeURIComponent(speaker) : "/call";
+        var cleanPath = speaker ? "/call?speaker=" + encodeURIComponent(speaker) : "/call";
         try { window.history.replaceState(null, "", cleanPath); } catch (e) {}
       } else {
         try {
           token = localStorage.getItem("fob_voice_token") || "";
           household = hhFromUrl || localStorage.getItem("fob_voice_household") || "1";
+          if (hasSpeakerInUrl) {
+            speaker = speakerFromUrl;
+            if (speaker) localStorage.setItem("fob_voice_speaker", speaker);
+            else localStorage.removeItem("fob_voice_speaker");
+          } else {
+            speaker = sanitizeSpeakerKey(localStorage.getItem("fob_voice_speaker"));
+          }
         } catch (e) {
           token = "";
           household = hhFromUrl || "1";
+          speaker = hasSpeakerInUrl ? speakerFromUrl : "";
           storagePersistFailed = true;
         }
       }
@@ -1491,9 +1515,10 @@ export const renderVoiceCallHtml = (cspNonce?: string): string => {
         });
       }
 
-      function parseSetupInput(raw, fallbackHousehold) {
+      function parseSetupInput(raw, fallbackHousehold, fallbackSpeaker) {
         var text = String(raw || "").trim();
         var hh = String(fallbackHousehold || "1").trim() || "1";
+        var sp = sanitizeSpeakerKey(fallbackSpeaker);
         var isFullUrl = /^https?:\\/\\//i.test(text);
         var isCallPath = /^\\/call\\?/i.test(text);
         var isQueryOnly = text.charAt(0) === "?" && /(?:^\\?|&)token=/i.test(text);
@@ -1506,23 +1531,27 @@ export const renderVoiceCallHtml = (cspNonce?: string): string => {
             var extractedToken = (parsed.get("token") || "").trim();
             if (extractedToken) {
               var extractedHh = (parsed.get("household") || "").trim();
+              var extractedSpeaker = sanitizeSpeakerKey(parsed.get("speaker") || parsed.get("profile"));
               return {
                 token: extractedToken,
-                household: extractedHh || hh
+                household: extractedHh || hh,
+                speaker: extractedSpeaker
               };
             }
           }
         }
-        return { token: text, household: hh };
+        return { token: text, household: hh, speaker: sp };
       }
 
       function clearSavedAuth() {
         token = "";
+        speaker = "";
         storagePersistFailed = false;
         syncStorageWarning();
         try {
           localStorage.removeItem("fob_voice_token");
           localStorage.removeItem("fob_voice_household");
+          localStorage.removeItem("fob_voice_speaker");
         } catch (e) {}
         if (standbyReconnectTimer) {
           clearTimeout(standbyReconnectTimer);
@@ -1535,10 +1564,11 @@ export const renderVoiceCallHtml = (cspNonce?: string): string => {
         }
       }
 
-      async function verifyAndSaveAuth(nextToken, nextHousehold) {
+      async function verifyAndSaveAuth(nextToken, nextHousehold, nextSpeaker) {
         var cleanToken = String(nextToken || "").trim();
         var hhNum = Number(nextHousehold);
         var cleanHousehold = Number.isInteger(hhNum) && hhNum >= 1 ? String(hhNum) : "1";
+        var cleanSpeaker = sanitizeSpeakerKey(nextSpeaker);
         if (!cleanToken) {
           setupStatus.textContent = "請先貼上配對連結或輸入密碼喔。";
           return;
@@ -1553,7 +1583,8 @@ export const renderVoiceCallHtml = (cspNonce?: string): string => {
           if (res.ok) {
             token = cleanToken;
             household = cleanHousehold;
-            var saved = persistAuth(token, household);
+            speaker = cleanSpeaker;
+            var saved = persistAuth(token, household, speaker);
             syncStorageWarning();
             setupStatus.textContent = "";
             // 若本機寫入失敗，保留輸入框內容以便使用者關閉無痕或修正後直接重試，不靜默丟棄密碼。
@@ -1621,9 +1652,9 @@ export const renderVoiceCallHtml = (cspNonce?: string): string => {
 
       setupForm.addEventListener("submit", function (ev) {
         ev.preventDefault();
-        var parsed = parseSetupInput(setupInput.value, setupHousehold.value);
+        var parsed = parseSetupInput(setupInput.value, setupHousehold.value, speaker);
         setupHousehold.value = parsed.household;
-        verifyAndSaveAuth(parsed.token, parsed.household);
+        verifyAndSaveAuth(parsed.token, parsed.household, parsed.speaker);
       });
 
       audioHintBanner.addEventListener("click", function () {

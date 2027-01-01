@@ -30,6 +30,7 @@ const MEMORY_QUIZ_PHRASES = [
 export type PersonalMemoryExtractionStatus =
   | "saved"
   | "no_memories"
+  | "skipped_cleared"
   | "skipped_invalid_target"
   | "skipped_no_api_key"
   | "skipped_distress"
@@ -261,7 +262,10 @@ export const extractAndSavePersonalMemories = async (params: {
       return { status: "skipped_no_api_key", savedCount: 0, totalCount: 0 }
     }
 
-    const existing = await repo.getPersonalMemories(db, householdId, subjectKey)
+    const [existing, startClearGen] = await Promise.all([
+      repo.getPersonalMemories(db, householdId, subjectKey),
+      repo.getPersonalMemoryClearGeneration(db, householdId, subjectKey)
+    ])
     const prompt = buildPersonalMemoryExtractionPrompt(safeTurns, existing, avoidTopics)
     const model = env.PIPELINE_LLM_MODEL?.trim() || DEFAULT_EXTRACTION_MODEL
     const rawResponse = await callGemini(prompt, apiKey, model, undefined, {
@@ -282,7 +286,13 @@ export const extractAndSavePersonalMemories = async (params: {
       return { status: "no_memories", savedCount: 0, totalCount: existing.length }
     }
 
-    const merged = await repo.mergeAndSavePersonalMemories(db, householdId, subjectKey, extracted)
+    const merged = await repo.mergeAndSavePersonalMemories(db, householdId, subjectKey, extracted, {
+      expectedClearGeneration: startClearGen
+    })
+    if (merged.length === 0) {
+      // 萃取等待期間管理員已執行「清除記憶」，放棄本通舊記憶寫入以確保清除語意絕對可靠。
+      return { status: "skipped_cleared", savedCount: 0, totalCount: 0 }
+    }
     // 僅記錄家庭編號與記憶筆數，嚴禁將任何對話主題或摘要原文寫入日誌。
     safeLog({
       type: "personal_memory_saved",

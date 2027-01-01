@@ -1153,6 +1153,24 @@ const personalMemoriesKeyPrefix = (householdId: number): string =>
 const personalMemoriesConfigKey = (householdId: number, subjectKey: string): string =>
   `${personalMemoriesKeyPrefix(householdId)}${subjectKey}`
 
+const personalMemoriesClearGenKey = (householdId: number, subjectKey: string): string =>
+  `personal_memories_clear_gen:${householdId}:${subjectKey}`
+
+// 單調遞增的清除世代號：防止管理員下達「清除記憶」時，上一通尚在等待 Gemini 回應的背景萃取把剛清掉的舊對話重新寫回。
+export const getPersonalMemoryClearGeneration = async (
+  db: D1Database,
+  householdId: number,
+  subjectKey = DEFAULT_MEMORY_SUBJECT_KEY
+): Promise<number> => {
+  if (!isValidHouseholdId(householdId)) return 0
+  const normalizedSubject = normalizeMemorySubjectKey(subjectKey)
+  if (!normalizedSubject) return 0
+  const raw = await getConfig(db, personalMemoriesClearGenKey(householdId, normalizedSubject))
+  if (!raw) return 0
+  const parsed = Number(raw)
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0
+}
+
 const cleanSingleLineField = (raw: string, maxChars: number): string => {
   const cleaned = raw
     .replace(/[\u0000-\u001f\u007f]+/g, " ")
@@ -1276,12 +1294,14 @@ export const savePersonalMemories = async (
   return merged
 }
 
-// 以 CAS 迴圈讀取並合併新抽取的個人記憶，避免同一對象連續兩通電話背景寫入時互相覆蓋。
+// 以 CAS 迴圈讀取並合併新抽取的個人記憶，並可選綁定 expectedClearGeneration 於同一條 SQL 原子比對，
+// 確保背景萃取進行中若管理員執行過「清除記憶」，舊通話萃取結果絕不會復活已清除資料。
 export const mergeAndSavePersonalMemories = async (
   db: D1Database,
   householdId: number,
   subjectKey: string,
-  incoming: readonly PersonalMemoryItem[]
+  incoming: readonly PersonalMemoryItem[],
+  options: { expectedClearGeneration?: number } = {}
 ): Promise<PersonalMemoryItem[]> => {
   if (!isValidHouseholdId(householdId)) {
     throw new Error(`Invalid householdId for personal memories: ${householdId}`)
@@ -1295,25 +1315,55 @@ export const mergeAndSavePersonalMemories = async (
   }
 
   const key = personalMemoriesConfigKey(householdId, normalizedSubject)
+  const clearGenKey = personalMemoriesClearGenKey(householdId, normalizedSubject)
+  const expectedGen = options.expectedClearGeneration
+
   for (let attempt = 0; attempt < MAX_MEMORY_CAS_ATTEMPTS; attempt++) {
+    if (expectedGen !== undefined) {
+      const currentGen = await getPersonalMemoryClearGeneration(db, householdId, normalizedSubject)
+      if (currentGen !== expectedGen) return []
+    }
     const currentRaw = await getConfig(db, key)
     const currentItems = parsePersonalMemoriesRaw(currentRaw)
     const merged = mergePersonalMemories(currentItems, incoming, MAX_PERSONAL_MEMORIES)
     if (merged.length === 0) return []
     const serialized = JSON.stringify(merged)
     const res =
-      currentRaw === null
-        ? await db
-            .prepare("INSERT OR IGNORE INTO config (key, value) VALUES (?, ?)")
-            .bind(key, serialized)
-            .run()
-        : await db
-            .prepare("UPDATE config SET value = ? WHERE key = ? AND value = ?")
-            .bind(serialized, key, currentRaw)
-            .run()
+      expectedGen !== undefined
+        ? currentRaw === null
+          ? await db
+              .prepare(
+                `INSERT INTO config (key, value)
+                 SELECT ?, ?
+                 WHERE NOT EXISTS (SELECT 1 FROM config WHERE key = ?)
+                   AND COALESCE((SELECT CAST(value AS INTEGER) FROM config WHERE key = ?), 0) = ?`
+              )
+              .bind(key, serialized, key, clearGenKey, expectedGen)
+              .run()
+          : await db
+              .prepare(
+                `UPDATE config SET value = ?
+                 WHERE key = ? AND value = ?
+                   AND COALESCE((SELECT CAST(value AS INTEGER) FROM config WHERE key = ?), 0) = ?`
+              )
+              .bind(serialized, key, currentRaw, clearGenKey, expectedGen)
+              .run()
+        : currentRaw === null
+          ? await db
+              .prepare("INSERT OR IGNORE INTO config (key, value) VALUES (?, ?)")
+              .bind(key, serialized)
+              .run()
+          : await db
+              .prepare("UPDATE config SET value = ? WHERE key = ? AND value = ?")
+              .bind(serialized, key, currentRaw)
+              .run()
     if ((res.meta?.changes ?? 0) > 0) return merged
   }
 
+  if (expectedGen !== undefined) {
+    const finalGen = await getPersonalMemoryClearGeneration(db, householdId, normalizedSubject)
+    if (finalGen !== expectedGen) return []
+  }
   const fallbackExisting = await getPersonalMemories(db, householdId, normalizedSubject)
   return savePersonalMemories(
     db,
@@ -1335,11 +1385,19 @@ export const clearPersonalMemories = async (
   if (!normalizedSubject) {
     throw new Error(`Invalid subjectKey for personal memories: ${String(subjectKey)}`)
   }
-  const res = await db
-    .prepare("DELETE FROM config WHERE key = ?")
-    .bind(personalMemoriesConfigKey(householdId, normalizedSubject))
-    .run()
-  return (res.meta?.changes ?? 0) > 0
+  const clearGenKey = personalMemoriesClearGenKey(householdId, normalizedSubject)
+  const memKey = personalMemoriesConfigKey(householdId, normalizedSubject)
+  // 同一交易內遞增清除世代號並刪除記憶列：即使當下尚無已落盤記憶（首通仍在背景萃取中），也能使飛行中的舊萃取失效。
+  const results = await db.batch([
+    db
+      .prepare(
+        `INSERT INTO config (key, value) VALUES (?, '1')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(CAST(config.value AS INTEGER), 0) + 1 AS TEXT)`
+      )
+      .bind(clearGenKey),
+    db.prepare("DELETE FROM config WHERE key = ?").bind(memKey)
+  ])
+  return (results[1]?.meta?.changes ?? 0) > 0
 }
 
 // 用 B-tree 範圍 `[personal_memories:<id>:, personal_memories:<id>;)` 取代 LIKE，

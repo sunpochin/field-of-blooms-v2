@@ -2204,4 +2204,60 @@ describe("VoiceCallRoom Durable Object", () => {
     pairs.at(-1)!.server.emit("close")
     await new Promise((r) => setTimeout(r, 20))
   })
+
+  it("detaches post-call memory extraction so replacing an active call never blocks beyond the 2-second startup barrier", async () => {
+    vi.useFakeTimers()
+    let releaseSlowGemini: (() => void) | undefined
+    try {
+      const { room } = makeRoom()
+      await room.fetch(
+        new Request("https://voice-room.internal/ws?mode=call&household=1", {
+          headers: { Upgrade: "websocket" }
+        })
+      )
+      const ws1 = upstreamSockets[0]!
+      ws1.emit("open")
+      ws1.emit("message", { data: JSON.stringify({ setupComplete: {} }) })
+      ws1.emit("message", {
+        data: JSON.stringify({
+          serverContent: {
+            inputTranscription: { text: "今天下午在陽台幫薄荷跟九層塔澆水，葉子長得特別漂亮。" },
+            outputTranscription: { text: "陽台綠油油的一定很療癒。" },
+            turnComplete: true
+          }
+        })
+      })
+      await Promise.resolve()
+
+      // 模擬上一通掛斷後的 Gemini 記憶萃取卡住不回應（例如慢速網路 15 秒）
+      vi.mocked(geminiClient.callGemini).mockImplementationOnce(
+        () =>
+          new Promise<string | null>((resolve) => {
+            releaseSlowGemini = () => resolve(null)
+          })
+      )
+
+      let replacementResolved = false
+      const replacementPromise = room
+        .fetch(
+          new Request("https://voice-room.internal/ws?mode=call&household=1", {
+            headers: { Upgrade: "websocket" }
+          })
+        )
+        .then((res) => {
+          replacementResolved = true
+          return res
+        })
+
+      // 推進滿 2 秒 startup barrier 後，新通話升級必須立刻完成，不可被上一通 15 秒 Gemini 請求卡住。
+      await vi.advanceTimersByTimeAsync(2_000)
+      const replacementRes = await replacementPromise
+      expect(replacementResolved).toBe(true)
+      expect(replacementRes.status).toBe(101)
+      pairs.at(-1)!.server.emit("close")
+    } finally {
+      releaseSlowGemini?.()
+      vi.useRealTimers()
+    }
+  })
 })
